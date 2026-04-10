@@ -116,3 +116,4 @@ state/*.json
 optuna_studies/
 *.db
 !data/.gitkeep
+/.claude
