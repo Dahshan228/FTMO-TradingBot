@@ -1,0 +1,112 @@
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
+
+
+class Database:
+    """SQLite database with WAL mode for concurrent reads/writes."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(db_path)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+
+    def create_tables(self):
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS bars (
+                timestamp TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume INTEGER NOT NULL,
+                vwap REAL,
+                PRIMARY KEY (timestamp, ticker)
+            );
+
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_time TEXT NOT NULL,
+                exit_time TEXT,
+                side TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL,
+                size INTEGER NOT NULL,
+                pnl REAL,
+                fees REAL,
+                signal_class TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                predicted_class TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                features_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+        """)
+        self.conn.commit()
+
+    def insert_bars(self, df: pd.DataFrame):
+        records = df.to_records(index=False)
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(str(r.timestamp), r.ticker, float(r.open), float(r.high),
+              float(r.low), float(r.close), int(r.volume),
+              float(r.vwap) if pd.notna(r.vwap) else None)
+             for r in records],
+        )
+        self.conn.commit()
+
+    def get_bars(self, ticker: str, limit: int | None = None) -> pd.DataFrame:
+        query = "SELECT timestamp, ticker, open, high, low, close, volume, vwap FROM bars WHERE ticker = ? ORDER BY timestamp ASC"
+        if limit:
+            query += f" LIMIT {limit}"
+        df = pd.read_sql_query(query, self.conn, params=(ticker,))
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        return df
+
+    def get_latest_timestamp(self, ticker: str):
+        row = self.conn.execute(
+            "SELECT MAX(timestamp) FROM bars WHERE ticker = ?", (ticker,)
+        ).fetchone()
+        if row[0] is None:
+            return None
+        return pd.Timestamp(row[0])
+
+    def insert_trade(self, trade: dict):
+        self.conn.execute(
+            "INSERT INTO trades (entry_time, exit_time, side, entry_price, exit_price, size, pnl, fees, signal_class) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (trade["entry_time"], trade.get("exit_time"), trade["side"],
+             trade["entry_price"], trade.get("exit_price"), trade["size"],
+             trade.get("pnl"), trade.get("fees"), trade.get("signal_class")),
+        )
+        self.conn.commit()
+
+    def get_trades(self) -> pd.DataFrame:
+        return pd.read_sql_query("SELECT * FROM trades ORDER BY entry_time ASC", self.conn)
+
+    def set_state(self, key: str, value: str):
+        self.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+            (key, value, value),
+        )
+        self.conn.commit()
+
+    def get_state(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def close(self):
+        self.conn.close()

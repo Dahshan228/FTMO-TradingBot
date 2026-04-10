@@ -23,6 +23,7 @@ ENV/
 .env
 .env.*
 *.env
+!.env.example
 secrets.yaml
 credentials.json
 *.pem
@@ -115,4 +116,4 @@ state/*.json
 optuna_studies/
 *.db
 !data/.gitkeep
-docs/superpowers/specs/2026-04-09-spy-trading-bot-design.md
+/.claude
