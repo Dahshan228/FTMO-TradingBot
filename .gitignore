@@ -23,6 +23,7 @@ ENV/
 .env
 .env.*
 *.env
+!.env.example
 secrets.yaml
 credentials.json
 *.pem
