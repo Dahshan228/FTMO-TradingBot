@@ -1,0 +1,66 @@
+broker:
+  provider: alpaca
+  base_url: https://paper-api.alpaca.markets
+  timeframe: 15Min
+  symbol: SPY
+
+data:
+  # Tickers to fetch historical data for
+  tickers:
+    - SPY
+    - ^VIX
+    - ^VIX9D
+    - ^VIX3M
+    - TLT
+    - HYG
+    - LQD
+    - DXY=F
+  history_start: "2006-01-01"
+  db_path: data/trading.db
+
+model:
+  type: lightgbm
+  signal_threshold: 0.3
+  flat_zone_bps: 10
+  lookback_bars: 100
+  lookahead_bars: 4
+  features:
+    - vix_level
+    - vix_term_structure
+    - rv_iv_spread
+    - atr_norm
+    - spy_tlt_corr_20d
+    - hyg_lqd_spread
+    - dxy_momentum_5d
+    - volume_change
+    - gap_pct
+    - sma_20_ratio
+    - rsi_14
+    - macd_signal
+
+execution:
+  kelly_fraction: 0.25
+  max_position_pct: 0.10
+  atr_stop_loss_mult: 1.5
+  atr_take_profit_mult: 3.0
+  trailing_stop_pct: 0.015
+  partial_profit_pct: 0.50
+  partial_profit_threshold: 0.04
+  cooldown_bars: 8
+  cooldown_minutes: 120
+
+risk:
+  circuit_breaker_count: 3
+  circuit_breaker_window_min: 60
+  kill_switch_pct: 0.06
+  daily_loss_limit_pct: 0.03
+  max_open_orders: 1
+
+alerts:
+  on_trade: true
+  on_error: true
+  daily_summary: true
+  daily_summary_time: "16:15"
+
+dashboard:
+  port: 8501
