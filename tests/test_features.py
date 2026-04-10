@@ -72,3 +72,89 @@ class TestVolatilityFeatures:
         valid = features["atr_norm"].dropna()
         assert len(valid) > 0
         assert (valid > 0).all()
+
+
+class TestCrossAssetFeatures:
+    def test_spy_tlt_corr(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "spy_tlt_corr_20d" in features.columns
+        valid = features["spy_tlt_corr_20d"].dropna()
+        assert len(valid) > 0
+        assert valid.between(-1, 1).all()
+
+    def test_hyg_lqd_spread(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "hyg_lqd_spread" in features.columns
+        assert features["hyg_lqd_spread"].notna().sum() > 0
+
+    def test_dxy_momentum(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "dxy_momentum_5d" in features.columns
+        assert features["dxy_momentum_5d"].notna().sum() > 0
+
+
+class TestPriceVolumeFeatures:
+    def test_volume_change(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "volume_change" in features.columns
+        valid = features["volume_change"].dropna()
+        assert (valid > 0).all()
+
+    def test_gap_pct(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "gap_pct" in features.columns
+        assert features["gap_pct"].notna().sum() > 0
+
+    def test_sma_20_ratio(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "sma_20_ratio" in features.columns
+        valid = features["sma_20_ratio"].dropna()
+        assert len(valid) > 0
+        assert (valid > 0).all()
+
+    def test_rsi_14(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "rsi_14" in features.columns
+        valid = features["rsi_14"].dropna()
+        assert valid.between(0, 100).all()
+
+    def test_macd_signal(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        assert "macd_signal" in features.columns
+        assert features["macd_signal"].notna().sum() > 0
+
+
+class TestFeatureCompleteness:
+    def test_all_12_features_present(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+
+        expected = [
+            "vix_level", "vix_term_structure", "rv_iv_spread", "atr_norm",
+            "spy_tlt_corr_20d", "hyg_lqd_spread", "dxy_momentum_5d",
+            "volume_change", "gap_pct", "sma_20_ratio", "rsi_14", "macd_signal",
+        ]
+        for feat in expected:
+            assert feat in features.columns, f"Missing feature: {feat}"
+
+    def test_features_aligned_with_spy_timestamps(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        spy_timestamps = multi_ticker_bars["SPY"]["timestamp"].tolist()
+        feature_timestamps = features["timestamp"].tolist()
+        assert feature_timestamps == spy_timestamps
+
+    def test_no_inf_values(self, multi_ticker_bars):
+        from src.features.engine import compute_features
+        features = compute_features(multi_ticker_bars)
+        numeric_cols = features.select_dtypes(include=[np.number]).columns
+        for col in numeric_cols:
+            assert not np.isinf(features[col]).any(), f"Inf found in {col}"
