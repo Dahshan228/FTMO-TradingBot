@@ -1,0 +1,118 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+*.whl
+.eggs/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env/
+ENV/
+
+# Environment variables / secrets
+.env
+.env.*
+*.env
+secrets.yaml
+credentials.json
+*.pem
+*.key
+
+# API keys / broker config
+alpaca.yaml
+mt5_config.yaml
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Data files
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/*.csv
+data/*.parquet
+data/*.h5
+data/*.hdf5
+data/*.pkl
+data/*.pickle
+
+# Model artifacts
+models/*.joblib
+models/*.pkl
+models/*.pickle
+models/*.lgb
+models/*.txt
+models/*.bin
+!models/.gitkeep
+
+# Logs
+logs/*.log
+logs/*.txt
+!logs/.gitkeep
+
+# Node / Dashboard
+node_modules/
+dashboard/node_modules/
+dashboard/dist/
+dashboard/build/
+.next/
+*.tsbuildinfo
+
+# Coverage / Testing
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+.pytest_cache/
+.mypy_cache/
+
+# Distribution
+*.tar.gz
+*.zip
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.orig
+
+# Inter-AI communication (from V5.x pattern)
+COMMS.md
+
+# Runtime state
+state/*.json
+!state/.gitkeep
+
+# Optuna
+optuna_studies/
+*.db
+!data/.gitkeep
+docs/superpowers/specs/2026-04-09-spy-trading-bot-design.md
