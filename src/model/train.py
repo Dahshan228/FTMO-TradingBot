@@ -74,18 +74,18 @@ def walk_forward_splits(
         # Test: all data in test_year
         test_mask = ts.dt.year == test_year
 
-        # Apply embargo: remove last embargo_days from training
-        train_timestamps = ts[train_mask]
-        if len(train_timestamps) == 0:
-            continue
-        embargo_cutoff = train_timestamps.sort_values().iloc[-(embargo_days):]
-        embargo_mask = ts.isin(embargo_cutoff)
-        train_mask = train_mask & ~embargo_mask
-
-        # Drop NaN labels
+        # Drop NaN labels first, then apply embargo to valid rows only
         valid_labels = labels.notna()
         train_mask = train_mask & valid_labels
         test_mask = test_mask & valid_labels
+
+        # Apply embargo: remove last embargo_days valid rows from training
+        train_timestamps = ts[train_mask]
+        if len(train_timestamps) == 0:
+            continue
+        embargo_cutoff = train_timestamps.sort_values().iloc[-embargo_days:]
+        embargo_mask = ts.isin(embargo_cutoff)
+        train_mask = train_mask & ~embargo_mask
 
         X_train = features_df.loc[train_mask].reset_index(drop=True)
         y_train = labels.loc[train_mask].map(LABEL_MAP).values
@@ -147,7 +147,7 @@ def run_walk_forward(
     Args:
         features_df: DataFrame with 'timestamp' + 12 feature columns.
         labels: Series of "UP"/"FLAT"/"DOWN" labels.
-        prices: SPY close prices aligned with features_df.
+        prices: SPY close prices, must share the same RangeIndex as features_df.
         params: LightGBM parameters (optional, defaults used otherwise).
         save_dir: Directory to save models and results (optional).
         signal_threshold: Entry/exit threshold for backtester.
@@ -159,6 +159,7 @@ def run_walk_forward(
             fold_models: list of trained LightGBM Boosters
             fold_predictions: list of signal score arrays
     """
+    prices = prices.reset_index(drop=True)
     folds = walk_forward_splits(features_df, labels)
     ts = pd.to_datetime(features_df["timestamp"])
 
@@ -221,6 +222,8 @@ def _daily_returns_from_trades(trades: list[dict], n_days: int) -> pd.Series:
         if exit_ > entry:
             daily_pnl = t["pnl"] / (exit_ - entry)
             daily[entry:exit_] = daily_pnl
+        elif exit_ == entry:
+            daily[entry] += t["pnl"]
     return pd.Series(daily)
 
 
