@@ -15,7 +15,7 @@ def backtest_signals(
 
     Entry: LONG when signal > threshold, SHORT when signal < -threshold.
     Exit: signal crosses opposite threshold, or time_stop bars elapsed.
-    Cost: cost_bps applied as round-trip (half on entry, half on exit).
+    Cost: cost_bps round-trip cost deducted from PnL.
 
     Args:
         prices: Close prices, same index as signals.

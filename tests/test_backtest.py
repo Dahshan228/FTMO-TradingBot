@@ -1,6 +1,5 @@
 import numpy as np
 import pandas as pd
-import pytest
 
 from src.model.backtest import backtest_signals, compute_metrics
 
@@ -37,7 +36,7 @@ class TestBacktestSignals:
         signals = pd.Series([0.5, 0.5, 0.5, -0.5, -0.5])
         trades = backtest_signals(prices, signals, threshold=0.3, cost_bps=0)
         assert len(trades) >= 1
-        assert trades[0]["exit_bar"] is not None
+        assert trades[0]["exit_bar"] == 3
 
     def test_time_stop_after_5_bars(self):
         """Position closes after 5 bars if no other exit."""
