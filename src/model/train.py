@@ -237,3 +237,58 @@ def _save_results(save_dir: str, models: list, metrics: list[dict]):
 
     with open(path / "fold_metrics.json", "w") as f:
         json.dump(metrics, f, indent=2, default=str)
+
+
+def tune_hyperparameters(
+    features_df: pd.DataFrame,
+    labels: pd.Series,
+    prices: pd.Series,
+    n_trials: int = 100,
+    signal_threshold: float = 0.3,
+    cost_bps: float = 10,
+) -> dict:
+    """Find best LightGBM hyperparameters via Optuna.
+
+    Objective: median walk-forward Sharpe across all folds.
+
+    Args:
+        features_df: DataFrame with 'timestamp' + feature columns.
+        labels: Series of "UP"/"FLAT"/"DOWN" labels.
+        prices: SPY close prices, must share the same RangeIndex as features_df.
+        n_trials: Number of Optuna trials.
+        signal_threshold: Backtester entry/exit threshold.
+        cost_bps: Round-trip cost in basis points.
+
+    Returns:
+        Dict of best LightGBM parameters.
+    """
+    import optuna
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def objective(trial):
+        params = {
+            "num_leaves": trial.suggest_int("num_leaves", 15, 63),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "min_child_samples": trial.suggest_int("min_child_samples", 20, 200),
+            "n_estimators": trial.suggest_int("n_estimators", 100, 1000),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10, log=True),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+        }
+
+        result = run_walk_forward(
+            features_df, labels, prices,
+            params=params,
+            signal_threshold=signal_threshold,
+            cost_bps=cost_bps,
+        )
+
+        sharpes = [m["sharpe"] for m in result["fold_metrics"]]
+        return float(np.median(sharpes))
+
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=n_trials)
+
+    return study.best_params
