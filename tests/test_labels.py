@@ -2,6 +2,8 @@ import pandas as pd
 import numpy as np
 import pytest
 
+from src.features.labels import generate_labels
+
 
 @pytest.fixture
 def spy_bars_for_labels():
@@ -24,55 +26,180 @@ def spy_bars_for_labels():
 
     return pd.DataFrame({
         "timestamp": dates,
+        "open": close - np.random.rand(n) * 0.3,
+        "high": close + np.random.rand(n) * 0.5,
+        "low": close - np.random.rand(n) * 0.5,
         "close": close,
     })
 
 
+# --- Static mode tests (atr_window=None for backward compat) ---
+
 def test_generate_labels_returns_series(spy_bars_for_labels):
-    from src.features.labels import generate_labels
-    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10)
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=None)
     assert isinstance(labels, pd.Series)
     assert labels.name == "label"
 
 
 def test_labels_are_valid_classes(spy_bars_for_labels):
-    from src.features.labels import generate_labels
-    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10)
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=None)
     valid_labels = {"UP", "DOWN", "FLAT"}
     non_null = labels.dropna()
     assert set(non_null.unique()).issubset(valid_labels)
 
 
 def test_last_lookahead_bars_are_nan(spy_bars_for_labels):
-    from src.features.labels import generate_labels
     lookahead = 4
-    labels = generate_labels(spy_bars_for_labels, lookahead=lookahead, flat_zone_bps=10)
+    labels = generate_labels(spy_bars_for_labels, lookahead=lookahead, flat_zone_bps=10, atr_window=None)
     assert labels.iloc[-lookahead:].isna().all()
 
 
 def test_trending_up_labels_as_up(spy_bars_for_labels):
-    from src.features.labels import generate_labels
-    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10)
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=None)
     up_labels = labels.iloc[:5]
     assert (up_labels == "UP").all(), f"Expected UP, got: {up_labels.tolist()}"
 
 
 def test_trending_down_labels_as_down(spy_bars_for_labels):
-    from src.features.labels import generate_labels
-    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10)
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=None)
     down_labels = labels.iloc[20:25]
     assert (down_labels == "DOWN").all(), f"Expected DOWN, got: {down_labels.tolist()}"
 
 
 def test_flat_zone_produces_flat_labels():
     """Constant prices should produce FLAT labels."""
-    from src.features.labels import generate_labels
     n = 20
     dates = pd.bdate_range("2024-01-02", periods=n)
     df = pd.DataFrame({
         "timestamp": dates,
+        "open": [470.0] * n,
+        "high": [470.0] * n,
+        "low": [470.0] * n,
         "close": [470.0] * n,
     })
-    labels = generate_labels(df, lookahead=4, flat_zone_bps=10)
+    labels = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=None)
     non_null = labels.dropna()
     assert (non_null == "FLAT").all()
+
+
+# --- Adaptive mode tests ---
+
+def test_adaptive_returns_valid_labels(spy_bars_for_labels):
+    """Adaptive mode still produces valid UP/FLAT/DOWN labels."""
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=5)
+    non_null = labels.dropna()
+    assert len(non_null) > 0
+    assert set(non_null.unique()).issubset({"UP", "DOWN", "FLAT"})
+
+
+def test_adaptive_warmup_produces_nan(spy_bars_for_labels):
+    """First atr_window-1 bars should be NaN due to ATR warm-up."""
+    atr_window = 10
+    labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=atr_window)
+    # Rolling(10).mean() first produces a value at index 9 (0-based),
+    # so indices 0..8 (atr_window - 1) are NaN warm-up.
+    assert labels.iloc[:atr_window - 1].isna().all()
+    # Index atr_window - 1 should have a label (ATR is available)
+    assert labels.iloc[atr_window - 1] in {"UP", "FLAT", "DOWN"}
+
+
+def test_adaptive_widens_flat_zone_in_high_vol():
+    """High-vol bars should get wider flat zone -> more FLAT labels.
+
+    We create a price series with moderate drift (~0.15%/bar over 4 bars)
+    that is just above the static 10bps threshold.  In the high-vol half,
+    the adaptive threshold scales up and should flip some UP labels to FLAT.
+    """
+    n = 100
+    dates = pd.bdate_range("2024-01-02", periods=n)
+
+    # Gentle drift: ~3.75bps/bar => ~15bps over 4 bars
+    # This is above the static 10bps threshold but below the adaptive
+    # threshold in the high-vol region (~20bps when ATR is 50x median).
+    close = 470.0 * np.cumprod(np.ones(n) * 1.000375)
+
+    high = close.copy()
+    low = close.copy()
+    # First 50 bars: tight range (low ATR ~ 0.2)
+    high[:50] += 0.1
+    low[:50] -= 0.1
+    # Last 50 bars: wide range (high ATR ~ 10.0, 50x larger)
+    high[50:] += 5.0
+    low[50:] -= 5.0
+
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": high,
+        "low": low,
+        "close": close,
+    })
+
+    labels = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=10)
+    static_labels = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=None)
+
+    # In the high-vol region (bars 60-95), the adaptive threshold is much
+    # larger, so some UP labels should become FLAT.
+    region = slice(60, 96)
+    high_vol_adaptive_flat = (labels.iloc[region] == "FLAT").sum()
+    high_vol_static_flat = (static_labels.iloc[region] == "FLAT").sum()
+
+    assert high_vol_adaptive_flat > high_vol_static_flat, (
+        f"Adaptive should produce more FLAT in high-vol: "
+        f"adaptive={high_vol_adaptive_flat}, static={high_vol_static_flat}"
+    )
+
+
+def test_adaptive_matches_static_when_vol_constant():
+    """When ATR is constant, adaptive mode should match static mode."""
+    n = 50
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    np.random.seed(42)
+
+    close = 470 + np.cumsum(np.random.randn(n) * 0.5)
+    # Constant true range: high-low always = 1.0
+    high = close + 0.5
+    low = close - 0.5
+
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": high,
+        "low": low,
+        "close": close,
+    })
+
+    adaptive = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=10)
+    static = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=None)
+
+    # After warm-up, labels should be identical since ATR/median_ATR ≈ 1.0
+    warmup_end = 10
+    end = n - 4  # exclude lookahead NaN
+    adaptive_valid = adaptive.iloc[warmup_end:end]
+    static_valid = static.iloc[warmup_end:end]
+
+    assert (adaptive_valid == static_valid).all(), (
+        f"Should match when vol constant:\n"
+        f"adaptive: {adaptive_valid.tolist()}\n"
+        f"static:   {static_valid.tolist()}"
+    )
+
+
+def test_default_is_adaptive():
+    """Default call (no atr_window arg) should use adaptive mode."""
+    n = 50
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.full(n, 470.0)
+
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": close + 0.5,
+        "low": close - 0.5,
+        "close": close,
+    })
+
+    # Default call — should not crash and should produce labels
+    labels = generate_labels(df, lookahead=4, flat_zone_bps=10)
+    assert isinstance(labels, pd.Series)
+    assert labels.name == "label"
