@@ -1,0 +1,147 @@
+"""Full training pipeline — run from project root.
+
+Usage:
+    python -m src.model.run_training
+    python -m src.model.run_training --tune --n-trials 50
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+
+import pandas as pd
+
+from src.config import load_config
+from src.data.database import Database
+from src.features.engine import compute_features
+from src.features.labels import generate_labels
+from src.model.train import run_walk_forward, tune_hyperparameters, walk_forward_splits
+from src.model.shap_audit import compute_fold_shap, stability_report
+from src.model.validate import run_promotion_gate, save_promotion_result
+
+logger = logging.getLogger(__name__)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train LightGBM walk-forward pipeline")
+    parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning first")
+    parser.add_argument("--n-trials", type=int, default=100, help="Optuna trials (default 100)")
+    parser.add_argument("--save-dir", type=str, default="models", help="Output directory")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+    config = load_config()
+    save_dir = args.save_dir
+
+    # 1. Load data
+    logger.info("Loading data from database...")
+    db = Database(config["data"]["db_path"])
+    tickers = config["data"]["tickers"]
+    bars = {ticker: db.get_bars(ticker) for ticker in tickers}
+    db.close()
+
+    # 2. Compute features + labels
+    logger.info("Computing features...")
+    features_df = compute_features(bars)
+    spy_bars = bars["SPY"]
+    labels = generate_labels(spy_bars, lookahead=config["model"]["lookahead_bars"],
+                             flat_zone_bps=config["model"]["flat_zone_bps"])
+    prices = spy_bars["close"].reset_index(drop=True)
+
+    # Align lengths
+    n = min(len(features_df), len(labels), len(prices))
+    features_df = features_df.iloc[:n].reset_index(drop=True)
+    labels = labels.iloc[:n].reset_index(drop=True)
+    prices = prices.iloc[:n].reset_index(drop=True)
+
+    # Drop NaN rows
+    valid = features_df.drop(columns=["timestamp"]).notna().all(axis=1) & labels.notna()
+    features_df = features_df.loc[valid].reset_index(drop=True)
+    labels = labels.loc[valid].reset_index(drop=True)
+    prices = prices.loc[valid].reset_index(drop=True)
+
+    logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
+
+    # 3. Optional: tune hyperparameters
+    params = None
+    if args.tune:
+        logger.info(f"Tuning hyperparameters ({args.n_trials} trials)...")
+        params = tune_hyperparameters(features_df, labels, prices, n_trials=args.n_trials)
+        logger.info(f"Best params: {params}")
+        Path(save_dir).mkdir(parents=True, exist_ok=True)
+        with open(Path(save_dir) / "best_params.json", "w") as f:
+            json.dump(params, f, indent=2)
+
+    # 4. Run walk-forward
+    logger.info("Running walk-forward CV...")
+    threshold = config["model"]["signal_threshold"]
+    result = run_walk_forward(features_df, labels, prices,
+                              params=params, save_dir=save_dir,
+                              signal_threshold=threshold, cost_bps=10)
+
+    # 5. SHAP audit
+    logger.info("Running SHAP stability audit...")
+    feature_cols = [c for c in features_df.columns if c != "timestamp"]
+    folds = walk_forward_splits(features_df, labels)
+    per_fold_shap = []
+    for i, (model, fold) in enumerate(zip(result["fold_models"], folds)):
+        X_test = fold["X_test"][feature_cols]
+        shap_vals = compute_fold_shap(model, X_test)
+        per_fold_shap.append(shap_vals)
+        logger.info(f"  Fold {i+1} SHAP computed")
+
+    shap_rpt = stability_report(per_fold_shap)
+
+    # Save SHAP report
+    Path(save_dir).mkdir(parents=True, exist_ok=True)
+    with open(Path(save_dir) / "shap_report.json", "w") as f:
+        json.dump(shap_rpt, f, indent=2, default=str)
+
+    unstable = [k for k, v in shap_rpt.items()
+                if k != "_all_stable" and isinstance(v, dict) and not v.get("stable", True)]
+    if unstable:
+        logger.warning(f"UNSTABLE features: {unstable}")
+    else:
+        logger.info("All features SHAP-stable")
+
+    # 6. Promotion gate
+    logger.info("Running promotion gate...")
+    gate = run_promotion_gate(result["fold_metrics"], shap_rpt)
+    save_promotion_result(gate, save_dir)
+
+    if gate["passed"]:
+        logger.info("=== PROMOTION GATE: PASSED ===")
+    else:
+        failed = [k for k, v in gate["criteria"].items() if not v]
+        logger.warning(f"=== PROMOTION GATE: FAILED === ({failed})")
+
+    # Print summary
+    print("\n" + "=" * 60)
+    print("WALK-FORWARD RESULTS")
+    print("=" * 60)
+    for m in result["fold_metrics"]:
+        status = "PROFIT" if m["net_return"] > 0 else "LOSS"
+        print(f"  {m['test_year']}: {status:6s} | "
+              f"Sharpe={m['sharpe']:+.2f} | "
+              f"Return={m['net_return']:+.4f} | "
+              f"DD={m['max_drawdown']:.2%} | "
+              f"Trades={m['num_trades']}")
+    print("-" * 60)
+    d = gate["details"]
+    print(f"  Profitable folds: {d['folds_profitable_count']}/7")
+    print(f"  Median Sharpe:    {d['median_sharpe']:.2f}")
+    print(f"  Worst drawdown:   {d['worst_drawdown']:.2%}")
+    print(f"  Edge (WR x PR):   {d['edge']:.2f}")
+    print(f"  Profit factor:    {d['median_profit_factor']:.2f}")
+    print(f"  SHAP stable:      {'YES' if shap_rpt['_all_stable'] else 'NO'}")
+    print("=" * 60)
+    print(f"  GATE: {'PASSED' if gate['passed'] else 'FAILED'}")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
