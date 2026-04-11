@@ -22,9 +22,14 @@ def compute_fold_shap(model: lgb.Booster, X_test: pd.DataFrame) -> dict[str, flo
     explainer = shap.TreeExplainer(model)
     shap_values = explainer.shap_values(X_test)
 
-    # shap_values is a list of 3 arrays (one per class) for multiclass
+    # shap_values format varies by shap version:
+    #   list of 3 arrays (n_samples, n_features) — older shap
+    #   single 3D array (n_samples, n_features, n_classes) — newer shap
     # Use class 2 (UP) — positive means "pushes toward UP"
-    up_shap = shap_values[2]
+    if isinstance(shap_values, list):
+        up_shap = shap_values[2]
+    else:
+        up_shap = shap_values[:, :, 2]
 
     return {
         col: float(np.mean(up_shap[:, i]))
