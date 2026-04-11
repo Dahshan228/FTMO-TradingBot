@@ -20,7 +20,7 @@ def test_config_has_expected_values():
     config = load_config()
     assert config["broker"]["symbol"] == "SPY"
     assert config["model"]["type"] == "lightgbm"
-    assert config["execution"]["kelly_fraction"] == 0.25
+    assert config["execution"]["kelly_fraction"] == 0.10
     assert config["risk"]["kill_switch_pct"] == 0.06
 
 
