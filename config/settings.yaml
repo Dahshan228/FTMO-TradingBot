@@ -39,7 +39,7 @@ model:
     - macd_signal
 
 execution:
-  kelly_fraction: 0.25
+  kelly_fraction: 0.10
   max_position_pct: 0.10
   atr_stop_loss_mult: 1.5
   atr_take_profit_mult: 3.0
