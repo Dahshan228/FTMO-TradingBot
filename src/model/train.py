@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from src.model.backtest import backtest_signals, compute_metrics
+from src.model.predict import signal_score_from_proba
+
+logger = logging.getLogger(__name__)
+
+# Walk-forward fold definitions: (train_end_year, test_year)
+FOLD_DEFS = [
+    (2012, 2013),
+    (2014, 2015),
+    (2016, 2017),
+    (2018, 2019),
+    (2020, 2021),
+    (2022, 2023),
+    (2024, 2025),
+]
+
+EMBARGO_DAYS = 5  # trading days between train and test
+
+LABEL_MAP = {"DOWN": 0, "FLAT": 1, "UP": 2}
+
+DEFAULT_PARAMS = {
+    "objective": "multiclass",
+    "num_class": 3,
+    "metric": "multi_logloss",
+    "verbosity": -1,
+    "seed": 42,
+    "n_jobs": -1,
+    "num_leaves": 31,
+    "learning_rate": 0.05,
+    "min_child_samples": 50,
+    "n_estimators": 500,
+    "reg_alpha": 0.1,
+    "reg_lambda": 0.1,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+}
+
+
+def walk_forward_splits(
+    features_df: pd.DataFrame,
+    labels: pd.Series,
+    embargo_days: int = EMBARGO_DAYS,
+) -> list[dict]:
+    """Generate purged walk-forward CV splits.
+
+    Args:
+        features_df: DataFrame with 'timestamp' column + 12 feature columns.
+        labels: Series of "UP"/"FLAT"/"DOWN" labels, aligned with features_df.
+        embargo_days: Trading days to skip between train and test.
+
+    Returns:
+        List of fold dicts, each with:
+            X_train, y_train, X_test, y_test (DataFrames/arrays)
+            train_end_year, test_year (ints for logging)
+    """
+    ts = pd.to_datetime(features_df["timestamp"])
+    feature_cols = [c for c in features_df.columns if c != "timestamp"]
+
+    folds = []
+    for train_end_year, test_year in FOLD_DEFS:
+        # Training: all data up to end of train_end_year
+        train_mask = ts.dt.year <= train_end_year
+
+        # Test: all data in test_year
+        test_mask = ts.dt.year == test_year
+
+        # Drop NaN labels first, then apply embargo to valid rows only
+        valid_labels = labels.notna()
+        train_mask = train_mask & valid_labels
+        test_mask = test_mask & valid_labels
+
+        # Apply embargo: remove last embargo_days valid rows from training
+        train_timestamps = ts[train_mask]
+        if len(train_timestamps) == 0:
+            continue
+        embargo_cutoff = train_timestamps.sort_values().iloc[-embargo_days:]
+        embargo_mask = ts.isin(embargo_cutoff)
+        train_mask = train_mask & ~embargo_mask
+
+        X_train = features_df.loc[train_mask].reset_index(drop=True)
+        y_train = labels.loc[train_mask].map(LABEL_MAP).values
+        X_test = features_df.loc[test_mask].reset_index(drop=True)
+        y_test = labels.loc[test_mask].map(LABEL_MAP).values
+
+        folds.append({
+            "X_train": X_train,
+            "y_train": y_train,
+            "X_test": X_test,
+            "y_test": y_test,
+            "train_end_year": train_end_year,
+            "test_year": test_year,
+        })
+
+    return folds
+
+
+def train_fold(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_test: pd.DataFrame,
+    params: dict | None = None,
+) -> tuple[lgb.Booster, np.ndarray]:
+    """Train LightGBM on one fold and predict on test set.
+
+    Args:
+        X_train: Training features (no timestamp column).
+        y_train: Training labels (0=DOWN, 1=FLAT, 2=UP).
+        X_test: Test features (no timestamp column).
+        params: LightGBM parameters. Defaults to DEFAULT_PARAMS.
+
+    Returns:
+        (trained model, test probabilities array of shape (n_test, 3))
+    """
+    p = {**DEFAULT_PARAMS, **(params or {})}
+    n_estimators = p.pop("n_estimators", 500)
+
+    # Drop timestamp if present
+    feature_cols = [c for c in X_train.columns if c != "timestamp"]
+    train_data = lgb.Dataset(X_train[feature_cols], label=y_train)
+
+    model = lgb.train(p, train_data, num_boost_round=n_estimators)
+    proba = model.predict(X_test[feature_cols])
+    return model, proba
+
+
+def run_walk_forward(
+    features_df: pd.DataFrame,
+    labels: pd.Series,
+    prices: pd.Series,
+    params: dict | None = None,
+    save_dir: str | None = None,
+    signal_threshold: float = 0.3,
+    cost_bps: float = 10,
+) -> dict:
+    """Run full walk-forward CV: train each fold, backtest, collect metrics.
+
+    Args:
+        features_df: DataFrame with 'timestamp' + 12 feature columns.
+        labels: Series of "UP"/"FLAT"/"DOWN" labels.
+        prices: SPY close prices, must share the same RangeIndex as features_df.
+        params: LightGBM parameters (optional, defaults used otherwise).
+        save_dir: Directory to save models and results (optional).
+        signal_threshold: Entry/exit threshold for backtester.
+        cost_bps: Round-trip cost in basis points.
+
+    Returns:
+        Dict with:
+            fold_metrics: list of per-fold metric dicts
+            fold_models: list of trained LightGBM Boosters
+            fold_predictions: list of signal score arrays
+    """
+    prices = prices.reset_index(drop=True)
+    folds = walk_forward_splits(features_df, labels)
+    ts = pd.to_datetime(features_df["timestamp"])
+
+    fold_metrics = []
+    fold_models = []
+    fold_predictions = []
+
+    for i, fold in enumerate(folds):
+        logger.info(f"Fold {i+1}: train ≤{fold['train_end_year']} → test {fold['test_year']}")
+
+        model, proba = train_fold(fold["X_train"], fold["y_train"], fold["X_test"], params)
+        signals = np.array([signal_score_from_proba(row) for row in proba])
+
+        # Get prices for test period
+        test_mask = ts.dt.year == fold["test_year"]
+        valid_labels = labels.notna()
+        test_mask = test_mask & valid_labels
+        test_prices = prices.loc[test_mask].reset_index(drop=True)
+
+        signal_series = pd.Series(signals)
+
+        # Backtest
+        trades = backtest_signals(test_prices, signal_series,
+                                  threshold=signal_threshold, cost_bps=cost_bps)
+
+        # Daily returns for Sharpe/drawdown
+        daily_returns = _daily_returns_from_trades(trades, len(test_prices))
+
+        metrics = compute_metrics(trades, daily_returns)
+        metrics["test_year"] = fold["test_year"]
+        fold_metrics.append(metrics)
+        fold_models.append(model)
+        fold_predictions.append(signals)
+
+        logger.info(f"  Fold {i+1} result: {metrics['num_trades']} trades, "
+                     f"Sharpe={metrics['sharpe']:.2f}, "
+                     f"net_return={metrics['net_return']:.4f}")
+
+    # Save if requested
+    if save_dir:
+        _save_results(save_dir, fold_models, fold_metrics)
+
+    return {
+        "fold_metrics": fold_metrics,
+        "fold_models": fold_models,
+        "fold_predictions": fold_predictions,
+    }
+
+
+def _daily_returns_from_trades(trades: list[dict], n_days: int) -> pd.Series:
+    """Convert trade list to daily return series.
+
+    Simple approach: spread each trade's PnL evenly across its holding period.
+    Days with no position get 0 return.
+    """
+    daily = np.zeros(n_days)
+    for t in trades:
+        entry = t["entry_bar"]
+        exit_ = t["exit_bar"]
+        if exit_ > entry:
+            daily_pnl = t["pnl"] / (exit_ - entry)
+            daily[entry:exit_] = daily_pnl
+        elif exit_ == entry:
+            daily[entry] += t["pnl"]
+    return pd.Series(daily)
+
+
+def _save_results(save_dir: str, models: list, metrics: list[dict]):
+    """Save models and metrics to disk."""
+    path = Path(save_dir)
+    path.mkdir(parents=True, exist_ok=True)
+
+    for i, model in enumerate(models):
+        model.save_model(str(path / f"fold_{i+1}.lgb"))
+
+    with open(path / "fold_metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2, default=str)
+
+
+def tune_hyperparameters(
+    features_df: pd.DataFrame,
+    labels: pd.Series,
+    prices: pd.Series,
+    n_trials: int = 100,
+    signal_threshold: float = 0.3,
+    cost_bps: float = 10,
+) -> dict:
+    """Find best LightGBM hyperparameters via Optuna.
+
+    Objective: median walk-forward Sharpe across all folds.
+
+    Args:
+        features_df: DataFrame with 'timestamp' + feature columns.
+        labels: Series of "UP"/"FLAT"/"DOWN" labels.
+        prices: SPY close prices, must share the same RangeIndex as features_df.
+        n_trials: Number of Optuna trials.
+        signal_threshold: Backtester entry/exit threshold.
+        cost_bps: Round-trip cost in basis points.
+
+    Returns:
+        Dict of best LightGBM parameters.
+    """
+    import optuna
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def objective(trial):
+        params = {
+            "num_leaves": trial.suggest_int("num_leaves", 15, 63),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "min_child_samples": trial.suggest_int("min_child_samples", 20, 200),
+            "n_estimators": trial.suggest_int("n_estimators", 100, 1000),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10, log=True),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+        }
+
+        result = run_walk_forward(
+            features_df, labels, prices,
+            params=params,
+            signal_threshold=signal_threshold,
+            cost_bps=cost_bps,
+        )
+
+        sharpes = [m["sharpe"] for m in result["fold_metrics"]]
+        return float(np.median(sharpes))
+
+    study = optuna.create_study(direction="maximize")
+    study.optimize(objective, n_trials=n_trials)
+
+    return study.best_params
