@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pytest
+
+from src.risk.risk_manager import RiskManager
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+BASE_TIME = datetime(2024, 1, 15, 9, 30, 0)
+
+def make_manager(
+    circuit_breaker_count: int = 3,
+    circuit_breaker_window_min: int = 60,
+    kill_switch_pct: float = 0.20,
+    daily_loss_limit_pct: float = 0.15,
+) -> RiskManager:
+    return RiskManager(
+        circuit_breaker_count=circuit_breaker_count,
+        circuit_breaker_window_min=circuit_breaker_window_min,
+        kill_switch_pct=kill_switch_pct,
+        daily_loss_limit_pct=daily_loss_limit_pct,
+    )
+
+
+# ---------------------------------------------------------------------------
+# TestCircuitBreaker
+# ---------------------------------------------------------------------------
+
+class TestCircuitBreaker:
+    def test_allows_after_two_stops(self):
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(-0.01, "stop_loss", t)
+        rm.record_exit(-0.01, "stop_loss", t + timedelta(minutes=10))
+        allowed, reason = rm.can_trade(t + timedelta(minutes=20))
+        assert allowed is True
+        assert reason == ""
+
+    def test_blocks_after_three_stops_in_window(self):
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(-0.01, "stop_loss", t)
+        rm.record_exit(-0.01, "stop_loss", t + timedelta(minutes=10))
+        rm.record_exit(-0.01, "stop_loss", t + timedelta(minutes=20))
+        allowed, reason = rm.can_trade(t + timedelta(minutes=25))
+        assert allowed is False
+        assert reason == "circuit_breaker"
+
+    def test_unblocks_after_cooldown(self):
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(-0.01, "stop_loss", t)
+        rm.record_exit(-0.01, "stop_loss", t + timedelta(minutes=10))
+        rm.record_exit(-0.01, "stop_loss", t + timedelta(minutes=20))
+        # 160 minutes after the last stop-loss — well past 2-hour cooldown
+        allowed, reason = rm.can_trade(t + timedelta(minutes=20 + 160))
+        assert allowed is True
+        assert reason == ""
+
+    def test_take_profit_doesnt_trigger_breaker(self):
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(0.02, "take_profit", t)
+        rm.record_exit(0.02, "take_profit", t + timedelta(minutes=10))
+        rm.record_exit(0.02, "take_profit", t + timedelta(minutes=20))
+        allowed, reason = rm.can_trade(t + timedelta(minutes=25))
+        assert allowed is True
+        assert reason == ""
+
+
+# ---------------------------------------------------------------------------
+# TestKillSwitch
+# ---------------------------------------------------------------------------
+
+class TestKillSwitch:
+    def test_allows_under_limit(self):
+        # Use a high daily limit so only kill switch is in play
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.15)
+        rm.record_exit(-0.05, "stop_loss", BASE_TIME)
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is True
+        assert reason == ""
+
+    def test_blocks_at_limit(self):
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.15)
+        rm.record_exit(-0.04, "stop_loss", BASE_TIME)
+        rm.record_exit(-0.03, "stop_loss", BASE_TIME + timedelta(minutes=5))
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=10))
+        assert allowed is False
+        assert reason == "kill_switch"
+
+    def test_kill_switch_not_reset_by_daily(self):
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.15)
+        rm.record_exit(-0.04, "stop_loss", BASE_TIME)
+        rm.record_exit(-0.03, "stop_loss", BASE_TIME + timedelta(minutes=5))
+        rm.reset_daily()
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(hours=24))
+        assert allowed is False
+        assert reason == "kill_switch"
+
+
+# ---------------------------------------------------------------------------
+# TestDailyLossLimit
+# ---------------------------------------------------------------------------
+
+class TestDailyLossLimit:
+    def test_allows_under_daily_limit(self):
+        rm = make_manager(daily_loss_limit_pct=0.03)
+        rm.record_exit(-0.02, "stop_loss", BASE_TIME)
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is True
+        assert reason == ""
+
+    def test_blocks_at_daily_limit(self):
+        rm = make_manager(daily_loss_limit_pct=0.03)
+        rm.record_exit(-0.02, "stop_loss", BASE_TIME)
+        rm.record_exit(-0.02, "take_profit", BASE_TIME + timedelta(minutes=5))
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=10))
+        assert allowed is False
+        assert reason == "daily_loss"
+
+    def test_reset_daily_clears_daily_pnl(self):
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.03)
+        rm.record_exit(-0.035, "stop_loss", BASE_TIME)
+        # blocked before reset
+        allowed, _ = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is False
+        rm.reset_daily()
+        # cumulative is -3.5% which is under kill switch (6%), so allowed after reset
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(hours=24))
+        assert allowed is True
+        assert reason == ""
+
+
+# ---------------------------------------------------------------------------
+# TestCanTrade
+# ---------------------------------------------------------------------------
+
+class TestCanTrade:
+    def test_fresh_manager_allows(self):
+        rm = make_manager()
+        allowed, reason = rm.can_trade(BASE_TIME)
+        assert allowed is True
+        assert reason == ""
