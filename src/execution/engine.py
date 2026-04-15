@@ -46,6 +46,7 @@ class ExecutionEngine:
         self._partial_profit_threshold = exec_cfg["partial_profit_threshold"]
         self._cooldown_bars = exec_cfg["cooldown_bars"]
         self._cooldown_minutes = exec_cfg["cooldown_minutes"]
+        self._time_stop_bars = exec_cfg.get("time_stop_bars", 20)
 
         self._signal_threshold = model_cfg["signal_threshold"]
 
@@ -241,7 +242,7 @@ class ExecutionEngine:
             trailing_stop_pct=self._trailing_stop_pct,
             partial_profit_pct=self._partial_profit_pct,
             partial_profit_threshold=self._partial_profit_threshold,
-            time_stop_bars=999999,
+            time_stop_bars=self._time_stop_bars,
             entry_bar=bar_idx,
         )
 
