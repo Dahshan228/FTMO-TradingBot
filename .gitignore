@@ -117,3 +117,4 @@ optuna_studies/
 *.db
 !data/.gitkeep
 /.claude
+CLAUDE.md
