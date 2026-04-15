@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class StopResult:
+    reason: str  # "stop_loss", "take_profit", "trailing_stop", "partial_profit", "time_stop"
+    exit_price: float
+    close_fraction: float = 1.0  # 1.0 = full close, 0.5 = partial
+
+
+@dataclass
+class StopState:
+    side: str
+    entry_price: float
+    entry_bar: int
+
+    stop_loss_price: float
+    take_profit_price: float
+
+    trailing_stop_pct: float
+    trailing_active: bool
+    trailing_stop_price: float
+    highest_price: float   # used for long
+    lowest_price: float    # used for short
+
+    partial_profit_pct: float
+    partial_profit_threshold: float
+    partial_taken: bool
+
+    time_stop_bars: int
+
+    @classmethod
+    def from_entry(
+        cls,
+        side: str,
+        entry_price: float,
+        atr: float,
+        atr_stop_loss_mult: float,
+        atr_take_profit_mult: float,
+        trailing_stop_pct: float,
+        partial_profit_pct: float,
+        partial_profit_threshold: float,
+        time_stop_bars: int,
+        entry_bar: int = 0,
+    ) -> StopState:
+        if side == "long":
+            stop_loss_price = entry_price - atr * atr_stop_loss_mult
+            take_profit_price = entry_price + atr * atr_take_profit_mult
+        else:  # short
+            stop_loss_price = entry_price + atr * atr_stop_loss_mult
+            take_profit_price = entry_price - atr * atr_take_profit_mult
+
+        return cls(
+            side=side,
+            entry_price=entry_price,
+            entry_bar=entry_bar,
+            stop_loss_price=stop_loss_price,
+            take_profit_price=take_profit_price,
+            trailing_stop_pct=trailing_stop_pct,
+            trailing_active=False,
+            trailing_stop_price=0.0,
+            highest_price=entry_price,
+            lowest_price=entry_price,
+            partial_profit_pct=partial_profit_pct,
+            partial_profit_threshold=partial_profit_threshold,
+            partial_taken=False,
+            time_stop_bars=time_stop_bars,
+        )
+
+
+def check_stops(
+    state: StopState,
+    bar_idx: int,
+    high: float,
+    low: float,
+    close: float,
+) -> StopResult | None:
+    """Check all stop conditions in priority order. Mutates state as needed."""
+
+    # 1. Stop loss (highest priority)
+    if state.side == "long":
+        if low <= state.stop_loss_price:
+            return StopResult(reason="stop_loss", exit_price=state.stop_loss_price)
+    else:  # short
+        if high >= state.stop_loss_price:
+            return StopResult(reason="stop_loss", exit_price=state.stop_loss_price)
+
+    # 2. Take profit
+    if state.side == "long":
+        if high >= state.take_profit_price:
+            return StopResult(reason="take_profit", exit_price=state.take_profit_price)
+    else:  # short
+        if low <= state.take_profit_price:
+            return StopResult(reason="take_profit", exit_price=state.take_profit_price)
+
+    # 3. Trailing stop — update highest/lowest, then check
+    if state.side == "long":
+        if high > state.highest_price:
+            state.highest_price = high
+
+        # Activate when unrealized gain >= trailing_stop_pct * 2
+        gain_pct = (state.highest_price - state.entry_price) / state.entry_price
+        if not state.trailing_active and gain_pct >= state.trailing_stop_pct * 2:
+            state.trailing_active = True
+
+        if state.trailing_active:
+            trail_price = state.highest_price * (1.0 - state.trailing_stop_pct)
+            state.trailing_stop_price = trail_price
+            if low <= trail_price:
+                return StopResult(reason="trailing_stop", exit_price=trail_price)
+    else:  # short
+        if low < state.lowest_price:
+            state.lowest_price = low
+
+        gain_pct = (state.entry_price - state.lowest_price) / state.entry_price
+        if not state.trailing_active and gain_pct >= state.trailing_stop_pct * 2:
+            state.trailing_active = True
+
+        if state.trailing_active:
+            trail_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
+            state.trailing_stop_price = trail_price
+            if high >= trail_price:
+                return StopResult(reason="trailing_stop", exit_price=trail_price)
+
+    # 4. Partial profit
+    if not state.partial_taken:
+        if state.side == "long":
+            gain_pct = (close - state.entry_price) / state.entry_price
+        else:
+            gain_pct = (state.entry_price - close) / state.entry_price
+
+        if gain_pct >= state.partial_profit_threshold:
+            state.partial_taken = True
+            return StopResult(
+                reason="partial_profit",
+                exit_price=close,
+                close_fraction=state.partial_profit_pct,
+            )
+
+    # 5. Time stop (lowest priority)
+    bars_held = bar_idx - state.entry_bar
+    if bars_held >= state.time_stop_bars:
+        return StopResult(reason="time_stop", exit_price=close)
+
+    return None

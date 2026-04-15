@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import pytest
+from src.execution.stops import StopResult, StopState, check_stops
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_state(
+    side: str = "long",
+    entry_price: float = 100.0,
+    atr: float = 2.0,
+    atr_stop_loss_mult: float = 1.5,
+    atr_take_profit_mult: float = 3.0,
+    trailing_stop_pct: float = 0.03,
+    partial_profit_pct: float = 0.50,
+    partial_profit_threshold: float = 0.04,
+    time_stop_bars: int = 20,
+    entry_bar: int = 0,
+) -> StopState:
+    return StopState.from_entry(
+        side=side,
+        entry_price=entry_price,
+        atr=atr,
+        atr_stop_loss_mult=atr_stop_loss_mult,
+        atr_take_profit_mult=atr_take_profit_mult,
+        trailing_stop_pct=trailing_stop_pct,
+        partial_profit_pct=partial_profit_pct,
+        partial_profit_threshold=partial_profit_threshold,
+        time_stop_bars=time_stop_bars,
+        entry_bar=entry_bar,
+    )
+
+
+# ---------------------------------------------------------------------------
+# TestStopLoss
+# ---------------------------------------------------------------------------
+
+class TestStopLoss:
+    def test_long_stop_loss_triggers(self):
+        # entry=100, atr=2, mult=1.5 → SL at 97. low=96 triggers it.
+        state = _make_state(side="long", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(state, bar_idx=1, high=98.0, low=96.0, close=97.5)
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(97.0)
+        assert result.close_fraction == pytest.approx(1.0)
+
+    def test_long_stop_loss_not_triggered(self):
+        # low=99 doesn't trigger SL at 97
+        state = _make_state(side="long", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(state, bar_idx=1, high=101.0, low=99.0, close=100.5)
+        assert result is None
+
+    def test_short_stop_loss_triggers(self):
+        # entry=100, atr=2, mult=1.5 → SL at 103. high=104 triggers it.
+        state = _make_state(side="short", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(state, bar_idx=1, high=104.0, low=100.5, close=101.0)
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(103.0)
+        assert result.close_fraction == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# TestTakeProfit
+# ---------------------------------------------------------------------------
+
+class TestTakeProfit:
+    def test_long_take_profit_triggers(self):
+        # entry=100, atr=2, tp_mult=3.0 → TP at 106. high=107 triggers it.
+        state = _make_state(side="long", entry_price=100.0, atr=2.0, atr_take_profit_mult=3.0)
+        result = check_stops(state, bar_idx=1, high=107.0, low=101.0, close=106.5)
+        assert result is not None
+        assert result.reason == "take_profit"
+        assert result.exit_price == pytest.approx(106.0)
+        assert result.close_fraction == pytest.approx(1.0)
+
+    def test_short_take_profit_triggers(self):
+        # entry=100, atr=2, tp_mult=3.0 → TP at 94. low=93 triggers it.
+        state = _make_state(side="short", entry_price=100.0, atr=2.0, atr_take_profit_mult=3.0)
+        result = check_stops(state, bar_idx=1, high=99.0, low=93.0, close=95.0)
+        assert result is not None
+        assert result.reason == "take_profit"
+        assert result.exit_price == pytest.approx(94.0)
+        assert result.close_fraction == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# TestTrailingStop
+# ---------------------------------------------------------------------------
+
+class TestTrailingStop:
+    def test_trailing_activates_and_triggers(self):
+        # Use high TP (10.0) and partial threshold (0.10) so they don't interfere.
+        # trailing_stop_pct=0.03, activation at gain >= 0.06 (pct*2)
+        # entry=100, trail activates when high reaches >=106
+        # Bar 1: high=104.5 → gain = 4.5% >= 3%*2=6%? No, 4.5% < 6%. Need high >= 106.
+        # Let's set entry=100, trailing_stop_pct=0.02 → activates at 4% gain (high>=104)
+        state = StopState.from_entry(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,   # SL way below — won't trigger
+            atr_take_profit_mult=100.0,  # TP way above — won't trigger
+            trailing_stop_pct=0.02,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.10,  # partial needs 10% gain — won't trigger
+            time_stop_bars=100,
+            entry_bar=0,
+        )
+        # Bar 1: high=104.5 → gain_pct from high = (104.5-100)/100 = 4.5% >= 4% → activates trail
+        # trail price = 104.5 * (1 - 0.02) = 102.41
+        result1 = check_stops(state, bar_idx=1, high=104.5, low=103.0, close=104.0)
+        assert result1 is None  # activates but doesn't trigger yet
+        assert state.trailing_active is True
+
+        # Bar 2: low drops below trail level (102.41) → triggers
+        result2 = check_stops(state, bar_idx=2, high=104.0, low=101.5, close=102.0)
+        assert result2 is not None
+        assert result2.reason == "trailing_stop"
+        assert result2.close_fraction == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# TestPartialProfit
+# ---------------------------------------------------------------------------
+
+class TestPartialProfit:
+    def test_partial_triggers_at_threshold(self):
+        # entry=100, threshold=0.04 → at close=104.2, partial fires with close_fraction=0.50
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,   # won't trigger
+            atr_take_profit_mult=100.0,  # won't trigger
+            trailing_stop_pct=0.50,     # activation requires 100% gain — won't trigger
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result = check_stops(state, bar_idx=1, high=104.5, low=104.0, close=104.2)
+        assert result is not None
+        assert result.reason == "partial_profit"
+        assert result.close_fraction == pytest.approx(0.50)
+
+    def test_partial_only_fires_once(self):
+        # After first partial, same price shouldn't fire again.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result1 = check_stops(state, bar_idx=1, high=104.5, low=104.0, close=104.2)
+        assert result1 is not None
+        assert result1.reason == "partial_profit"
+
+        result2 = check_stops(state, bar_idx=2, high=105.0, low=104.0, close=104.5)
+        assert result2 is None
+
+
+# ---------------------------------------------------------------------------
+# TestTimeStop
+# ---------------------------------------------------------------------------
+
+class TestTimeStop:
+    def test_time_stop_at_max_bars(self):
+        # entry_bar=0, time_stop_bars=20, bar_idx=20 → triggers.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,  # won't trigger
+            time_stop_bars=20,
+            entry_bar=0,
+        )
+        result = check_stops(state, bar_idx=20, high=100.5, low=99.5, close=100.2)
+        assert result is not None
+        assert result.reason == "time_stop"
+        assert result.exit_price == pytest.approx(100.2)
+        assert result.close_fraction == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# TestStopPriority
+# ---------------------------------------------------------------------------
+
+class TestStopPriority:
+    def test_stop_loss_beats_time_stop(self):
+        # Both SL and time stop on same bar → SL wins.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=1.5,   # SL at 97
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,
+            time_stop_bars=20,
+            entry_bar=0,
+        )
+        # bar_idx=20 triggers time stop; low=96 triggers SL → SL should win
+        result = check_stops(state, bar_idx=20, high=98.0, low=96.0, close=97.5)
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(97.0)
