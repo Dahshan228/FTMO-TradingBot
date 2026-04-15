@@ -1,0 +1,194 @@
+"""Backtest harness — feeds historical data through the real ExecutionEngine."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from src.execution.engine import ExecutionEngine
+
+
+@dataclass
+class BacktestResult:
+    equity_curve: pd.Series        # equity value per bar, indexed by timestamp
+    trades: list[dict]             # from engine.trade_log
+    summary: dict                  # total_return, sharpe, max_drawdown, win_rate, profit_factor, num_trades
+
+
+def run_backtest(
+    prices: pd.DataFrame,
+    signals: pd.Series,
+    atr: pd.Series,
+    config: dict,
+    initial_equity: float = 100_000,
+    win_rate: float = 0.55,
+    avg_win: float = 0.02,
+    avg_loss: float = 0.015,
+) -> BacktestResult:
+    """Run a backtest by feeding bars through ExecutionEngine.
+
+    Parameters
+    ----------
+    prices:
+        DataFrame with columns: timestamp, open, high, low, close, volume.
+    signals:
+        Signal scores per bar, aligned with prices rows.
+    atr:
+        ATR values per bar, aligned with prices rows.
+    config:
+        Full config dict with execution, model, risk sections.
+    initial_equity:
+        Starting portfolio value in dollars.
+    win_rate, avg_win, avg_loss:
+        Kelly sizing parameters forwarded to ExecutionEngine.
+    """
+    engine = ExecutionEngine(config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss)
+
+    equity = initial_equity
+    equity_values: list[float] = []
+    timestamps: list = []
+
+    prices_reset = prices.reset_index(drop=True)
+    n_bars = len(prices_reset)
+    signals_vals = signals.values
+    atr_vals = atr.values
+
+    for i in range(n_bars):
+        row = prices_reset.iloc[i]
+        timestamp = row["timestamp"]
+        open_ = float(row["open"])
+        high = float(row["high"])
+        low = float(row["low"])
+        close = float(row["close"])
+        signal = float(signals_vals[i])
+        atr_val = float(atr_vals[i])
+
+        prev_log_len = len(engine.trade_log)
+
+        actions = engine.on_bar(
+            bar_idx=i,
+            timestamp=timestamp,
+            open_=open_,
+            high=high,
+            low=low,
+            close=close,
+            signal=signal,
+            atr=atr_val,
+        )
+
+        # Process any new trade_log entries (full closes only; partial profits
+        # don't produce a trade_log entry in the current engine implementation)
+        new_log_len = len(engine.trade_log)
+        for trade in engine.trade_log[prev_log_len:new_log_len]:
+            pnl_dollars = trade["pnl"] * trade["size"] * equity
+            equity += pnl_dollars
+
+        # Record equity at end of bar (first bar records initial equity before
+        # any trade impact so that iloc[0] == initial_equity when no trade fires
+        # on bar 0, which is the expected behaviour for cooldown_bars > 0)
+        if i == 0:
+            # Check whether a trade closed on bar 0
+            if new_log_len > prev_log_len:
+                equity_values.append(equity)
+            else:
+                equity_values.append(initial_equity)
+        else:
+            equity_values.append(equity)
+
+        timestamps.append(timestamp)
+
+    # Force-close any open position at end of run
+    if engine.position is not None:
+        last_row = prices_reset.iloc[-1]
+        last_close = float(last_row["close"])
+        last_ts = last_row["timestamp"]
+        prev_log_len = len(engine.trade_log)
+        engine.on_bar(
+            bar_idx=n_bars,
+            timestamp=last_ts,
+            open_=last_close,
+            high=last_close,
+            low=last_close,
+            close=last_close,
+            signal=0.0,
+            atr=atr_vals[-1],
+        )
+        # If on_bar with signal=0 didn't close (signal reversal only fires on
+        # negative signal for long), close directly via _close_position
+        if engine.position is not None:
+            engine._close_position(n_bars, last_ts, last_close, "end_of_data")
+
+        new_log_len = len(engine.trade_log)
+        for trade in engine.trade_log[prev_log_len:new_log_len]:
+            pnl_dollars = trade["pnl"] * trade["size"] * equity
+            equity += pnl_dollars
+        # Update last bar equity
+        equity_values[-1] = equity
+
+    equity_curve = pd.Series(equity_values, index=pd.Index(timestamps, name="timestamp"))
+    summary = _compute_summary(engine.trade_log, equity_curve, initial_equity)
+
+    return BacktestResult(
+        equity_curve=equity_curve,
+        trades=engine.trade_log,
+        summary=summary,
+    )
+
+
+def _compute_summary(
+    trades: list[dict],
+    equity_curve: pd.Series,
+    initial_equity: float,
+) -> dict:
+    """Compute summary statistics from trades and equity curve."""
+    final_equity = float(equity_curve.iloc[-1])
+    total_return = (final_equity - initial_equity) / initial_equity
+
+    # Daily returns from equity curve
+    returns = equity_curve.pct_change().dropna()
+    if len(returns) > 1 and returns.std() > 0:
+        sharpe = float(returns.mean() / returns.std() * math.sqrt(252))
+    else:
+        sharpe = 0.0
+
+    # Max drawdown
+    running_max = equity_curve.cummax()
+    drawdowns = (equity_curve - running_max) / running_max
+    max_drawdown = float(drawdowns.min())
+
+    # Trade-level stats
+    num_trades = len(trades)
+    if num_trades == 0:
+        return {
+            "total_return": total_return,
+            "sharpe": sharpe,
+            "max_drawdown": max_drawdown,
+            "win_rate": 0.0,
+            "profit_factor": float("inf"),
+            "num_trades": 0,
+        }
+
+    pnls = [t["pnl"] for t in trades]
+    winners = [p for p in pnls if p > 0]
+    losers = [p for p in pnls if p <= 0]
+
+    win_rate = len(winners) / num_trades
+
+    sum_winners = sum(winners)
+    sum_losers = abs(sum(losers))
+    if sum_losers == 0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = sum_winners / sum_losers
+
+    return {
+        "total_return": total_return,
+        "sharpe": sharpe,
+        "max_drawdown": max_drawdown,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "num_trades": num_trades,
+    }
