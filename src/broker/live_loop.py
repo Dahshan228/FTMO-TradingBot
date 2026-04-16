@@ -9,11 +9,13 @@ import sys
 from datetime import date, datetime, timedelta
 
 from src.broker.adapter import BrokerAdapter
+from src.broker.calendar_updater import CalendarUpdater
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.state import StateManager
+from src.broker.stream import BarStream, StreamBar
 from src.execution.engine import ExecutionEngine, TradeAction
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,8 @@ class LiveTradingLoop:
         model_path: str | None = None,
         multi_ticker_fetcher: MultiTickerFetcher | None = None,
         metrics: TradeMetrics | None = None,
+        calendar_updater: CalendarUpdater | None = None,
+        bar_stream: BarStream | None = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -56,6 +60,8 @@ class LiveTradingLoop:
         self._state = state_manager
         self._notifier = notifier
         self._metrics = metrics
+        self._calendar_updater = calendar_updater
+        self._bar_stream = bar_stream
         self._running = False
         self._bar_count = 0
         self._last_signal_score: float = 0.0
@@ -80,21 +86,30 @@ class LiveTradingLoop:
         self._signal_cache_date: date | None = None
 
     def start(self) -> None:
-        """Start the scheduler. Blocks until stop() is called or signal received."""
+        """Start the scheduler. Blocks until stop() is called or signal received.
+
+        If a `bar_stream` was provided, bar ticks are driven by the websocket and
+        a BackgroundScheduler handles only the time-based jobs (daily reset,
+        summary, calendar refresh). Otherwise the BlockingScheduler polls at the
+        scheduled intervals for bar ticks.
+        """
+        from apscheduler.schedulers.background import BackgroundScheduler
         from apscheduler.schedulers.blocking import BlockingScheduler
         from apscheduler.triggers.cron import CronTrigger
 
         self._running = True
+        streaming = self._bar_stream is not None
 
-        scheduler = BlockingScheduler()
-        scheduler.add_job(
-            self.on_bar_tick,
-            CronTrigger(
-                minute="0,15,30,45",
-                day_of_week="mon-fri",
-            ),
-            id="bar_tick",
-        )
+        if streaming:
+            scheduler = BackgroundScheduler()
+        else:
+            scheduler = BlockingScheduler()
+            scheduler.add_job(
+                self.on_bar_tick,
+                CronTrigger(minute="0,15,30,45", day_of_week="mon-fri"),
+                id="bar_tick",
+            )
+
         open_h, open_m = self._market_open.split(":")
         scheduler.add_job(
             self._daily_reset,
@@ -106,23 +121,92 @@ class LiveTradingLoop:
             CronTrigger(hour=16, minute=15, day_of_week="mon-fri"),
             id="daily_summary",
         )
+        if self._calendar_updater is not None:
+            scheduler.add_job(
+                self._refresh_calendar,
+                CronTrigger(day_of_week="sun", hour=18, minute=0),
+                id="weekly_calendar_refresh",
+            )
 
         def _signal_handler(sig, frame):
             logger.info(f"Received signal {sig}, shutting down...")
             self.stop()
             scheduler.shutdown(wait=False)
+            if streaming and self._bar_stream is not None:
+                self._bar_stream.stop()
 
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
         mode = "paper" if "paper" in self._config["broker"].get("base_url", "") else "live"
         self._notifier.send_startup(mode)
-        logger.info(f"Live trading loop started in {mode} mode")
+        logger.info(f"Live trading loop started in {mode} mode"
+                    f"{' (websocket)' if streaming else ' (polling)'}")
 
         try:
-            scheduler.start()
+            if streaming:
+                scheduler.start()  # non-blocking
+                self._bar_stream.subscribe([self._symbol], self._on_stream_bar)
+                self._bar_stream.run()  # blocks until stop()
+            else:
+                scheduler.start()  # blocking
         except (KeyboardInterrupt, SystemExit):
             self.stop()
+            if streaming and self._bar_stream is not None:
+                self._bar_stream.stop()
+
+    def _on_stream_bar(self, bar: StreamBar) -> None:
+        """Handler for aggregated bars from the websocket. Runs the same tick
+        logic as the polling path, but uses the bar's OHLC directly instead of
+        fetching via REST.
+        """
+        try:
+            now = bar.timestamp
+            if not is_market_open(now, self._market_open, self._market_close):
+                return
+
+            close_h, close_m = map(int, self._market_close.split(":"))
+            minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
+            if self._force_close_eod and minutes_to_close <= 0 and self._engine.position is not None:
+                self._force_close(now)
+                return
+
+            # Pull recent history for ATR — stream gives us only one completed bar
+            bars = self._fetch_bars()
+            if bars.empty or len(bars) < 20:
+                logger.warning("Insufficient bar data, skipping stream tick")
+                return
+
+            signal_score = self._compute_signal(bars)
+            self._last_signal_score = signal_score
+            atr = self._compute_atr(bars)
+
+            if self._config.get("news", {}).get("enabled", False):
+                blocked, event_name = self._news_gate.should_block(now)
+                if blocked:
+                    logger.info(f"News gate blocked: {event_name}")
+                    return
+
+            self._bar_count += 1
+            actions = self._engine.on_bar(
+                bar_idx=self._bar_count,
+                timestamp=now,
+                open_=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                signal=signal_score,
+                atr=atr,
+            )
+
+            for action in actions:
+                self._execute_action(action, bar.close)
+
+            self._state.save_position(self._engine.position)
+
+        except Exception as e:
+            logger.exception(f"Error in _on_stream_bar: {e}")
+            self._notifier.send_error(str(e), context="stream_bar")
 
     def stop(self) -> None:
         """Graceful shutdown — persist state and notify."""
@@ -360,6 +444,25 @@ class LiveTradingLoop:
         logger.info("Daily reset")
         self._engine._risk_manager.reset_daily()
         self._bar_count = 0
+
+    def _refresh_calendar(self) -> None:
+        """Weekly economic calendar refresh. Runs Sunday 18:00."""
+        if self._calendar_updater is None:
+            return
+        try:
+            from datetime import date as _date
+            today = _date.today()
+            horizon = today + timedelta(days=90)
+            n = self._calendar_updater.update(today, horizon)
+            logger.info(f"Calendar refreshed: {n} events for {today}..{horizon}")
+            if n == 0:
+                self._notifier.send_error(
+                    "Provider returned no events; calendar not updated",
+                    context="weekly_calendar_refresh",
+                )
+        except Exception as e:
+            logger.exception(f"Calendar refresh failed: {e}")
+            self._notifier.send_error(str(e), context="weekly_calendar_refresh")
 
     def _send_daily_summary(self) -> None:
         """Send daily P&L summary via Discord."""

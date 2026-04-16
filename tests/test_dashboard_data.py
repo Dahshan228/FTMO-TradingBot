@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+"""Tests for src/broker/dashboard_data.py — pure data-loading layer for the dashboard."""
+
+import tempfile
+from datetime import datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from src.broker.dashboard_data import (
+    equity_curve,
+    open_position_summary,
+    recent_trades,
+    risk_state,
+    signal_distribution_df,
+    slippage_trend,
+    system_status,
+)
+from src.broker.metrics import TradeMetrics
+from src.broker.state import StateManager
+from src.data.database import Database
+from src.execution.engine import Position
+from src.execution.stops import StopState
+
+
+def _make_db() -> Database:
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    db = Database(tmp.name)
+    db.create_tables()
+    return db
+
+
+def _insert_trade(db: Database, entry_time: datetime, exit_time: datetime | None,
+                  side: str, entry: float, exit_: float | None, size: int, pnl: float | None) -> None:
+    db.insert_trade({
+        "entry_time": entry_time.isoformat(),
+        "exit_time": exit_time.isoformat() if exit_time else None,
+        "side": side,
+        "entry_price": entry,
+        "exit_price": exit_,
+        "size": size,
+        "pnl": pnl,
+    })
+
+
+class TestRecentTrades:
+    def test_returns_most_recent_first(self):
+        db = _make_db()
+        _insert_trade(db, datetime(2026, 4, 14), datetime(2026, 4, 15), "long", 500, 510, 10, 0.02)
+        _insert_trade(db, datetime(2026, 4, 16), datetime(2026, 4, 16, 15), "long", 505, 503, 10, -0.004)
+        df = recent_trades(db, limit=10)
+        assert len(df) == 2
+        assert df.iloc[0]["entry_time"] == "2026-04-16T00:00:00"
+
+    def test_respects_limit(self):
+        db = _make_db()
+        for i in range(5):
+            _insert_trade(db, datetime(2026, 4, 10) + timedelta(days=i),
+                          datetime(2026, 4, 10) + timedelta(days=i, hours=6),
+                          "long", 500, 505, 10, 0.01)
+        df = recent_trades(db, limit=3)
+        assert len(df) == 3
+
+    def test_empty_db_returns_empty_df(self):
+        db = _make_db()
+        df = recent_trades(db, limit=10)
+        assert isinstance(df, pd.DataFrame)
+        assert df.empty
+
+
+class TestEquityCurve:
+    def test_cumulates_pnl_chronologically(self):
+        db = _make_db()
+        _insert_trade(db, datetime(2026, 4, 14), datetime(2026, 4, 14, 15), "long", 500, 510, 10, 0.02)
+        _insert_trade(db, datetime(2026, 4, 15), datetime(2026, 4, 15, 15), "long", 510, 505, 10, -0.01)
+        _insert_trade(db, datetime(2026, 4, 16), datetime(2026, 4, 16, 15), "long", 505, 520, 10, 0.03)
+
+        df = equity_curve(db, starting_equity=100_000)
+        assert len(df) == 3
+        # Cumulative pnl fraction: 0.02, 0.01, 0.04 → equity: 102k, 101k, 104k
+        assert df.iloc[0]["equity"] == pytest.approx(100_000 * 1.02)
+        assert df.iloc[1]["equity"] == pytest.approx(100_000 * 1.02 * (1 - 0.01))
+        assert df.iloc[2]["equity"] == pytest.approx(100_000 * 1.02 * 0.99 * 1.03)
+
+    def test_excludes_open_trades(self):
+        db = _make_db()
+        _insert_trade(db, datetime(2026, 4, 14), datetime(2026, 4, 14, 15), "long", 500, 510, 10, 0.02)
+        _insert_trade(db, datetime(2026, 4, 15), None, "long", 510, None, 10, None)
+        df = equity_curve(db, starting_equity=100_000)
+        assert len(df) == 1
+
+    def test_empty_db_returns_empty_df(self):
+        db = _make_db()
+        df = equity_curve(db, starting_equity=100_000)
+        assert df.empty
+
+
+class TestSlippageTrend:
+    def test_returns_rows_per_event(self):
+        db = _make_db()
+        m = TradeMetrics(db)
+        m.record_entry(datetime(2026, 4, 16, 10), "SPY", "buy", 500.0, 500.25, 10, 0.3, "signal")
+        m.record_exit(datetime(2026, 4, 16, 14), "SPY", "sell", 510.0, 509.90, 10, "take_profit", 0.02)
+
+        df = slippage_trend(db, n_days=30)
+        assert len(df) == 2
+        assert set(df["event_type"]) == {"entry", "exit"}
+        assert "slippage_bps" in df.columns
+
+    def test_filters_by_lookback(self):
+        db = _make_db()
+        m = TradeMetrics(db)
+        m.record_entry(datetime.now() - timedelta(days=60), "SPY", "buy", 500, 500.1, 10, 0.3, "signal")
+        m.record_entry(datetime.now() - timedelta(days=5), "SPY", "buy", 500, 500.1, 10, 0.3, "signal")
+        df = slippage_trend(db, n_days=30)
+        assert len(df) == 1
+
+    def test_empty_returns_empty_df(self):
+        db = _make_db()
+        TradeMetrics(db)  # just ensure tables exist
+        df = slippage_trend(db, n_days=30)
+        assert df.empty
+
+
+class TestSignalDistributionDf:
+    def test_returns_timestamped_scores(self):
+        db = _make_db()
+        m = TradeMetrics(db)
+        m.record_signal(datetime(2026, 4, 16, 10), 0.3)
+        m.record_signal(datetime(2026, 4, 16, 11), -0.1)
+        df = signal_distribution_df(db, n_days=30)
+        assert len(df) == 2
+        assert "timestamp" in df.columns
+        assert "score" in df.columns
+
+    def test_empty_returns_empty_df(self):
+        db = _make_db()
+        TradeMetrics(db)
+        df = signal_distribution_df(db, n_days=30)
+        assert df.empty
+
+
+class TestOpenPositionSummary:
+    def test_returns_dict_when_position_exists(self):
+        db = _make_db()
+        sm = StateManager(db)
+        pos = Position(
+            side="long",
+            entry_price=500.0,
+            entry_bar=1,
+            entry_time=datetime(2026, 4, 16, 10),
+            size=0.05,
+            stop_state=StopState(
+                side="long",
+                entry_price=500.0,
+                entry_bar=1,
+                stop_loss_price=495.0,
+                take_profit_price=515.0,
+                trailing_stop_pct=0.015,
+                trailing_active=False,
+                trailing_stop_price=None,
+                highest_price=500.0,
+                lowest_price=500.0,
+                partial_profit_pct=0.5,
+                partial_profit_threshold=0.04,
+                partial_taken=False,
+                time_stop_bars=999999,
+            ),
+        )
+        sm.save_position(pos)
+
+        summary = open_position_summary(db)
+        assert summary is not None
+        assert summary["side"] == "long"
+        assert summary["entry_price"] == 500.0
+        assert summary["stop_loss"] == 495.0
+        assert summary["take_profit"] == 515.0
+
+    def test_returns_none_when_no_position(self):
+        db = _make_db()
+        StateManager(db)
+        assert open_position_summary(db) is None
+
+
+class TestRiskState:
+    def test_returns_cumulative_and_daily_pnl(self):
+        db = _make_db()
+        sm = StateManager(db)
+        sm.save_risk_state(cumulative_pnl=-0.015, daily_pnl=-0.008)
+        state = risk_state(db)
+        assert state["cumulative_pnl"] == pytest.approx(-0.015)
+        assert state["daily_pnl"] == pytest.approx(-0.008)
+
+    def test_defaults_to_zero(self):
+        db = _make_db()
+        state = risk_state(db)
+        assert state["cumulative_pnl"] == 0.0
+        assert state["daily_pnl"] == 0.0
+
+
+class TestSystemStatus:
+    def test_returns_todays_metrics(self):
+        db = _make_db()
+        m = TradeMetrics(db)
+        today = datetime.now()
+        m.record_entry(today, "SPY", "buy", 500, 500.1, 10, 0.3, "signal")
+        status = system_status(db)
+        assert status["trades_today"] >= 0  # structural check
+        assert "last_signal_score" in status

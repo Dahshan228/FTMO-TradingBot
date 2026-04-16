@@ -81,3 +81,5 @@ live:
   timezone: "US/Eastern"
   feature_lookback_days: 60
   force_close_eod: true
+  websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
+  websocket_feed: "iex"         # "iex" (free) or "sip" (paid)

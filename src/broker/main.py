@@ -9,11 +9,13 @@ import sys
 from pathlib import Path
 
 from src.broker.adapter import AlpacaAdapter
+from src.broker.calendar_updater import CalendarUpdater, FMPProvider
 from src.broker.discord import DiscordNotifier
 from src.broker.live_loop import LiveTradingLoop
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.state import StateManager
+from src.broker.stream import AlpacaBarStream
 from src.config import load_config
 from src.data.database import Database
 from src.execution.engine import ExecutionEngine
@@ -100,6 +102,34 @@ def main() -> None:
     else:
         logger.warning("No model.path configured — signals will return 0.0")
 
+    live_cfg = config.get("live", {})
+    use_stream = live_cfg.get("websocket", True)
+    bar_stream = None
+    if use_stream:
+        try:
+            tf_minutes = live_cfg.get("bar_interval_minutes", 15)
+            feed = live_cfg.get("websocket_feed", "iex")
+            bar_stream = AlpacaBarStream(
+                api_key=os.environ["ALPACA_API_KEY"],
+                secret_key=os.environ["ALPACA_SECRET_KEY"],
+                timeframe_minutes=tf_minutes,
+                feed=feed,
+            )
+            logger.info(f"Websocket bar streaming enabled ({feed}, {tf_minutes}Min)")
+        except (KeyError, EnvironmentError) as e:
+            logger.warning(f"Websocket streaming disabled: {e}")
+
+    fmp_key = os.environ.get("FMP_API_KEY")
+    if fmp_key:
+        calendar_updater = CalendarUpdater(
+            FMPProvider(api_key=fmp_key),
+            news_cfg.get("calendar_path", "config/economic_calendar.json"),
+        )
+        logger.info("Weekly calendar refresh enabled (FMP)")
+    else:
+        calendar_updater = None
+        logger.warning("FMP_API_KEY not set — automated calendar refresh disabled")
+
     loop = LiveTradingLoop(
         config=config,
         broker=broker,
@@ -109,6 +139,8 @@ def main() -> None:
         notifier=notifier,
         model_path=model_path,
         metrics=metrics,
+        calendar_updater=calendar_updater,
+        bar_stream=bar_stream,
     )
 
     loop.start()

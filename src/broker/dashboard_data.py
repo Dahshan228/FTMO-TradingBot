@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+"""Pure data-loading layer for the Streamlit dashboard.
+
+Separated from dashboard.py so the data queries are testable without
+importing Streamlit. The dashboard module composes these into a UI.
+"""
+
+import json
+from datetime import date, datetime, timedelta
+from typing import Optional
+
+import pandas as pd
+
+from src.data.database import Database
+
+
+def recent_trades(db: Database, limit: int = 20) -> pd.DataFrame:
+    """Most recent closed trades first. Returns columns from the trades table."""
+    return pd.read_sql_query(
+        "SELECT entry_time, exit_time, side, entry_price, exit_price, size, pnl "
+        "FROM trades WHERE exit_time IS NOT NULL "
+        "ORDER BY entry_time DESC LIMIT ?",
+        db.conn,
+        params=(limit,),
+    )
+
+
+def equity_curve(db: Database, starting_equity: float) -> pd.DataFrame:
+    """Cumulative equity curve from closed trades, compounding pct P&L."""
+    df = pd.read_sql_query(
+        "SELECT exit_time, pnl FROM trades "
+        "WHERE exit_time IS NOT NULL AND pnl IS NOT NULL "
+        "ORDER BY exit_time ASC",
+        db.conn,
+    )
+    if df.empty:
+        return df
+
+    df["exit_time"] = pd.to_datetime(df["exit_time"])
+    df["equity"] = starting_equity * (1.0 + df["pnl"]).cumprod()
+    return df[["exit_time", "pnl", "equity"]]
+
+
+def slippage_trend(db: Database, n_days: int = 30) -> pd.DataFrame:
+    """Per-event slippage over the recent window."""
+    cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+    try:
+        df = pd.read_sql_query(
+            "SELECT timestamp, event_type, side, slippage_bps, expected_price, fill_price "
+            "FROM execution_events WHERE timestamp >= ? "
+            "ORDER BY timestamp ASC",
+            db.conn,
+            params=(cutoff,),
+        )
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "event_type", "side",
+                                     "slippage_bps", "expected_price", "fill_price"])
+    if not df.empty:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+def signal_distribution_df(db: Database, n_days: int = 30) -> pd.DataFrame:
+    """Raw signal scores over the recent window."""
+    cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+    try:
+        df = pd.read_sql_query(
+            "SELECT timestamp, score FROM signal_log WHERE timestamp >= ? "
+            "ORDER BY timestamp ASC",
+            db.conn,
+            params=(cutoff,),
+        )
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "score"])
+    if not df.empty:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+def open_position_summary(db: Database) -> Optional[dict]:
+    """Flatten the saved position state for display."""
+    raw = db.get_state("open_position")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    ss = data.get("stop_state", {})
+    return {
+        "side": data.get("side"),
+        "entry_price": data.get("entry_price"),
+        "entry_time": data.get("entry_time"),
+        "size": data.get("size"),
+        "stop_loss": ss.get("stop_loss_price"),
+        "take_profit": ss.get("take_profit_price"),
+        "trailing_active": ss.get("trailing_active"),
+        "trailing_stop": ss.get("trailing_stop_price"),
+        "partial_taken": ss.get("partial_taken"),
+    }
+
+
+def risk_state(db: Database) -> dict:
+    cum_raw = db.get_state("risk_cumulative_pnl")
+    daily_raw = db.get_state("risk_daily_pnl")
+    return {
+        "cumulative_pnl": float(cum_raw) if cum_raw else 0.0,
+        "daily_pnl": float(daily_raw) if daily_raw else 0.0,
+    }
+
+
+def system_status(db: Database) -> dict:
+    """Today's snapshot — trade count, realized P&L, latest signal."""
+    today = date.today()
+    start = datetime.combine(today, datetime.min.time()).isoformat()
+    end = datetime.combine(today + timedelta(days=1), datetime.min.time()).isoformat()
+
+    try:
+        events = pd.read_sql_query(
+            "SELECT event_type, pnl_pct FROM execution_events "
+            "WHERE timestamp >= ? AND timestamp < ?",
+            db.conn,
+            params=(start, end),
+        )
+        entries_today = int((events["event_type"] == "entry").sum()) if not events.empty else 0
+        exits_today = int((events["event_type"] == "exit").sum()) if not events.empty else 0
+        realized_today = float(events.loc[events["event_type"] == "exit", "pnl_pct"].fillna(0).sum()) \
+            if not events.empty else 0.0
+    except Exception:
+        entries_today = exits_today = 0
+        realized_today = 0.0
+
+    try:
+        row = db.conn.execute(
+            "SELECT score, timestamp FROM signal_log ORDER BY timestamp DESC LIMIT 1"
+        ).fetchone()
+        last_score = float(row[0]) if row else 0.0
+        last_score_ts = row[1] if row else None
+    except Exception:
+        last_score = 0.0
+        last_score_ts = None
+
+    return {
+        "trades_today": entries_today,
+        "exits_today": exits_today,
+        "realized_today_pct": realized_today,
+        "last_signal_score": last_score,
+        "last_signal_ts": last_score_ts,
+    }

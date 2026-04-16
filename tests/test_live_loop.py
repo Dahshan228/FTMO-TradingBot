@@ -144,6 +144,79 @@ class TestLiveTradingLoopActions:
         assert qty == 0
 
 
+class TestStreamHandler:
+    def test_stream_bar_invokes_engine_on_bar(self):
+        from src.broker.stream import StreamBar
+
+        config = _make_config()
+        bars = _make_bars()
+        adapter = MockAdapter(equity=100_000, fill_price=470.0, bars=bars)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        engine_mock = MagicMock()
+        engine_mock.on_bar.return_value = []
+        engine_mock.position = None
+        engine_mock._risk_manager = MagicMock()
+        engine_mock.trade_log = []
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=engine_mock,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+        # Bar timestamped during market hours on a weekday
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 16, 10, 30),
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+
+        assert engine_mock.on_bar.called
+        kwargs = engine_mock.on_bar.call_args.kwargs
+        assert kwargs["close"] == 471.0
+        assert kwargs["high"] == 472.0
+        assert kwargs["low"] == 469.5
+
+    def test_stream_bar_outside_market_hours_is_ignored(self):
+        from src.broker.stream import StreamBar
+
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        engine_mock = MagicMock()
+        engine_mock.on_bar.return_value = []
+        engine_mock.position = None
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=engine_mock,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+        # Saturday — market closed
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 18, 10, 30),
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+        assert not engine_mock.on_bar.called
+
+
 def _train_tiny_model(tmp_path: Path) -> Path:
     rng = np.random.default_rng(0)
     X = rng.standard_normal((200, 12))
@@ -243,6 +316,48 @@ class TestComputeSignal:
             notifier=DiscordNotifier(webhook_url=None),
         )
         assert loop._compute_signal(None) == 0.0
+
+    def test_refresh_calendar_calls_updater(self, tmp_path):
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        updater_mock = MagicMock()
+        updater_mock.update.return_value = 5
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            calendar_updater=updater_mock,
+        )
+        loop._refresh_calendar()
+        updater_mock.update.assert_called_once()
+        start, end = updater_mock.update.call_args[0]
+        assert (end - start).days == 90
+
+    def test_refresh_calendar_noop_when_updater_missing(self, tmp_path):
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+        # Should not raise
+        loop._refresh_calendar()
 
     def test_caches_signal_within_day(self, tmp_path):
         config = _make_config()
