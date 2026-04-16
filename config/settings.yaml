@@ -22,6 +22,7 @@ data:
 
 model:
   type: lightgbm
+  path: models/fold_7.lgb
   signal_threshold: 0.3
   flat_zone_bps: 10
   lookback_bars: 100

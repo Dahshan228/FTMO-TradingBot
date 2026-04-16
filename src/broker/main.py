@@ -6,6 +6,7 @@ import argparse
 import logging
 import os
 import sys
+from pathlib import Path
 
 from src.broker.adapter import AlpacaAdapter
 from src.broker.discord import DiscordNotifier
@@ -88,6 +89,15 @@ def main() -> None:
         engine.position = None
         state_manager.save_position(None)
 
+    model_path = config.get("model", {}).get("path")
+    if model_path and not Path(model_path).exists():
+        logger.warning(f"Model file not found at {model_path} — signals will return 0.0")
+        model_path = None
+    elif model_path:
+        logger.info(f"Using signal model: {model_path}")
+    else:
+        logger.warning("No model.path configured — signals will return 0.0")
+
     loop = LiveTradingLoop(
         config=config,
         broker=broker,
@@ -95,6 +105,7 @@ def main() -> None:
         news_gate=news_gate,
         state_manager=state_manager,
         notifier=notifier,
+        model_path=model_path,
     )
 
     loop.start()

@@ -6,10 +6,11 @@ import logging
 import math
 import signal
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from src.broker.adapter import BrokerAdapter
 from src.broker.discord import DiscordNotifier
+from src.broker.live_data import MultiTickerFetcher
 from src.broker.news_gate import NewsGate
 from src.broker.state import StateManager
 from src.execution.engine import ExecutionEngine, TradeAction
@@ -43,6 +44,8 @@ class LiveTradingLoop:
         news_gate: NewsGate,
         state_manager: StateManager,
         notifier: DiscordNotifier,
+        model_path: str | None = None,
+        multi_ticker_fetcher: MultiTickerFetcher | None = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -58,6 +61,19 @@ class LiveTradingLoop:
         self._market_close = live_cfg["market_close"]
         self._force_close_eod = live_cfg.get("force_close_eod", True)
         self._symbol = config["broker"]["symbol"]
+
+        self._model_path = model_path
+        self._model = None
+        if multi_ticker_fetcher is not None:
+            self._fetcher = multi_ticker_fetcher
+        else:
+            tickers = config.get("data", {}).get("tickers", [])
+            lookback = live_cfg.get("feature_lookback_days", 120)
+            self._fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=max(lookback, 120)) if tickers else None
+
+        self._feature_cols = config.get("model", {}).get("features", [])
+        self._signal_cache_score: float | None = None
+        self._signal_cache_date: date | None = None
 
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received."""
@@ -178,16 +194,40 @@ class LiveTradingLoop:
         )
 
     def _compute_signal(self, bars) -> float:
-        """Compute signal score from bars. Returns 0.0 on failure.
+        """Compute signal score from multi-ticker daily features.
 
-        Phase 4 limitation: signal computation requires multi-ticker data
-        (VIX, TLT, HYG, DXY) which needs separate fetching from Alpaca.
-        Deferred to Phase 5. For now, returns 0.0 (no trades will fire
-        unless signal computation is wired up).
+        Fetches VIX/TLT/HYG/DXY/etc via the MultiTickerFetcher (yfinance-backed),
+        runs the feature engine, and scores the latest complete row through the
+        LightGBM model. Signal is cached per calendar day since features are daily.
+        Returns 0.0 if the model isn't configured, fetch fails, or features are NaN.
         """
-        try:
-            logger.debug("Signal computation — using model prediction")
+        if self._model_path is None or self._fetcher is None:
             return 0.0
+
+        today = date.today()
+        if self._signal_cache_date == today and self._signal_cache_score is not None:
+            return self._signal_cache_score
+
+        try:
+            multi_bars = self._fetcher.fetch()
+            if not multi_bars:
+                return 0.0
+
+            from src.features.engine import compute_features
+            from src.model.predict import predict_signal
+
+            features_df = compute_features(multi_bars)
+            cols = self._feature_cols or [c for c in features_df.columns if c != "timestamp"]
+            latest = features_df.dropna(subset=cols).iloc[-1:] if not features_df.empty else features_df
+            if latest.empty:
+                logger.warning("No complete feature row available for signal")
+                return 0.0
+
+            score = predict_signal(self._model_path, latest[cols].iloc[0])
+            self._signal_cache_score = score
+            self._signal_cache_date = today
+            logger.info(f"Signal score: {score:+.3f}")
+            return score
         except Exception as e:
             logger.warning(f"Signal computation failed: {e}")
             return 0.0

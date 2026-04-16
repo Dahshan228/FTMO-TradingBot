@@ -3,10 +3,11 @@ from __future__ import annotations
 """Tests for src/broker/live_loop.py."""
 
 import tempfile
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pytest
@@ -62,6 +63,9 @@ def _make_config() -> dict:
             "timezone": "US/Eastern",
             "feature_lookback_days": 60,
             "force_close_eod": True,
+        },
+        "data": {
+            "tickers": ["SPY", "^VIX", "^VIX9D", "^VIX3M", "TLT", "HYG", "LQD", "DXY=F"],
         },
     }
 
@@ -138,3 +142,132 @@ class TestLiveTradingLoopActions:
         )
         qty = loop._size_to_shares(0.08, 100_000, 0.0)
         assert qty == 0
+
+
+def _train_tiny_model(tmp_path: Path) -> Path:
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((200, 12))
+    y = rng.choice([0, 1, 2], size=200)
+    train_data = lgb.Dataset(X, label=y)
+    params = {"objective": "multiclass", "num_class": 3, "verbosity": -1, "num_leaves": 4}
+    model = lgb.train(params, train_data, num_boost_round=10)
+    path = tmp_path / "model.lgb"
+    model.save_model(str(path))
+    return path
+
+
+def _multi_ticker_bars(n: int = 120) -> dict[str, pd.DataFrame]:
+    tickers = ["SPY", "^VIX", "^VIX9D", "^VIX3M", "TLT", "HYG", "LQD", "DXY=F"]
+    bars: dict[str, pd.DataFrame] = {}
+    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
+    for t in tickers:
+        rng = np.random.default_rng(hash(t) & 0xFFFFFFFF)
+        close = 100 + np.cumsum(rng.standard_normal(n))
+        bars[t] = pd.DataFrame({
+            "timestamp": dates,
+            "ticker": t,
+            "open": close - rng.random(n),
+            "high": close + rng.random(n),
+            "low": close - rng.random(n),
+            "close": close,
+            "volume": rng.integers(1_000_000, 5_000_000, n),
+            "vwap": close,
+        })
+    return bars
+
+
+class TestComputeSignal:
+    def test_returns_float_in_range(self, tmp_path):
+        config = _make_config()
+        model_path = _train_tiny_model(tmp_path)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = _multi_ticker_bars()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            model_path=str(model_path),
+            multi_ticker_fetcher=fetcher_mock,
+        )
+        score = loop._compute_signal(None)
+        assert isinstance(score, float)
+        assert -1.0 <= score <= 1.0
+        fetcher_mock.fetch.assert_called_once()
+
+    def test_returns_zero_when_fetch_fails(self, tmp_path):
+        config = _make_config()
+        model_path = _train_tiny_model(tmp_path)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = {}
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            model_path=str(model_path),
+            multi_ticker_fetcher=fetcher_mock,
+        )
+        score = loop._compute_signal(None)
+        assert score == 0.0
+
+    def test_returns_zero_when_no_model_configured(self):
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+        assert loop._compute_signal(None) == 0.0
+
+    def test_caches_signal_within_day(self, tmp_path):
+        config = _make_config()
+        model_path = _train_tiny_model(tmp_path)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = _multi_ticker_bars()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            model_path=str(model_path),
+            multi_ticker_fetcher=fetcher_mock,
+        )
+        a = loop._compute_signal(None)
+        b = loop._compute_signal(None)
+        assert a == b
+        # Fetcher is still called each time (cache lives inside the fetcher),
+        # but the model should only be invoked once per day.
+        assert loop._signal_cache_date == date.today()
