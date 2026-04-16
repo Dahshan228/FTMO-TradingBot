@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+"""State persistence — save/restore engine state across restarts via SQLite."""
+
+import json
+import logging
+from datetime import datetime
+
+from src.data.database import Database
+from src.execution.engine import Position
+from src.execution.stops import StopState
+
+logger = logging.getLogger(__name__)
+
+
+class StateManager:
+    """Persists engine state (position, risk, timing) to SQLite."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    def save_position(self, position: Position | None) -> None:
+        if position is None:
+            self._db.set_state("open_position", "")
+            return
+        data = {
+            "side": position.side,
+            "entry_price": position.entry_price,
+            "entry_bar": position.entry_bar,
+            "entry_time": position.entry_time.isoformat(),
+            "size": position.size,
+            "stop_state": {
+                "side": position.stop_state.side,
+                "entry_price": position.stop_state.entry_price,
+                "entry_bar": position.stop_state.entry_bar,
+                "stop_loss_price": position.stop_state.stop_loss_price,
+                "take_profit_price": position.stop_state.take_profit_price,
+                "trailing_stop_pct": position.stop_state.trailing_stop_pct,
+                "trailing_active": position.stop_state.trailing_active,
+                "trailing_stop_price": position.stop_state.trailing_stop_price,
+                "highest_price": position.stop_state.highest_price,
+                "lowest_price": position.stop_state.lowest_price,
+                "partial_profit_pct": position.stop_state.partial_profit_pct,
+                "partial_profit_threshold": position.stop_state.partial_profit_threshold,
+                "partial_taken": position.stop_state.partial_taken,
+                "time_stop_bars": position.stop_state.time_stop_bars,
+            },
+        }
+        self._db.set_state("open_position", json.dumps(data))
+
+    def load_position(self) -> Position | None:
+        raw = self._db.get_state("open_position")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning("Corrupt position state in DB, returning None")
+            return None
+
+        ss = data["stop_state"]
+        stop_state = StopState(
+            side=ss["side"],
+            entry_price=ss["entry_price"],
+            entry_bar=ss["entry_bar"],
+            stop_loss_price=ss["stop_loss_price"],
+            take_profit_price=ss["take_profit_price"],
+            trailing_stop_pct=ss["trailing_stop_pct"],
+            trailing_active=ss["trailing_active"],
+            trailing_stop_price=ss["trailing_stop_price"],
+            highest_price=ss["highest_price"],
+            lowest_price=ss["lowest_price"],
+            partial_profit_pct=ss["partial_profit_pct"],
+            partial_profit_threshold=ss["partial_profit_threshold"],
+            partial_taken=ss["partial_taken"],
+            time_stop_bars=ss["time_stop_bars"],
+        )
+        return Position(
+            side=data["side"],
+            entry_price=data["entry_price"],
+            entry_bar=data["entry_bar"],
+            entry_time=datetime.fromisoformat(data["entry_time"]),
+            size=data["size"],
+            stop_state=stop_state,
+        )
+
+    def save_risk_state(self, cumulative_pnl: float, daily_pnl: float) -> None:
+        self._db.set_state("risk_cumulative_pnl", str(cumulative_pnl))
+        self._db.set_state("risk_daily_pnl", str(daily_pnl))
+
+    def load_risk_state(self) -> tuple[float, float]:
+        cum_raw = self._db.get_state("risk_cumulative_pnl")
+        daily_raw = self._db.get_state("risk_daily_pnl")
+        cum = float(cum_raw) if cum_raw else 0.0
+        daily = float(daily_raw) if daily_raw else 0.0
+        return cum, daily
+
+    def save_last_trade_time(self, timestamp: datetime | None) -> None:
+        if timestamp is None:
+            self._db.set_state("last_trade_time", "")
+            return
+        self._db.set_state("last_trade_time", timestamp.isoformat())
+
+    def load_last_trade_time(self) -> datetime | None:
+        raw = self._db.get_state("last_trade_time")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            logger.warning(f"Corrupt last_trade_time in DB: {raw}")
+            return None

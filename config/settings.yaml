@@ -3,6 +3,8 @@ broker:
   base_url: https://paper-api.alpaca.markets
   timeframe: 15Min
   symbol: SPY
+  retry_attempts: 3
+  retry_backoff_base: 1.0
 
 data:
   # Tickers to fetch historical data for
@@ -64,3 +66,17 @@ alerts:
 
 dashboard:
   port: 8501
+
+news:
+  enabled: true
+  block_minutes_before: 30
+  block_minutes_after: 15
+  calendar_path: config/economic_calendar.json
+
+live:
+  bar_interval_minutes: 15
+  market_open: "09:30"
+  market_close: "16:00"
+  timezone: "US/Eastern"
+  feature_lookback_days: 60
+  force_close_eod: true

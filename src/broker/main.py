@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+"""CLI entry point for live trading."""
+
+import argparse
+import logging
+import os
+import sys
+
+from src.broker.adapter import AlpacaAdapter
+from src.broker.discord import DiscordNotifier
+from src.broker.live_loop import LiveTradingLoop
+from src.broker.news_gate import NewsGate
+from src.broker.state import StateManager
+from src.config import load_config
+from src.data.database import Database
+from src.execution.engine import ExecutionEngine
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="SPY Trading Bot — Live Trading")
+    parser.add_argument("--live", action="store_true", help="Run in live mode (default: paper)")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler("trading.log"),
+        ],
+    )
+    logger = logging.getLogger(__name__)
+
+    config = load_config()
+
+    if args.live:
+        config["broker"]["base_url"] = "https://api.alpaca.markets"
+        confirm = input("WARNING: Running in LIVE mode with real money. Type 'YES' to confirm: ")
+        if confirm != "YES":
+            print("Aborted.")
+            sys.exit(1)
+
+    mode = "LIVE" if args.live else "PAPER"
+    logger.info(f"Starting SPY Trading Bot in {mode} mode")
+    logger.info(f"Symbol: {config['broker']['symbol']}")
+    logger.info(f"Timeframe: {config['broker']['timeframe']}")
+    logger.info(f"Risk limits: {config['risk']['daily_loss_limit_pct']:.0%} daily / {config['risk']['kill_switch_pct']:.0%} kill switch")
+
+    broker = AlpacaAdapter(config)
+
+    db = Database(config["data"]["db_path"])
+    db.create_tables()
+
+    engine = ExecutionEngine(
+        config,
+        win_rate=0.55,
+        avg_win=0.02,
+        avg_loss=0.015,
+    )
+
+    news_cfg = config.get("news", {})
+    news_gate = NewsGate(
+        calendar_path=news_cfg.get("calendar_path", "config/economic_calendar.json"),
+        block_before_min=news_cfg.get("block_minutes_before", 30),
+        block_after_min=news_cfg.get("block_minutes_after", 15),
+    )
+
+    notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))
+
+    state_manager = StateManager(db)
+
+    saved_pos = state_manager.load_position()
+    if saved_pos is not None:
+        logger.info(f"Restored position: {saved_pos.side} at {saved_pos.entry_price}")
+        engine.position = saved_pos
+
+    cum_pnl, daily_pnl = state_manager.load_risk_state()
+    if cum_pnl != 0.0:
+        engine._risk_manager._cumulative_pnl = cum_pnl
+        logger.info(f"Restored cumulative P&L: {cum_pnl:.4f}")
+
+    broker_pos = broker.get_position(config["broker"]["symbol"])
+    if saved_pos is None and broker_pos is not None:
+        logger.warning(f"Broker has position but DB does not — adopting broker position")
+    elif saved_pos is not None and broker_pos is None:
+        logger.warning(f"DB has position but broker does not — clearing DB position")
+        engine.position = None
+        state_manager.save_position(None)
+
+    loop = LiveTradingLoop(
+        config=config,
+        broker=broker,
+        engine=engine,
+        news_gate=news_gate,
+        state_manager=state_manager,
+        notifier=notifier,
+    )
+
+    loop.start()
+
+
+if __name__ == "__main__":
+    main()

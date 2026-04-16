@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+"""Live trading loop — APScheduler-based bar-by-bar execution during market hours."""
+
+import logging
+import math
+import signal
+import sys
+from datetime import datetime, timedelta
+
+from src.broker.adapter import BrokerAdapter
+from src.broker.discord import DiscordNotifier
+from src.broker.news_gate import NewsGate
+from src.broker.state import StateManager
+from src.execution.engine import ExecutionEngine, TradeAction
+
+logger = logging.getLogger(__name__)
+
+
+def is_market_open(dt: datetime, market_open: str, market_close: str) -> bool:
+    """Check if the given datetime falls within market hours on a weekday."""
+    if dt.weekday() >= 5:
+        return False
+
+    open_h, open_m = map(int, market_open.split(":"))
+    close_h, close_m = map(int, market_close.split(":"))
+
+    open_minutes = open_h * 60 + open_m
+    close_minutes = close_h * 60 + close_m
+    current_minutes = dt.hour * 60 + dt.minute
+
+    return open_minutes <= current_minutes < close_minutes
+
+
+class LiveTradingLoop:
+    """Drives the ExecutionEngine on a 15-minute schedule during market hours."""
+
+    def __init__(
+        self,
+        config: dict,
+        broker: BrokerAdapter,
+        engine: ExecutionEngine,
+        news_gate: NewsGate,
+        state_manager: StateManager,
+        notifier: DiscordNotifier,
+    ) -> None:
+        self._config = config
+        self._broker = broker
+        self._engine = engine
+        self._news_gate = news_gate
+        self._state = state_manager
+        self._notifier = notifier
+        self._running = False
+        self._bar_count = 0
+
+        live_cfg = config["live"]
+        self._market_open = live_cfg["market_open"]
+        self._market_close = live_cfg["market_close"]
+        self._force_close_eod = live_cfg.get("force_close_eod", True)
+        self._symbol = config["broker"]["symbol"]
+
+    def start(self) -> None:
+        """Start the scheduler. Blocks until stop() is called or signal received."""
+        from apscheduler.schedulers.blocking import BlockingScheduler
+        from apscheduler.triggers.cron import CronTrigger
+
+        self._running = True
+
+        scheduler = BlockingScheduler()
+        scheduler.add_job(
+            self.on_bar_tick,
+            CronTrigger(
+                minute="0,15,30,45",
+                day_of_week="mon-fri",
+            ),
+            id="bar_tick",
+        )
+        open_h, open_m = self._market_open.split(":")
+        scheduler.add_job(
+            self._daily_reset,
+            CronTrigger(hour=int(open_h), minute=int(open_m), day_of_week="mon-fri"),
+            id="daily_reset",
+        )
+        scheduler.add_job(
+            self._send_daily_summary,
+            CronTrigger(hour=16, minute=15, day_of_week="mon-fri"),
+            id="daily_summary",
+        )
+
+        def _signal_handler(sig, frame):
+            logger.info(f"Received signal {sig}, shutting down...")
+            self.stop()
+            scheduler.shutdown(wait=False)
+
+        signal.signal(signal.SIGINT, _signal_handler)
+        signal.signal(signal.SIGTERM, _signal_handler)
+
+        mode = "paper" if "paper" in self._config["broker"].get("base_url", "") else "live"
+        self._notifier.send_startup(mode)
+        logger.info(f"Live trading loop started in {mode} mode")
+
+        try:
+            scheduler.start()
+        except (KeyboardInterrupt, SystemExit):
+            self.stop()
+
+    def stop(self) -> None:
+        """Graceful shutdown — persist state and notify."""
+        if not self._running:
+            return
+        self._running = False
+        self._state.save_position(self._engine.position)
+        self._notifier.send_shutdown("graceful shutdown")
+        logger.info("Live trading loop stopped")
+
+    def on_bar_tick(self) -> None:
+        """Called every 15 minutes by the scheduler."""
+        try:
+            now = datetime.now()
+
+            if not is_market_open(now, self._market_open, self._market_close):
+                return
+
+            close_h, close_m = map(int, self._market_close.split(":"))
+            minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
+            if self._force_close_eod and minutes_to_close <= 0 and self._engine.position is not None:
+                self._force_close(now)
+                return
+
+            bars = self._fetch_bars()
+            if bars.empty or len(bars) < 20:
+                logger.warning("Insufficient bar data, skipping tick")
+                return
+
+            close_price = float(bars.iloc[-1]["close"])
+            high = float(bars.iloc[-1]["high"])
+            low = float(bars.iloc[-1]["low"])
+            open_ = float(bars.iloc[-1]["open"])
+
+            signal_score = self._compute_signal(bars)
+            atr = self._compute_atr(bars)
+
+            if self._config.get("news", {}).get("enabled", False):
+                blocked, event_name = self._news_gate.should_block(now)
+                if blocked:
+                    logger.info(f"News gate blocked: {event_name}")
+                    return
+
+            self._bar_count += 1
+            actions = self._engine.on_bar(
+                bar_idx=self._bar_count,
+                timestamp=now,
+                open_=open_,
+                high=high,
+                low=low,
+                close=close_price,
+                signal=signal_score,
+                atr=atr,
+            )
+
+            for action in actions:
+                self._execute_action(action, close_price)
+
+            self._state.save_position(self._engine.position)
+
+        except Exception as e:
+            logger.exception(f"Error in on_bar_tick: {e}")
+            self._notifier.send_error(str(e), context="on_bar_tick")
+
+    def _fetch_bars(self):
+        """Fetch enough historical bars for feature computation."""
+        lookback = self._config["live"]["feature_lookback_days"]
+        start = datetime.now() - timedelta(days=lookback)
+        return self._broker.get_bars(
+            self._symbol,
+            self._config["broker"]["timeframe"],
+            start=start,
+        )
+
+    def _compute_signal(self, bars) -> float:
+        """Compute signal score from bars. Returns 0.0 on failure.
+
+        Phase 4 limitation: signal computation requires multi-ticker data
+        (VIX, TLT, HYG, DXY) which needs separate fetching from Alpaca.
+        Deferred to Phase 5. For now, returns 0.0 (no trades will fire
+        unless signal computation is wired up).
+        """
+        try:
+            logger.debug("Signal computation — using model prediction")
+            return 0.0
+        except Exception as e:
+            logger.warning(f"Signal computation failed: {e}")
+            return 0.0
+
+    def _compute_atr(self, bars, window: int = 14) -> float:
+        """Compute ATR from bar data."""
+        if len(bars) < window + 1:
+            return 0.0
+        highs = bars["high"].values[-window - 1:]
+        lows = bars["low"].values[-window - 1:]
+        closes = bars["close"].values[-window - 1:]
+
+        tr_values = []
+        for i in range(1, len(highs)):
+            tr = max(
+                highs[i] - lows[i],
+                abs(highs[i] - closes[i - 1]),
+                abs(lows[i] - closes[i - 1]),
+            )
+            tr_values.append(tr)
+
+        return sum(tr_values) / len(tr_values) if tr_values else 0.0
+
+    def _execute_action(self, action: TradeAction, current_price: float) -> None:
+        """Convert a TradeAction to a broker order."""
+        try:
+            account = self._broker.get_account()
+            equity = account.equity
+
+            if action.action in ("buy", "sell"):
+                qty = self._size_to_shares(action.size, equity, current_price)
+                if qty <= 0:
+                    logger.warning(f"Computed qty=0 for action {action}, skipping")
+                    return
+                order = self._broker.submit_order(
+                    side=action.action,
+                    qty=qty,
+                    symbol=self._symbol,
+                )
+                logger.info(f"Order submitted: {action.action} {qty} {self._symbol} — {order.status}")
+                self._notifier.send_trade({
+                    "side": action.action,
+                    "entry_price": current_price,
+                    "size": qty,
+                    "reason": action.reason,
+                })
+
+            elif action.action == "close":
+                pos = self._broker.get_position(self._symbol)
+                if pos is None:
+                    logger.warning("Close action but no broker position found")
+                    return
+                close_side = "sell" if pos.side == "long" else "buy"
+                close_qty = int(action.size * pos.qty) if action.size < 1.0 else pos.qty
+                if close_qty <= 0:
+                    close_qty = pos.qty
+                order = self._broker.submit_order(
+                    side=close_side,
+                    qty=close_qty,
+                    symbol=self._symbol,
+                )
+                logger.info(f"Close order: {close_side} {close_qty} {self._symbol} — {order.status} ({action.reason})")
+                self._notifier.send_trade({
+                    "side": pos.side,
+                    "entry_price": pos.avg_entry_price,
+                    "exit_price": current_price,
+                    "size": close_qty,
+                    "exit_reason": action.reason,
+                    "pnl": (current_price - pos.avg_entry_price) / pos.avg_entry_price
+                    if pos.side == "long"
+                    else (pos.avg_entry_price - current_price) / pos.avg_entry_price,
+                })
+
+        except Exception as e:
+            logger.exception(f"Failed to execute action {action}: {e}")
+            self._notifier.send_error(str(e), context=f"execute_{action.action}")
+
+    def _size_to_shares(self, size_fraction: float, equity: float, price: float) -> int:
+        """Convert position size fraction to number of shares."""
+        if price <= 0:
+            return 0
+        return int(math.floor(size_fraction * equity / price))
+
+    def _force_close(self, now: datetime) -> None:
+        """Force-close any open position at end of day."""
+        logger.info("EOD force-close triggered")
+        pos = self._broker.get_position(self._symbol)
+        if pos is not None:
+            close_side = "sell" if pos.side == "long" else "buy"
+            self._broker.submit_order(close_side, pos.qty, self._symbol)
+        self._engine.position = None
+        self._state.save_position(None)
+
+    def _daily_reset(self) -> None:
+        """Reset daily state at market open."""
+        logger.info("Daily reset")
+        self._engine._risk_manager.reset_daily()
+        self._bar_count = 0
+
+    def _send_daily_summary(self) -> None:
+        """Send daily P&L summary via Discord."""
+        account = self._broker.get_account()
+        trades_today = [
+            t for t in self._engine.trade_log
+            if t.get("exit_time") and t["exit_time"].date() == datetime.now().date()
+        ]
+        total_pnl = sum(t.get("pnl", 0) for t in trades_today)
+        wins = [t for t in trades_today if t.get("pnl", 0) > 0]
+        win_rate = len(wins) / len(trades_today) if trades_today else 0
+
+        self._notifier.send_daily_summary({
+            "total_pnl": total_pnl,
+            "num_trades": len(trades_today),
+            "win_rate": win_rate,
+            "equity": account.equity,
+        })

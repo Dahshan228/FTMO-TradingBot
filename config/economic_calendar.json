@@ -1,0 +1,11 @@
+[
+  {"date": "2026-05-07", "time": "14:00", "event": "FOMC Decision", "impact": "high"},
+  {"date": "2026-05-08", "time": "08:30", "event": "Initial Jobless Claims", "impact": "medium"},
+  {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+  {"date": "2026-05-15", "time": "10:00", "event": "Retail Sales", "impact": "medium"},
+  {"date": "2026-06-02", "time": "08:30", "event": "NFP", "impact": "high"},
+  {"date": "2026-06-10", "time": "08:30", "event": "CPI", "impact": "high"},
+  {"date": "2026-06-17", "time": "14:00", "event": "FOMC Decision", "impact": "high"},
+  {"date": "2026-06-25", "time": "08:30", "event": "GDP", "impact": "high"},
+  {"date": "2026-06-26", "time": "08:30", "event": "PCE", "impact": "high"}
+]
