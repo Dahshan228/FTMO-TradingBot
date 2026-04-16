@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+"""Live-trading performance metrics — slippage, signal distribution, backtest divergence.
+
+Persists every fill and signal score to SQLite so we can compare live behavior
+against backtest expectations over time. Fails closed: any logging error is
+swallowed so metrics can never block trading.
+"""
+
+import logging
+import statistics
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+
+from src.data.database import Database
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class TradeMetrics:
+    """Records and aggregates live execution metrics."""
+
+    db: Database
+
+    def __post_init__(self) -> None:
+        self._ensure_tables()
+
+    def _ensure_tables(self) -> None:
+        self.db.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS execution_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                expected_price REAL NOT NULL,
+                fill_price REAL NOT NULL,
+                qty INTEGER NOT NULL,
+                signal_score REAL,
+                slippage_bps REAL NOT NULL,
+                pnl_pct REAL,
+                reason TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_events_timestamp
+                ON execution_events (timestamp);
+
+            CREATE TABLE IF NOT EXISTS signal_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                score REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_signal_log_timestamp
+                ON signal_log (timestamp);
+            """
+        )
+        self.db.conn.commit()
+
+    @staticmethod
+    def _slippage_bps(side: str, expected: float, fill: float) -> float:
+        """Adverse slippage in basis points (positive = worse than expected)."""
+        if expected <= 0:
+            return 0.0
+        if side == "buy":
+            return (fill - expected) / expected * 10_000.0
+        # side == "sell"
+        return (expected - fill) / expected * 10_000.0
+
+    def record_entry(
+        self,
+        timestamp: datetime,
+        symbol: str,
+        side: str,
+        expected_price: float,
+        fill_price: float,
+        qty: int,
+        signal_score: float,
+        reason: str = "signal",
+    ) -> None:
+        try:
+            slip = self._slippage_bps(side, expected_price, fill_price)
+            self.db.conn.execute(
+                "INSERT INTO execution_events "
+                "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
+                " signal_score, slippage_bps, pnl_pct, reason) "
+                "VALUES (?, ?, ?, 'entry', ?, ?, ?, ?, ?, NULL, ?)",
+                (timestamp.isoformat(), symbol, side, float(expected_price),
+                 float(fill_price), int(qty), float(signal_score), float(slip), reason),
+            )
+            self.db.conn.commit()
+        except Exception as e:
+            logger.warning(f"record_entry failed: {e}")
+
+    def record_exit(
+        self,
+        timestamp: datetime,
+        symbol: str,
+        side: str,
+        expected_price: float,
+        fill_price: float,
+        qty: int,
+        exit_reason: str,
+        pnl_pct: float,
+    ) -> None:
+        try:
+            slip = self._slippage_bps(side, expected_price, fill_price)
+            self.db.conn.execute(
+                "INSERT INTO execution_events "
+                "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
+                " signal_score, slippage_bps, pnl_pct, reason) "
+                "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?)",
+                (timestamp.isoformat(), symbol, side, float(expected_price),
+                 float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason),
+            )
+            self.db.conn.commit()
+        except Exception as e:
+            logger.warning(f"record_exit failed: {e}")
+
+    def record_signal(self, timestamp: datetime, score: float) -> None:
+        try:
+            self.db.conn.execute(
+                "INSERT INTO signal_log (timestamp, score) VALUES (?, ?)",
+                (timestamp.isoformat(), float(score)),
+            )
+            self.db.conn.commit()
+        except Exception as e:
+            logger.warning(f"record_signal failed: {e}")
+
+    def daily_summary(self, day: date | None = None) -> dict:
+        target = day or date.today()
+        start = datetime.combine(target, datetime.min.time()).isoformat()
+        end = datetime.combine(target + timedelta(days=1), datetime.min.time()).isoformat()
+
+        rows = self.db.conn.execute(
+            "SELECT event_type, slippage_bps, pnl_pct "
+            "FROM execution_events WHERE timestamp >= ? AND timestamp < ?",
+            (start, end),
+        ).fetchall()
+
+        entry_slips = [r[1] for r in rows if r[0] == "entry"]
+        exit_slips = [r[1] for r in rows if r[0] == "exit"]
+        realized = [r[2] for r in rows if r[0] == "exit" and r[2] is not None]
+
+        return {
+            "day": target.isoformat(),
+            "num_entries": len(entry_slips),
+            "num_exits": len(exit_slips),
+            "mean_entry_slippage_bps": statistics.fmean(entry_slips) if entry_slips else 0.0,
+            "max_entry_slippage_bps": max(entry_slips) if entry_slips else 0.0,
+            "mean_exit_slippage_bps": statistics.fmean(exit_slips) if exit_slips else 0.0,
+            "max_exit_slippage_bps": max(exit_slips) if exit_slips else 0.0,
+            "total_realized_pnl_pct": sum(realized) if realized else 0.0,
+        }
+
+    def signal_distribution(self, n_days: int = 30) -> dict:
+        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        rows = self.db.conn.execute(
+            "SELECT score FROM signal_log WHERE timestamp >= ?",
+            (cutoff,),
+        ).fetchall()
+        scores = [r[0] for r in rows]
+
+        if not scores:
+            return {"n": 0, "mean": 0.0, "std": 0.0, "min": 0.0, "max": 0.0,
+                    "p25": 0.0, "p50": 0.0, "p75": 0.0}
+
+        sorted_scores = sorted(scores)
+        return {
+            "n": len(scores),
+            "mean": statistics.fmean(scores),
+            "std": statistics.pstdev(scores) if len(scores) > 1 else 0.0,
+            "min": sorted_scores[0],
+            "max": sorted_scores[-1],
+            "p25": _quantile(sorted_scores, 0.25),
+            "p50": _quantile(sorted_scores, 0.50),
+            "p75": _quantile(sorted_scores, 0.75),
+        }
+
+    def backtest_divergence(
+        self,
+        backtest_mean: float,
+        backtest_std: float,
+        n_days: int = 30,
+    ) -> dict:
+        """Z-score how far live signal distribution has drifted from the backtest baseline."""
+        live = self.signal_distribution(n_days=n_days)
+        if live["n"] == 0 or backtest_std <= 0:
+            return {
+                "live_n": live["n"],
+                "live_mean": live["mean"],
+                "live_std": live["std"],
+                "backtest_mean": backtest_mean,
+                "backtest_std": backtest_std,
+                "mean_z": 0.0,
+                "std_ratio": 0.0,
+            }
+        return {
+            "live_n": live["n"],
+            "live_mean": live["mean"],
+            "live_std": live["std"],
+            "backtest_mean": backtest_mean,
+            "backtest_std": backtest_std,
+            "mean_z": (live["mean"] - backtest_mean) / backtest_std,
+            "std_ratio": live["std"] / backtest_std,
+        }
+
+
+def _quantile(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    idx = q * (len(sorted_values) - 1)
+    lo = int(idx)
+    hi = min(lo + 1, len(sorted_values) - 1)
+    frac = idx - lo
+    return sorted_values[lo] * (1 - frac) + sorted_values[hi] * frac

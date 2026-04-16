@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from src.broker.adapter import BrokerAdapter
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
+from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.state import StateManager
 from src.execution.engine import ExecutionEngine, TradeAction
@@ -46,6 +47,7 @@ class LiveTradingLoop:
         notifier: DiscordNotifier,
         model_path: str | None = None,
         multi_ticker_fetcher: MultiTickerFetcher | None = None,
+        metrics: TradeMetrics | None = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -53,8 +55,10 @@ class LiveTradingLoop:
         self._news_gate = news_gate
         self._state = state_manager
         self._notifier = notifier
+        self._metrics = metrics
         self._running = False
         self._bar_count = 0
+        self._last_signal_score: float = 0.0
 
         live_cfg = config["live"]
         self._market_open = live_cfg["market_open"]
@@ -154,6 +158,7 @@ class LiveTradingLoop:
             open_ = float(bars.iloc[-1]["open"])
 
             signal_score = self._compute_signal(bars)
+            self._last_signal_score = signal_score
             atr = self._compute_atr(bars)
 
             if self._config.get("news", {}).get("enabled", False):
@@ -227,6 +232,8 @@ class LiveTradingLoop:
             self._signal_cache_score = score
             self._signal_cache_date = today
             logger.info(f"Signal score: {score:+.3f}")
+            if self._metrics is not None:
+                self._metrics.record_signal(datetime.now(), score)
             return score
         except Exception as e:
             logger.warning(f"Signal computation failed: {e}")
@@ -268,12 +275,24 @@ class LiveTradingLoop:
                     symbol=self._symbol,
                 )
                 logger.info(f"Order submitted: {action.action} {qty} {self._symbol} — {order.status}")
+                fill_price = order.filled_avg_price if order.filled_avg_price else current_price
                 self._notifier.send_trade({
                     "side": action.action,
                     "entry_price": current_price,
                     "size": qty,
                     "reason": action.reason,
                 })
+                if self._metrics is not None:
+                    self._metrics.record_entry(
+                        timestamp=datetime.now(),
+                        symbol=self._symbol,
+                        side=action.action,
+                        expected_price=current_price,
+                        fill_price=fill_price,
+                        qty=qty,
+                        signal_score=self._last_signal_score,
+                        reason=action.reason,
+                    )
 
             elif action.action == "close":
                 pos = self._broker.get_position(self._symbol)
@@ -290,16 +309,31 @@ class LiveTradingLoop:
                     symbol=self._symbol,
                 )
                 logger.info(f"Close order: {close_side} {close_qty} {self._symbol} — {order.status} ({action.reason})")
+                fill_price = order.filled_avg_price if order.filled_avg_price else current_price
+                pnl_pct = (
+                    (current_price - pos.avg_entry_price) / pos.avg_entry_price
+                    if pos.side == "long"
+                    else (pos.avg_entry_price - current_price) / pos.avg_entry_price
+                )
                 self._notifier.send_trade({
                     "side": pos.side,
                     "entry_price": pos.avg_entry_price,
                     "exit_price": current_price,
                     "size": close_qty,
                     "exit_reason": action.reason,
-                    "pnl": (current_price - pos.avg_entry_price) / pos.avg_entry_price
-                    if pos.side == "long"
-                    else (pos.avg_entry_price - current_price) / pos.avg_entry_price,
+                    "pnl": pnl_pct,
                 })
+                if self._metrics is not None:
+                    self._metrics.record_exit(
+                        timestamp=datetime.now(),
+                        symbol=self._symbol,
+                        side=close_side,
+                        expected_price=current_price,
+                        fill_price=fill_price,
+                        qty=close_qty,
+                        exit_reason=action.reason,
+                        pnl_pct=pnl_pct,
+                    )
 
         except Exception as e:
             logger.exception(f"Failed to execute action {action}: {e}")
@@ -338,9 +372,16 @@ class LiveTradingLoop:
         wins = [t for t in trades_today if t.get("pnl", 0) > 0]
         win_rate = len(wins) / len(trades_today) if trades_today else 0
 
-        self._notifier.send_daily_summary({
+        payload = {
             "total_pnl": total_pnl,
             "num_trades": len(trades_today),
             "win_rate": win_rate,
             "equity": account.equity,
-        })
+        }
+        if self._metrics is not None:
+            slip = self._metrics.daily_summary()
+            payload["mean_entry_slippage_bps"] = slip["mean_entry_slippage_bps"]
+            payload["max_entry_slippage_bps"] = slip["max_entry_slippage_bps"]
+            payload["mean_exit_slippage_bps"] = slip["mean_exit_slippage_bps"]
+
+        self._notifier.send_daily_summary(payload)

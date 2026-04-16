@@ -11,6 +11,7 @@ from pathlib import Path
 from src.broker.adapter import AlpacaAdapter
 from src.broker.discord import DiscordNotifier
 from src.broker.live_loop import LiveTradingLoop
+from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.state import StateManager
 from src.config import load_config
@@ -70,6 +71,7 @@ def main() -> None:
     notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))
 
     state_manager = StateManager(db)
+    metrics = TradeMetrics(db)
 
     saved_pos = state_manager.load_position()
     if saved_pos is not None:
@@ -106,6 +108,7 @@ def main() -> None:
         state_manager=state_manager,
         notifier=notifier,
         model_path=model_path,
+        metrics=metrics,
     )
 
     loop.start()

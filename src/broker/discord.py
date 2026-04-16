@@ -48,13 +48,20 @@ class DiscordNotifier:
     def send_daily_summary(self, stats: dict) -> None:
         pnl = stats.get("total_pnl", 0)
         color = 0x00FF00 if pnl >= 0 else 0xFF0000
-        desc = (
-            f"**P&L:** {pnl:+.2%}\n"
-            f"**Trades:** {stats.get('num_trades', 0)}\n"
-            f"**Win Rate:** {stats.get('win_rate', 0):.0%}\n"
-            f"**Equity:** ${stats.get('equity', 0):,.2f}"
-        )
-        self._send_embed("Daily Summary", desc, color)
+        lines = [
+            f"**P&L:** {pnl:+.2%}",
+            f"**Trades:** {stats.get('num_trades', 0)}",
+            f"**Win Rate:** {stats.get('win_rate', 0):.0%}",
+            f"**Equity:** ${stats.get('equity', 0):,.2f}",
+        ]
+        if "mean_entry_slippage_bps" in stats:
+            lines.append(
+                f"**Entry slip:** avg {stats['mean_entry_slippage_bps']:+.1f} bps / "
+                f"max {stats.get('max_entry_slippage_bps', 0):+.1f} bps"
+            )
+        if "mean_exit_slippage_bps" in stats:
+            lines.append(f"**Exit slip:** avg {stats['mean_exit_slippage_bps']:+.1f} bps")
+        self._send_embed("Daily Summary", "\n".join(lines), color)
 
     def send_startup(self, mode: str) -> None:
         self._send_embed("Bot Started", f"**Mode:** {mode}", 0x3498DB)
