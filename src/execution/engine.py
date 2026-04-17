@@ -1,9 +1,26 @@
 from __future__ import annotations
 
-"""Core execution engine — orchestrates entry/exit decisions each bar."""
+"""Core execution engine — orchestrates entry/exit decisions each bar.
 
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+The engine uses a two-phase API:
+
+  * ``decide(...)`` is pure: it inspects current state and returns a list of
+    ``TradeProposal`` objects describing intended actions without committing.
+  * ``commit(proposal)`` applies the state change (position, trade log, risk
+    manager, cooldowns, stop state).
+
+The live trading loop calls ``decide`` then submits each proposal's
+``TradeAction`` to the broker; only on a successful broker response does it
+call ``commit``. This keeps engine state consistent with broker reality even
+when orders fail.
+
+``on_bar(...)`` is a backward-compatible convenience that calls
+``decide`` + ``commit`` atomically — used by the backtest harness and tests.
+"""
+
+import copy
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 from src.execution.sizing import kelly_size
@@ -14,8 +31,8 @@ from src.risk.risk_manager import RiskManager
 @dataclass
 class TradeAction:
     action: str   # "buy", "sell", "close"
-    size: float   # fraction of equity
-    reason: str   # "signal_long", "signal_short", "stop_loss", "signal_reversal", etc.
+    size: float   # fraction of equity (enter) or fraction of position (close)
+    reason: str   # "signal_long", "stop_loss", "signal_reversal", "partial_profit", etc.
     price: float
 
 
@@ -27,6 +44,26 @@ class Position:
     entry_time: datetime
     size: float
     stop_state: StopState
+
+
+@dataclass
+class TradeProposal:
+    """A decision returned by ``decide()``. ``commit()`` applies the mutation."""
+    action: TradeAction
+    kind: str  # "enter_long" | "enter_short" | "full_close" | "partial_close"
+
+    # Enter fields
+    new_position: Optional[Position] = None
+
+    # Close fields
+    exit_price: float = 0.0
+    exit_reason: str = ""
+    exit_bar: int = 0
+    exit_time: Optional[datetime] = None
+    raw_pnl: float = 0.0              # price return (exit-entry)/entry (signed by side)
+    close_equity_frac: float = 0.0    # absolute fraction of equity closed
+    partial_fraction: float = 0.0     # fraction of current position closed (partial only)
+    new_stop_state: Optional[StopState] = None  # updated stop state (partial close only)
 
 
 class ExecutionEngine:
@@ -82,26 +119,80 @@ class ExecutionEngine:
         signal: float,
         atr: float,
     ) -> list[TradeAction]:
-        actions: list[TradeAction] = []
+        """Decide and commit all proposals for this bar — returns the raw actions.
 
-        # --- 1. Handle open position: check exits ---
-        if self.position is not None:
-            exit_actions = self._check_exits(bar_idx, timestamp, high, low, close, signal)
-            actions.extend(exit_actions)
+        Convenience wrapper for the backtest harness and tests. The live loop
+        should call ``decide`` + ``commit`` separately so broker failures don't
+        corrupt engine state.
+        """
+        proposals = self.decide(bar_idx, timestamp, open_, high, low, close, signal, atr)
+        for p in proposals:
+            self.commit(p)
+        return [p.action for p in proposals]
 
-        # --- 2. If now flat, check entry ---
-        if self.position is None:
-            entry_action = self._check_entry(bar_idx, timestamp, close, signal, atr)
-            if entry_action is not None:
-                actions.append(entry_action)
+    def decide(
+        self,
+        bar_idx: int,
+        timestamp: datetime,
+        open_: float,
+        high: float,
+        low: float,
+        close: float,
+        signal: float,
+        atr: float,
+    ) -> list[TradeProposal]:
+        """Return the list of proposals for this bar without mutating state.
 
-        return actions
+        May apply benign bookkeeping updates (e.g. trailing-stop highest-price
+        tracker) to the current position's ``stop_state`` when no exit fires.
+        """
+        proposals: list[TradeProposal] = []
+
+        hypothetical_pos = self.position
+        hypothetical_last_bar = self._last_trade_bar
+        hypothetical_last_time = self._last_trade_time
+
+        if hypothetical_pos is not None:
+            exit_prop = self._decide_exit(bar_idx, timestamp, high, low, close, signal)
+            if exit_prop is not None:
+                proposals.append(exit_prop)
+                if exit_prop.kind == "full_close":
+                    hypothetical_pos = None
+                    hypothetical_last_bar = bar_idx
+                    hypothetical_last_time = timestamp
+
+        if hypothetical_pos is None:
+            entry_prop = self._decide_entry(
+                bar_idx, timestamp, close, signal, atr,
+                last_trade_bar=hypothetical_last_bar,
+                last_trade_time=hypothetical_last_time,
+            )
+            if entry_prop is not None:
+                proposals.append(entry_prop)
+
+        return proposals
+
+    def commit(self, p: TradeProposal) -> None:
+        """Apply the state change described by a proposal."""
+        if p.kind in ("enter_long", "enter_short"):
+            self.position = p.new_position
+            return
+
+        if p.kind == "full_close":
+            self._apply_close(p, full=True)
+            return
+
+        if p.kind == "partial_close":
+            self._apply_close(p, full=False)
+            return
+
+        raise ValueError(f"Unknown proposal kind: {p.kind}")
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Internal: decision helpers (pure)
     # ------------------------------------------------------------------
 
-    def _check_exits(
+    def _decide_exit(
         self,
         bar_idx: int,
         timestamp: datetime,
@@ -109,101 +200,58 @@ class ExecutionEngine:
         low: float,
         close: float,
         signal: float,
-    ) -> list[TradeAction]:
+    ) -> Optional[TradeProposal]:
         pos = self.position
-        actions: list[TradeAction] = []
+        assert pos is not None
 
-        # 1. Signal reversal (highest priority among exit checks)
-        if pos.side == "long" and signal < 0:
-            action = self._close_position(bar_idx, timestamp, close, "signal_reversal")
-            actions.append(action)
-            return actions
+        # 1. Signal reversal — threshold flip (not sign flip) to avoid noise churn
+        if pos.side == "long" and signal < -self._signal_threshold:
+            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
+        if pos.side == "short" and signal > self._signal_threshold:
+            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
 
-        if pos.side == "short" and signal > 0:
-            action = self._close_position(bar_idx, timestamp, close, "signal_reversal")
-            actions.append(action)
-            return actions
+        # 2. Stop checks on a trial copy of stop_state — check_stops mutates.
+        trial_state = copy.copy(pos.stop_state)
+        result = check_stops(trial_state, bar_idx, high, low, close)
 
-        # 2. Stop checks
-        result = check_stops(pos.stop_state, bar_idx, high, low, close)
-        if result is not None:
-            if result.reason == "partial_profit":
-                # Partial close — reduce size, do NOT set position to None
-                close_size = result.close_fraction * pos.size
-                pos.size -= close_size
-                actions.append(
-                    TradeAction(
-                        action="close",
-                        size=result.close_fraction,
-                        reason="partial_profit",
-                        price=result.exit_price,
-                    )
-                )
-            else:
-                # Full close
-                action = self._close_position(bar_idx, timestamp, result.exit_price, result.reason)
-                actions.append(action)
+        if result is None:
+            # Apply benign bookkeeping (trailing tracker etc.) — no exit fires,
+            # so this is not reversed on broker failure.
+            pos.stop_state = trial_state
+            return None
 
-        return actions
+        if result.reason == "partial_profit":
+            prop = self._make_partial_close_proposal(
+                bar_idx, timestamp, result.exit_price, result.close_fraction
+            )
+            prop.new_stop_state = trial_state
+            return prop
 
-    def _close_position(
-        self,
-        bar_idx: int,
-        timestamp: datetime,
-        exit_price: float,
-        reason: str,
-    ) -> TradeAction:
-        pos = self.position
+        return self._make_full_close_proposal(bar_idx, timestamp, result.exit_price, result.reason)
 
-        # Compute PnL
-        if pos.side == "long":
-            pnl = (exit_price - pos.entry_price) / pos.entry_price
-        else:
-            pnl = (pos.entry_price - exit_price) / pos.entry_price
-
-        # Record in trade log
-        self.trade_log.append(
-            {
-                "side": pos.side,
-                "entry_bar": pos.entry_bar,
-                "exit_bar": bar_idx,
-                "entry_price": pos.entry_price,
-                "exit_price": exit_price,
-                "entry_time": pos.entry_time,
-                "exit_time": timestamp,
-                "pnl": pnl,
-                "size": pos.size,
-                "exit_reason": reason,
-            }
-        )
-
-        self._risk_manager.record_exit(pnl, reason, timestamp)
-        self._last_trade_bar = bar_idx
-        self._last_trade_time = timestamp
-        self.position = None
-
-        return TradeAction(action="close", size=1.0, reason=reason, price=exit_price)
-
-    def _check_entry(
+    def _decide_entry(
         self,
         bar_idx: int,
         timestamp: datetime,
         close: float,
         signal: float,
         atr: float,
-    ) -> Optional[TradeAction]:
+        *,
+        last_trade_bar: int,
+        last_trade_time: Optional[datetime],
+    ) -> Optional[TradeProposal]:
         # 1. Signal threshold
         if abs(signal) <= self._signal_threshold:
             return None
 
         # 2. Cooldown: bars elapsed
-        bars_elapsed = bar_idx - self._last_trade_bar
+        bars_elapsed = bar_idx - last_trade_bar
         if bars_elapsed < self._cooldown_bars:
             return None
 
         # Cooldown: minutes elapsed
-        if self._last_trade_time is not None:
-            minutes_elapsed = (timestamp - self._last_trade_time).total_seconds() / 60.0
+        if last_trade_time is not None:
+            minutes_elapsed = (timestamp - last_trade_time).total_seconds() / 60.0
             if minutes_elapsed < self._cooldown_minutes:
                 return None
 
@@ -212,11 +260,7 @@ class ExecutionEngine:
         if not allowed:
             return None
 
-        # 4. No open position (already guaranteed by caller, but guard anyway)
-        if self.position is not None:
-            return None
-
-        # 5. Kelly size
+        # 4. Kelly size
         size = kelly_size(
             self._win_rate,
             self._avg_win,
@@ -227,12 +271,10 @@ class ExecutionEngine:
         if size <= 0:
             return None
 
-        # Determine side
         side = "long" if signal > 0 else "short"
         action_str = "buy" if side == "long" else "sell"
         reason = "signal_long" if side == "long" else "signal_short"
 
-        # Build stop state — use a large time_stop_bars so it doesn't interfere in tests
         stop_state = StopState.from_entry(
             side=side,
             entry_price=close,
@@ -246,7 +288,7 @@ class ExecutionEngine:
             entry_bar=bar_idx,
         )
 
-        self.position = Position(
+        new_position = Position(
             side=side,
             entry_price=close,
             entry_bar=bar_idx,
@@ -255,4 +297,108 @@ class ExecutionEngine:
             stop_state=stop_state,
         )
 
-        return TradeAction(action=action_str, size=size, reason=reason, price=close)
+        return TradeProposal(
+            action=TradeAction(action=action_str, size=size, reason=reason, price=close),
+            kind=f"enter_{side}",
+            new_position=new_position,
+        )
+
+    def _make_full_close_proposal(
+        self,
+        bar_idx: int,
+        timestamp: datetime,
+        exit_price: float,
+        reason: str,
+    ) -> TradeProposal:
+        pos = self.position
+        assert pos is not None
+        raw_pnl = self._compute_raw_pnl(pos.side, pos.entry_price, exit_price)
+        return TradeProposal(
+            action=TradeAction(action="close", size=1.0, reason=reason, price=exit_price),
+            kind="full_close",
+            exit_price=exit_price,
+            exit_reason=reason,
+            exit_bar=bar_idx,
+            exit_time=timestamp,
+            raw_pnl=raw_pnl,
+            close_equity_frac=pos.size,
+        )
+
+    def _make_partial_close_proposal(
+        self,
+        bar_idx: int,
+        timestamp: datetime,
+        exit_price: float,
+        fraction: float,
+    ) -> TradeProposal:
+        pos = self.position
+        assert pos is not None
+        raw_pnl = self._compute_raw_pnl(pos.side, pos.entry_price, exit_price)
+        closed_frac = fraction * pos.size
+        return TradeProposal(
+            action=TradeAction(action="close", size=fraction, reason="partial_profit", price=exit_price),
+            kind="partial_close",
+            exit_price=exit_price,
+            exit_reason="partial_profit",
+            exit_bar=bar_idx,
+            exit_time=timestamp,
+            raw_pnl=raw_pnl,
+            close_equity_frac=closed_frac,
+            partial_fraction=fraction,
+        )
+
+    @staticmethod
+    def _compute_raw_pnl(side: str, entry_price: float, exit_price: float) -> float:
+        if side == "long":
+            return (exit_price - entry_price) / entry_price
+        return (entry_price - exit_price) / entry_price
+
+    # ------------------------------------------------------------------
+    # Internal: commit helpers (mutate state)
+    # ------------------------------------------------------------------
+
+    def _apply_close(self, p: TradeProposal, *, full: bool) -> None:
+        pos = self.position
+        assert pos is not None
+
+        self.trade_log.append({
+            "side": pos.side,
+            "entry_bar": pos.entry_bar,
+            "exit_bar": p.exit_bar,
+            "entry_price": pos.entry_price,
+            "exit_price": p.exit_price,
+            "entry_time": pos.entry_time,
+            "exit_time": p.exit_time,
+            "pnl": p.raw_pnl,
+            "size": p.close_equity_frac,
+            "exit_reason": p.exit_reason,
+        })
+
+        # Risk manager sees account-weighted pnl, not raw price return.
+        account_pnl = p.raw_pnl * p.close_equity_frac
+        self._risk_manager.record_exit(account_pnl, p.exit_reason, p.exit_time)
+
+        if full:
+            self._last_trade_bar = p.exit_bar
+            self._last_trade_time = p.exit_time
+            self.position = None
+        else:
+            if p.new_stop_state is not None:
+                pos.stop_state = p.new_stop_state
+            pos.size -= p.close_equity_frac
+
+    # ------------------------------------------------------------------
+    # Back-compat helper used by the live loop's force-close path.
+    # ------------------------------------------------------------------
+
+    def _close_position(
+        self,
+        bar_idx: int,
+        timestamp: datetime,
+        exit_price: float,
+        reason: str,
+    ) -> TradeAction:
+        """Immediately decide + commit a full close. Used by EOD force-close."""
+        prop = self._make_full_close_proposal(bar_idx, timestamp, exit_price, reason)
+        self.commit(prop)
+        return prop.action

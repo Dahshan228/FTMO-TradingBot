@@ -45,13 +45,33 @@ def run_promotion_gate(
     worst_drawdown = max(m["max_drawdown"] for m in fold_metrics)
     drawdown_acceptable = worst_drawdown <= MAX_DRAWDOWN
 
-    # 4. Win rate x payoff ratio > 1.0 (aggregate)
-    all_win_rates = [m["win_rate"] for m in fold_metrics if m["num_trades"] > 0]
-    all_payoffs = [m["payoff_ratio"] for m in fold_metrics if m["num_trades"] > 0]
-    if all_win_rates and all_payoffs:
-        agg_win_rate = float(np.mean(all_win_rates))
-        agg_payoff = float(np.mean(all_payoffs))
-        edge = agg_win_rate * agg_payoff
+    # 4. Win rate x payoff ratio > 1.0, aggregated as a trade-weighted average of
+    #    per-fold edge values. This is mathematically stronger than
+    #    mean(win_rate) * mean(payoff), which conflates independent fold stats.
+    trade_counts = [m["num_trades"] for m in fold_metrics if m["num_trades"] > 0]
+    per_fold_edges = [
+        m["win_rate"] * m["payoff_ratio"]
+        for m in fold_metrics
+        if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
+    ]
+    per_fold_weights = [
+        m["num_trades"]
+        for m in fold_metrics
+        if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
+    ]
+    total_trades = sum(per_fold_weights)
+    if per_fold_edges and total_trades > 0:
+        edge = float(np.average(per_fold_edges, weights=per_fold_weights))
+        # Trade-weighted components for diagnostics
+        agg_win_rate = float(np.average(
+            [m["win_rate"] for m in fold_metrics if m["num_trades"] > 0],
+            weights=trade_counts,
+        ))
+        finite_payoffs = [
+            m["payoff_ratio"] for m in fold_metrics
+            if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
+        ]
+        agg_payoff = float(np.average(finite_payoffs, weights=per_fold_weights)) if finite_payoffs else 0.0
     else:
         edge = 0.0
         agg_win_rate = 0.0

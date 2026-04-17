@@ -47,7 +47,6 @@ def _make_config() -> dict:
             "circuit_breaker_window_min": 60,
             "kill_switch_pct": 0.06,
             "daily_loss_limit_pct": 0.03,
-            "max_open_orders": 1,
         },
         "news": {
             "enabled": False,

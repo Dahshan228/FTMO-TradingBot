@@ -8,6 +8,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
+from src.execution.backtest import run_backtest
 from src.model.backtest import backtest_signals, compute_metrics
 from src.model.predict import signal_score_from_proba
 
@@ -206,6 +207,122 @@ def run_walk_forward(
         "fold_metrics": fold_metrics,
         "fold_models": fold_models,
         "fold_predictions": fold_predictions,
+    }
+
+
+def run_walk_forward_exec_engine(
+    features_df: pd.DataFrame,
+    labels: pd.Series,
+    ohlc_df: pd.DataFrame,
+    atr: pd.Series,
+    config: dict,
+    params: dict | None = None,
+    save_dir: str | None = None,
+) -> dict:
+    """Walk-forward CV using the real ExecutionEngine (stops, cooldown, sizing).
+
+    Produces fold_metrics with the same keys expected by the promotion gate so
+    callers can swap this in for run_walk_forward to evaluate promotion against
+    realistic live-execution behaviour.
+
+    Args:
+        features_df: DataFrame with 'timestamp' column + feature columns.
+        labels: Series of "UP"/"FLAT"/"DOWN" labels, aligned with features_df.
+        ohlc_df: DataFrame with columns [timestamp, open, high, low, close, volume],
+            aligned with features_df.
+        atr: ATR values aligned with ohlc_df / features_df.
+        config: Full trading config dict — used by ExecutionEngine.
+        params: LightGBM parameters (optional).
+        save_dir: Directory to save models + metrics (optional).
+    """
+    ohlc_df = ohlc_df.reset_index(drop=True)
+    atr = atr.reset_index(drop=True)
+    folds = walk_forward_splits(features_df, labels)
+    ts = pd.to_datetime(features_df["timestamp"])
+    valid_labels = labels.notna()
+
+    fold_metrics: list[dict] = []
+    fold_models: list[lgb.Booster] = []
+    fold_predictions: list[np.ndarray] = []
+
+    for i, fold in enumerate(folds):
+        logger.info(
+            f"Fold {i+1} (exec engine): train ≤{fold['train_end_year']} → test {fold['test_year']}"
+        )
+
+        model, proba = train_fold(fold["X_train"], fold["y_train"], fold["X_test"], params)
+        signals = np.array([signal_score_from_proba(row) for row in proba])
+
+        test_mask = (ts.dt.year == fold["test_year"]) & valid_labels
+        test_ohlc = ohlc_df.loc[test_mask].reset_index(drop=True)
+        test_atr = atr.loc[test_mask].reset_index(drop=True)
+        n_rows = min(len(test_ohlc), len(signals))
+        test_ohlc = test_ohlc.iloc[:n_rows].reset_index(drop=True)
+        test_atr = test_atr.iloc[:n_rows].reset_index(drop=True)
+        signal_series = pd.Series(signals[:n_rows])
+
+        result = run_backtest(
+            prices=test_ohlc,
+            signals=signal_series,
+            atr=test_atr,
+            config=config,
+        )
+
+        metrics = _exec_backtest_to_fold_metrics(result)
+        metrics["test_year"] = fold["test_year"]
+        fold_metrics.append(metrics)
+        fold_models.append(model)
+        fold_predictions.append(signals)
+
+        logger.info(
+            f"  Fold {i+1} (exec engine) result: {metrics['num_trades']} trades, "
+            f"Sharpe={metrics['sharpe']:.2f}, net_return={metrics['net_return']:.4f}"
+        )
+
+    if save_dir:
+        _save_results(save_dir, fold_models, fold_metrics)
+
+    return {
+        "fold_metrics": fold_metrics,
+        "fold_models": fold_models,
+        "fold_predictions": fold_predictions,
+    }
+
+
+def _exec_backtest_to_fold_metrics(result) -> dict:
+    """Convert execution backtest result → promotion-gate fold_metrics dict."""
+    trades = result.trades
+    num_trades = len(trades)
+    summary = result.summary
+
+    if num_trades == 0:
+        return {
+            "net_return": 0.0,
+            "sharpe": 0.0,
+            "max_drawdown": 0.0,
+            "win_rate": 0.0,
+            "payoff_ratio": 0.0,
+            "profit_factor": 0.0,
+            "num_trades": 0,
+        }
+
+    pnls = [t["pnl"] for t in trades]
+    winners = [p for p in pnls if p > 0]
+    losers = [p for p in pnls if p <= 0]
+
+    avg_win = float(np.mean(winners)) if winners else 0.0
+    avg_loss = abs(float(np.mean(losers))) if losers else 0.0
+    payoff_ratio = avg_win / avg_loss if avg_loss > 0 else float("inf")
+
+    return {
+        "net_return": float(summary["total_return"]),
+        "sharpe": float(summary["sharpe"]),
+        "max_drawdown": float(abs(summary["max_drawdown"])),
+        "win_rate": float(summary["win_rate"]),
+        "payoff_ratio": payoff_ratio,
+        "profit_factor": float(summary["profit_factor"])
+            if summary["profit_factor"] != float("inf") else float("inf"),
+        "num_trades": num_trades,
     }
 
 

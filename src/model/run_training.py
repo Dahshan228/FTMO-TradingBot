@@ -17,11 +17,29 @@ from src.config import load_config
 from src.data.database import Database
 from src.features.engine import compute_features
 from src.features.labels import generate_labels
-from src.model.train import run_walk_forward, tune_hyperparameters, walk_forward_splits
+from src.model.train import (
+    run_walk_forward,
+    run_walk_forward_exec_engine,
+    tune_hyperparameters,
+    walk_forward_splits,
+)
 from src.model.shap_audit import compute_fold_shap, stability_report
 from src.model.validate import run_promotion_gate, save_promotion_result
 
 logger = logging.getLogger(__name__)
+
+
+def _simple_atr(bars: pd.DataFrame, window: int = 14) -> pd.Series:
+    """14-bar simple ATR from OHLC bars. Returns NaN for the first `window` rows."""
+    high = bars["high"]
+    low = bars["low"]
+    close = bars["close"]
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.rolling(window=window, min_periods=window).mean()
 
 
 def main():
@@ -52,17 +70,29 @@ def main():
                              flat_zone_bps=config["model"]["flat_zone_bps"])
     prices = spy_bars["close"].reset_index(drop=True)
 
+    # OHLC view used by the execution-engine-based promotion backtest
+    ohlc_df = spy_bars.reset_index(drop=True)[["timestamp", "open", "high", "low", "close", "volume"]]
+    atr = _simple_atr(spy_bars, window=14).reset_index(drop=True)
+
     # Align lengths
-    n = min(len(features_df), len(labels), len(prices))
+    n = min(len(features_df), len(labels), len(prices), len(ohlc_df), len(atr))
     features_df = features_df.iloc[:n].reset_index(drop=True)
     labels = labels.iloc[:n].reset_index(drop=True)
     prices = prices.iloc[:n].reset_index(drop=True)
+    ohlc_df = ohlc_df.iloc[:n].reset_index(drop=True)
+    atr = atr.iloc[:n].reset_index(drop=True)
 
     # Drop NaN rows
-    valid = features_df.drop(columns=["timestamp"]).notna().all(axis=1) & labels.notna()
+    valid = (
+        features_df.drop(columns=["timestamp"]).notna().all(axis=1)
+        & labels.notna()
+        & atr.notna()
+    )
     features_df = features_df.loc[valid].reset_index(drop=True)
     labels = labels.loc[valid].reset_index(drop=True)
     prices = prices.loc[valid].reset_index(drop=True)
+    ohlc_df = ohlc_df.loc[valid].reset_index(drop=True)
+    atr = atr.loc[valid].reset_index(drop=True)
 
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
 
@@ -76,12 +106,19 @@ def main():
         with open(Path(save_dir) / "best_params.json", "w") as f:
             json.dump(params, f, indent=2)
 
-    # 4. Run walk-forward
-    logger.info("Running walk-forward CV...")
-    threshold = config["model"]["signal_threshold"]
-    result = run_walk_forward(features_df, labels, prices,
-                              params=params, save_dir=save_dir,
-                              signal_threshold=threshold, cost_bps=10)
+    # 4. Run walk-forward using the real ExecutionEngine so the promotion gate
+    #    reflects live stops / cooldown / sizing, not the simplified signal
+    #    backtester.
+    logger.info("Running walk-forward CV (execution engine)...")
+    result = run_walk_forward_exec_engine(
+        features_df=features_df,
+        labels=labels,
+        ohlc_df=ohlc_df,
+        atr=atr,
+        config=config,
+        params=params,
+        save_dir=save_dir,
+    )
 
     # 5. SHAP audit
     logger.info("Running SHAP stability audit...")

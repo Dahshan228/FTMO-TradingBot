@@ -48,7 +48,6 @@ def _make_config() -> dict:
             "circuit_breaker_window_min": 60,
             "kill_switch_pct": 0.06,
             "daily_loss_limit_pct": 0.03,
-            "max_open_orders": 1,
         },
         "news": {
             "enabled": False,
@@ -157,9 +156,15 @@ class TestStreamHandler:
         db.create_tables()
 
         engine_mock = MagicMock()
-        engine_mock.on_bar.return_value = []
+        engine_mock.decide.return_value = []
         engine_mock.position = None
-        engine_mock._risk_manager = MagicMock()
+        engine_mock._last_trade_time = None
+        rm = MagicMock()
+        rm._cumulative_pnl = 0.0
+        rm._daily_pnl = 0.0
+        rm._stop_loss_times = []
+        rm._circuit_breaker_until = None
+        engine_mock._risk_manager = rm
         engine_mock.trade_log = []
 
         loop = LiveTradingLoop(
@@ -179,8 +184,8 @@ class TestStreamHandler:
         )
         loop._on_stream_bar(bar)
 
-        assert engine_mock.on_bar.called
-        kwargs = engine_mock.on_bar.call_args.kwargs
+        assert engine_mock.decide.called
+        kwargs = engine_mock.decide.call_args.kwargs
         assert kwargs["close"] == 471.0
         assert kwargs["high"] == 472.0
         assert kwargs["low"] == 469.5
@@ -195,7 +200,7 @@ class TestStreamHandler:
         db.create_tables()
 
         engine_mock = MagicMock()
-        engine_mock.on_bar.return_value = []
+        engine_mock.decide.return_value = []
         engine_mock.position = None
 
         loop = LiveTradingLoop(
@@ -214,7 +219,7 @@ class TestStreamHandler:
             open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
         )
         loop._on_stream_bar(bar)
-        assert not engine_mock.on_bar.called
+        assert not engine_mock.decide.called
 
 
 class TestNewsGateAllowsExits:

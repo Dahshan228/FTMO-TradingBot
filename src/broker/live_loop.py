@@ -21,7 +21,7 @@ from src.broker.news_gate import NewsGate
 from src.broker.order_stream import OrderEvent, OrderEventStore, OrderStream
 from src.broker.state import StateManager
 from src.broker.stream import BarStream, StreamBar
-from src.execution.engine import ExecutionEngine, TradeAction
+from src.execution.engine import ExecutionEngine, TradeAction, TradeProposal
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,7 @@ class LiveTradingLoop:
         control_bus: ControlBus | None = None,
         order_stream: OrderStream | None = None,
         order_event_store: OrderEventStore | None = None,
+        initial_bar_count: int = 0,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -74,7 +75,7 @@ class LiveTradingLoop:
         self._order_stream = order_stream
         self._order_event_store = order_event_store
         self._running = False
-        self._bar_count = 0
+        self._bar_count = initial_bar_count
         self._last_signal_score: float = 0.0
         self._paused = False
         self._killed = False
@@ -246,7 +247,7 @@ class LiveTradingLoop:
                     logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
-            actions = self._engine.on_bar(
+            proposals = self._engine.decide(
                 bar_idx=self._bar_count,
                 timestamp=now,
                 open_=bar.open,
@@ -257,12 +258,12 @@ class LiveTradingLoop:
                 atr=atr,
             )
 
-            for action in actions:
-                if news_blocked and action.action in ("buy", "sell"):
-                    logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
-                    self._engine.position = None
+            for p in proposals:
+                if news_blocked and p.action.action in ("buy", "sell"):
+                    logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
                     continue
-                self._execute_action(action, bar.close)
+                if self._execute_action(p.action, bar.close):
+                    self._engine.commit(p)
 
             self._state.save_position(self._engine.position)
             self._persist_risk_state()
@@ -320,7 +321,7 @@ class LiveTradingLoop:
                     logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
-            actions = self._engine.on_bar(
+            proposals = self._engine.decide(
                 bar_idx=self._bar_count,
                 timestamp=now,
                 open_=open_,
@@ -331,12 +332,12 @@ class LiveTradingLoop:
                 atr=atr,
             )
 
-            for action in actions:
-                if news_blocked and action.action in ("buy", "sell"):
-                    logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
-                    self._engine.position = None
+            for p in proposals:
+                if news_blocked and p.action.action in ("buy", "sell"):
+                    logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
                     continue
-                self._execute_action(action, close_price)
+                if self._execute_action(p.action, close_price):
+                    self._engine.commit(p)
 
             self._state.save_position(self._engine.position)
             self._persist_risk_state()
@@ -415,8 +416,12 @@ class LiveTradingLoop:
 
         return sum(tr_values) / len(tr_values) if tr_values else 0.0
 
-    def _execute_action(self, action: TradeAction, current_price: float) -> None:
-        """Convert a TradeAction to a broker order."""
+    def _execute_action(self, action: TradeAction, current_price: float) -> bool:
+        """Submit an order for the action. Return True if the broker accepted it.
+
+        When False is returned, the caller must not ``commit`` the corresponding
+        proposal so engine state stays aligned with broker state.
+        """
         try:
             account = self._broker.get_account()
             equity = account.equity
@@ -424,11 +429,11 @@ class LiveTradingLoop:
             if action.action in ("buy", "sell"):
                 if self._paused or self._killed:
                     logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
-                    return
+                    return False
                 qty = self._size_to_shares(action.size, equity, current_price)
                 if qty <= 0:
                     logger.warning(f"Computed qty=0 for action {action}, skipping")
-                    return
+                    return False
                 order = self._broker.submit_order(
                     side=action.action,
                     qty=qty,
@@ -453,12 +458,13 @@ class LiveTradingLoop:
                         signal_score=self._last_signal_score,
                         reason=action.reason,
                     )
+                return True
 
             elif action.action == "close":
                 pos = self._broker.get_position(self._symbol)
                 if pos is None:
                     logger.warning("Close action but no broker position found")
-                    return
+                    return False
                 close_side = "sell" if pos.side == "long" else "buy"
                 close_qty = pos.qty if action.size >= 1.0 else max(1, int(action.size * pos.qty))
                 order = self._broker.submit_order(
@@ -492,12 +498,14 @@ class LiveTradingLoop:
                         exit_reason=action.reason,
                         pnl_pct=pnl_pct,
                     )
+                return True
 
         except Exception as e:
             logger.exception(f"Failed to execute action {action}: {e}")
-            if action.action in ("buy", "sell"):
-                self._engine.position = None
             self._notifier.send_error(str(e), context=f"execute_{action.action}")
+            return False
+
+        return False
 
     def _size_to_shares(self, size_fraction: float, equity: float, price: float) -> int:
         """Convert position size fraction to number of shares."""
@@ -532,6 +540,7 @@ class LiveTradingLoop:
         self._state.save_risk_state(rm._cumulative_pnl, rm._daily_pnl)
         self._state.save_last_trade_time(self._engine._last_trade_time)
         self._state.save_circuit_breaker(rm._stop_loss_times, rm._circuit_breaker_until)
+        self._state.save_bar_count(self._bar_count)
 
     def _daily_reset(self) -> None:
         """Reset daily state at market open (bar count kept monotonic for time-stop)."""

@@ -97,16 +97,48 @@ def main() -> None:
         engine._last_trade_time = last_trade_time
         logger.info(f"Restored last trade time: {last_trade_time}")
 
+    cb_times, cb_until = state_manager.load_circuit_breaker()
+    if cb_times:
+        engine._risk_manager._stop_loss_times = cb_times
+        logger.info(f"Restored circuit breaker: {len(cb_times)} recent stop-loss exits")
+    if cb_until is not None:
+        engine._risk_manager._circuit_breaker_until = cb_until
+        logger.info(f"Restored circuit breaker cooldown until: {cb_until}")
+
+    initial_bar_count = state_manager.load_bar_count()
+    if saved_pos is not None:
+        # Keep bar counter monotonic with the restored position so time-stop
+        # fires correctly. If we lost the counter but kept the position, advance
+        # it past entry_bar to avoid negative bars_held.
+        if initial_bar_count < saved_pos.entry_bar:
+            initial_bar_count = saved_pos.entry_bar
+            logger.warning(
+                f"bar_count was stale — advancing to restored entry_bar "
+                f"({saved_pos.entry_bar}) to preserve time-stop semantics"
+            )
+    if initial_bar_count > 0:
+        logger.info(f"Restored bar count: {initial_bar_count}")
+
     broker_pos = broker.get_position(config["broker"]["symbol"])
     if saved_pos is None and broker_pos is not None:
-        logger.warning(
-            f"Broker has {broker_pos.side} {broker_pos.qty} shares @ {broker_pos.avg_entry_price} "
-            f"but DB has no position — close via dashboard or restart after manual reconciliation"
+        logger.error(
+            f"Broker holds {broker_pos.side} {broker_pos.qty} shares @ "
+            f"{broker_pos.avg_entry_price} but DB has no position. "
+            "Halting startup. Resolve via the dashboard (close or reconcile) "
+            "and restart."
         )
+        sys.exit(1)
     elif saved_pos is not None and broker_pos is None:
-        logger.warning(f"DB has position but broker does not — clearing DB position")
+        logger.warning("DB has position but broker does not — clearing DB position")
         engine.position = None
         state_manager.save_position(None)
+    elif saved_pos is not None and broker_pos is not None:
+        if saved_pos.side != broker_pos.side:
+            logger.error(
+                f"Side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
+                f"engine={saved_pos.side}. Halting startup — reconcile manually."
+            )
+            sys.exit(1)
 
     model_path = config.get("model", {}).get("path")
     if model_path and not Path(model_path).exists():
@@ -170,6 +202,7 @@ def main() -> None:
         control_bus=control_bus,
         order_stream=order_stream,
         order_event_store=order_event_store,
+        initial_bar_count=initial_bar_count,
     )
 
     loop.start()

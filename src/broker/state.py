@@ -120,6 +120,19 @@ class StateManager:
             logger.warning(f"Corrupt last_trade_time in DB: {raw}")
             return None
 
+    def save_bar_count(self, bar_count: int) -> None:
+        self._db.set_state("bar_count", str(bar_count))
+
+    def load_bar_count(self) -> int:
+        raw = self._db.get_state("bar_count")
+        if not raw:
+            return 0
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning(f"Corrupt bar_count in DB: {raw}")
+            return 0
+
     def save_circuit_breaker(self, stop_loss_times: list[datetime],
                              cooldown_until: datetime | None) -> None:
         times_iso = [t.isoformat() for t in stop_loss_times]
