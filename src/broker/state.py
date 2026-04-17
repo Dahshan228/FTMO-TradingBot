@@ -19,6 +19,14 @@ class StateManager:
     def __init__(self, db: Database) -> None:
         self._db = db
 
+    def set_state(self, key: str, value: str) -> None:
+        """Write an arbitrary key-value pair to the state table."""
+        self._db.set_state(key, value)
+
+    def get_state(self, key: str) -> str | None:
+        """Read an arbitrary key-value pair from the state table."""
+        return self._db.get_state(key)
+
     def save_position(self, position: Position | None) -> None:
         if position is None:
             self._db.set_state("open_position", "")

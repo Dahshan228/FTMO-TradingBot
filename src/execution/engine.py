@@ -134,7 +134,7 @@ class ExecutionEngine:
                 actions.append(
                     TradeAction(
                         action="close",
-                        size=close_size,
+                        size=result.close_fraction,
                         reason="partial_profit",
                         price=result.exit_price,
                     )
@@ -182,7 +182,7 @@ class ExecutionEngine:
         self._last_trade_time = timestamp
         self.position = None
 
-        return TradeAction(action="close", size=pos.size, reason=reason, price=exit_price)
+        return TradeAction(action="close", size=1.0, reason=reason, price=exit_price)
 
     def _check_entry(
         self,

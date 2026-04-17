@@ -7,6 +7,7 @@ import math
 import signal
 import sys
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from pathlib import Path
 
@@ -83,6 +84,8 @@ class LiveTradingLoop:
         self._market_close = live_cfg["market_close"]
         self._force_close_eod = live_cfg.get("force_close_eod", True)
         self._symbol = config["broker"]["symbol"]
+
+        self._tz = ZoneInfo(live_cfg.get("timezone", "US/Eastern"))
 
         self._model_path = model_path
         self._model = None
@@ -216,7 +219,8 @@ class LiveTradingLoop:
 
             close_h, close_m = map(int, self._market_close.split(":"))
             minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
-            if self._force_close_eod and minutes_to_close <= 0 and self._engine.position is not None:
+            bar_interval = self._config["live"].get("bar_interval_minutes", 15)
+            if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
                 self._force_close(now)
                 return
 
@@ -230,11 +234,11 @@ class LiveTradingLoop:
             self._last_signal_score = signal_score
             atr = self._compute_atr(bars)
 
+            news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
-                blocked, event_name = self._news_gate.should_block(now)
-                if blocked:
-                    logger.info(f"News gate blocked: {event_name}")
-                    return
+                news_blocked, event_name = self._news_gate.should_block(now)
+                if news_blocked:
+                    logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
             actions = self._engine.on_bar(
@@ -249,9 +253,13 @@ class LiveTradingLoop:
             )
 
             for action in actions:
+                if news_blocked and action.action in ("buy", "sell"):
+                    logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
+                    continue
                 self._execute_action(action, bar.close)
 
             self._state.save_position(self._engine.position)
+            self._persist_risk_state()
 
         except Exception as e:
             logger.exception(f"Error in _on_stream_bar: {e}")
@@ -266,17 +274,22 @@ class LiveTradingLoop:
         self._notifier.send_shutdown("graceful shutdown")
         logger.info("Live trading loop stopped")
 
+    def _now(self) -> datetime:
+        """Current time in the configured trading timezone."""
+        return datetime.now(self._tz)
+
     def on_bar_tick(self) -> None:
         """Called every 15 minutes by the scheduler."""
         try:
-            now = datetime.now()
+            now = self._now()
 
             if not is_market_open(now, self._market_open, self._market_close):
                 return
 
             close_h, close_m = map(int, self._market_close.split(":"))
             minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
-            if self._force_close_eod and minutes_to_close <= 0 and self._engine.position is not None:
+            bar_interval = self._config["live"].get("bar_interval_minutes", 15)
+            if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
                 self._force_close(now)
                 return
 
@@ -294,11 +307,11 @@ class LiveTradingLoop:
             self._last_signal_score = signal_score
             atr = self._compute_atr(bars)
 
+            news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
-                blocked, event_name = self._news_gate.should_block(now)
-                if blocked:
-                    logger.info(f"News gate blocked: {event_name}")
-                    return
+                news_blocked, event_name = self._news_gate.should_block(now)
+                if news_blocked:
+                    logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
             actions = self._engine.on_bar(
@@ -313,9 +326,13 @@ class LiveTradingLoop:
             )
 
             for action in actions:
+                if news_blocked and action.action in ("buy", "sell"):
+                    logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
+                    continue
                 self._execute_action(action, close_price)
 
             self._state.save_position(self._engine.position)
+            self._persist_risk_state()
 
         except Exception as e:
             logger.exception(f"Error in on_bar_tick: {e}")
@@ -324,7 +341,7 @@ class LiveTradingLoop:
     def _fetch_bars(self):
         """Fetch enough historical bars for feature computation."""
         lookback = self._config["live"]["feature_lookback_days"]
-        start = datetime.now() - timedelta(days=lookback)
+        start = self._now() - timedelta(days=lookback)
         return self._broker.get_bars(
             self._symbol,
             self._config["broker"]["timeframe"],
@@ -366,7 +383,7 @@ class LiveTradingLoop:
             self._signal_cache_date = today
             logger.info(f"Signal score: {score:+.3f}")
             if self._metrics is not None:
-                self._metrics.record_signal(datetime.now(), score)
+                self._metrics.record_signal(self._now(), score)
             return score
         except Exception as e:
             logger.warning(f"Signal computation failed: {e}")
@@ -420,7 +437,7 @@ class LiveTradingLoop:
                 })
                 if self._metrics is not None:
                     self._metrics.record_entry(
-                        timestamp=datetime.now(),
+                        timestamp=self._now(),
                         symbol=self._symbol,
                         side=action.action,
                         expected_price=current_price,
@@ -436,9 +453,7 @@ class LiveTradingLoop:
                     logger.warning("Close action but no broker position found")
                     return
                 close_side = "sell" if pos.side == "long" else "buy"
-                close_qty = int(action.size * pos.qty) if action.size < 1.0 else pos.qty
-                if close_qty <= 0:
-                    close_qty = pos.qty
+                close_qty = pos.qty if action.size >= 1.0 else max(1, int(action.size * pos.qty))
                 order = self._broker.submit_order(
                     side=close_side,
                     qty=close_qty,
@@ -461,7 +476,7 @@ class LiveTradingLoop:
                 })
                 if self._metrics is not None:
                     self._metrics.record_exit(
-                        timestamp=datetime.now(),
+                        timestamp=self._now(),
                         symbol=self._symbol,
                         side=close_side,
                         expected_price=current_price,
@@ -490,6 +505,12 @@ class LiveTradingLoop:
             self._broker.submit_order(close_side, pos.qty, self._symbol)
         self._engine.position = None
         self._state.save_position(None)
+
+    def _persist_risk_state(self) -> None:
+        """Save risk manager state after each bar for crash recovery."""
+        rm = self._engine._risk_manager
+        self._state.save_risk_state(rm._cumulative_pnl, rm._daily_pnl)
+        self._state.save_last_trade_time(self._engine._last_trade_time)
 
     def _daily_reset(self) -> None:
         """Reset daily state at market open."""
@@ -521,7 +542,7 @@ class LiveTradingLoop:
         account = self._broker.get_account()
         trades_today = [
             t for t in self._engine.trade_log
-            if t.get("exit_time") and t["exit_time"].date() == datetime.now().date()
+            if t.get("exit_time") and t["exit_time"].date() == self._now().date()
         ]
         total_pnl = sum(t.get("pnl", 0) for t in trades_today)
         wins = [t for t in trades_today if t.get("pnl", 0) > 0]
@@ -556,10 +577,10 @@ class LiveTradingLoop:
     def _heartbeat(self) -> None:
         """Write a heartbeat timestamp to state for dashboard liveness check."""
         try:
-            self._state.db.set_state("heartbeat_iso", datetime.now().isoformat())
-            self._state.db.set_state("paused", "1" if self._paused else "0")
-            self._state.db.set_state("model_path", self._model_path or "")
-            self._state.db.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
+            self._state.set_state("heartbeat_iso", self._now().isoformat())
+            self._state.set_state("paused", "1" if self._paused else "0")
+            self._state.set_state("model_path", self._model_path or "")
+            self._state.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
         except Exception:
             logger.exception("heartbeat write failed")
 
@@ -655,15 +676,15 @@ class LiveTradingLoop:
         if broker_pos is None and engine_pos is None:
             return "in sync (no position)"
         if broker_pos is not None and engine_pos is not None:
-            if broker_pos.qty == engine_pos.size and broker_pos.side == engine_pos.side:
-                return f"in sync ({broker_pos.side} {broker_pos.qty})"
+            if broker_pos.side == engine_pos.side:
+                return f"in sync ({broker_pos.side} {broker_pos.qty} shares)"
             return (
-                f"mismatch: broker={broker_pos.side} {broker_pos.qty}, "
-                f"engine={engine_pos.side} {engine_pos.size}"
+                f"side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
+                f"engine={engine_pos.side}"
             )
         if broker_pos is not None:
-            return f"broker has {broker_pos.side} {broker_pos.qty}, engine has none"
-        return f"engine has {engine_pos.side} {engine_pos.size}, broker has none"
+            return f"broker has {broker_pos.side} {broker_pos.qty} shares, engine has none"
+        return f"engine has {engine_pos.side} position, broker has none"
 
     def _cmd_shutdown(self, cmd: Command) -> str:
         self._stop_requested = True

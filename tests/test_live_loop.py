@@ -217,6 +217,104 @@ class TestStreamHandler:
         assert not engine_mock.on_bar.called
 
 
+class TestNewsGateAllowsExits:
+    """News gate must block entries but still allow stop-loss/TP/trailing exits."""
+
+    def _make_loop(self, config, engine_mock, news_enabled=True):
+        import tempfile as _tf
+        tmp = _tf.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        config["news"]["enabled"] = news_enabled
+        bars = _make_bars()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000, fill_price=470.0, bars=bars),
+            engine=engine_mock,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_news_blocked_still_runs_engine(self):
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        engine_mock = MagicMock()
+        engine_mock.on_bar.return_value = [
+            TradeAction(action="close", size=1.0, reason="stop_loss", price=469.0),
+        ]
+        engine_mock.position = None
+        engine_mock._risk_manager = MagicMock()
+
+        loop = self._make_loop(config, engine_mock, news_enabled=True)
+
+        with patch.object(loop._news_gate, "should_block", return_value=(True, "CPI")):
+            bar = StreamBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 4, 16, 10, 30),
+                open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+            )
+            loop._on_stream_bar(bar)
+
+        assert engine_mock.on_bar.called
+
+    def test_news_blocked_suppresses_entry(self):
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        engine_mock = MagicMock()
+        engine_mock.on_bar.return_value = [
+            TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
+        ]
+        engine_mock.position = None
+        engine_mock._risk_manager = MagicMock()
+
+        loop = self._make_loop(config, engine_mock, news_enabled=True)
+        loop._execute_action = MagicMock()
+
+        with patch.object(loop._news_gate, "should_block", return_value=(True, "FOMC")):
+            bar = StreamBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 4, 16, 10, 30),
+                open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+            )
+            loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_not_called()
+
+    def test_news_blocked_allows_close(self):
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        engine_mock = MagicMock()
+        engine_mock.on_bar.return_value = [
+            TradeAction(action="close", size=1.0, reason="stop_loss", price=468.0),
+        ]
+        engine_mock.position = None
+        engine_mock._risk_manager = MagicMock()
+
+        loop = self._make_loop(config, engine_mock, news_enabled=True)
+        loop._execute_action = MagicMock()
+
+        with patch.object(loop._news_gate, "should_block", return_value=(True, "NFP")):
+            bar = StreamBar(
+                symbol="SPY",
+                timestamp=datetime(2026, 4, 16, 10, 30),
+                open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+            )
+            loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_called_once()
+        action = loop._execute_action.call_args[0][0]
+        assert action.action == "close"
+        assert action.reason == "stop_loss"
+
+
 def _train_tiny_model(tmp_path: Path) -> Path:
     rng = np.random.default_rng(0)
     X = rng.standard_normal((200, 12))

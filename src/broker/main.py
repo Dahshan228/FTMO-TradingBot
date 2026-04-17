@@ -88,10 +88,21 @@ def main() -> None:
     if cum_pnl != 0.0:
         engine._risk_manager._cumulative_pnl = cum_pnl
         logger.info(f"Restored cumulative P&L: {cum_pnl:.4f}")
+    if daily_pnl != 0.0:
+        engine._risk_manager._daily_pnl = daily_pnl
+        logger.info(f"Restored daily P&L: {daily_pnl:.4f}")
+
+    last_trade_time = state_manager.load_last_trade_time()
+    if last_trade_time is not None:
+        engine._last_trade_time = last_trade_time
+        logger.info(f"Restored last trade time: {last_trade_time}")
 
     broker_pos = broker.get_position(config["broker"]["symbol"])
     if saved_pos is None and broker_pos is not None:
-        logger.warning(f"Broker has position but DB does not — adopting broker position")
+        logger.warning(
+            f"Broker has {broker_pos.side} {broker_pos.qty} shares @ {broker_pos.avg_entry_price} "
+            f"but DB has no position — close via dashboard or restart after manual reconciliation"
+        )
     elif saved_pos is not None and broker_pos is None:
         logger.warning(f"DB has position but broker does not — clearing DB position")
         engine.position = None
