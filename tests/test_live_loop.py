@@ -242,17 +242,31 @@ class TestNewsGateAllowsExits:
             notifier=DiscordNotifier(webhook_url=None),
         )
 
+    def _make_engine_mock(self, proposals):
+        engine_mock = MagicMock()
+        engine_mock.decide.return_value = proposals
+        engine_mock.position = None
+        engine_mock._last_trade_time = None
+        rm = MagicMock()
+        rm._cumulative_pnl = 0.0
+        rm._daily_pnl = 0.0
+        rm._stop_loss_times = []
+        rm._circuit_breaker_until = None
+        engine_mock._risk_manager = rm
+        engine_mock.trade_log = []
+        return engine_mock
+
     def test_news_blocked_still_runs_engine(self):
         from src.broker.stream import StreamBar
-        from src.execution.engine import TradeAction
+        from src.execution.engine import TradeAction, TradeProposal
 
         config = _make_config()
-        engine_mock = MagicMock()
-        engine_mock.on_bar.return_value = [
-            TradeAction(action="close", size=1.0, reason="stop_loss", price=469.0),
-        ]
-        engine_mock.position = None
-        engine_mock._risk_manager = MagicMock()
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="close", size=1.0, reason="stop_loss", price=469.0),
+                kind="exit",
+            ),
+        ])
 
         loop = self._make_loop(config, engine_mock, news_enabled=True)
 
@@ -264,19 +278,19 @@ class TestNewsGateAllowsExits:
             )
             loop._on_stream_bar(bar)
 
-        assert engine_mock.on_bar.called
+        assert engine_mock.decide.called
 
     def test_news_blocked_suppresses_entry(self):
         from src.broker.stream import StreamBar
-        from src.execution.engine import TradeAction
+        from src.execution.engine import TradeAction, TradeProposal
 
         config = _make_config()
-        engine_mock = MagicMock()
-        engine_mock.on_bar.return_value = [
-            TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
-        ]
-        engine_mock.position = None
-        engine_mock._risk_manager = MagicMock()
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
+                kind="enter_long",
+            ),
+        ])
 
         loop = self._make_loop(config, engine_mock, news_enabled=True)
         loop._execute_action = MagicMock()
@@ -290,21 +304,22 @@ class TestNewsGateAllowsExits:
             loop._on_stream_bar(bar)
 
         loop._execute_action.assert_not_called()
+        engine_mock.commit.assert_not_called()
 
     def test_news_blocked_allows_close(self):
         from src.broker.stream import StreamBar
-        from src.execution.engine import TradeAction
+        from src.execution.engine import TradeAction, TradeProposal
 
         config = _make_config()
-        engine_mock = MagicMock()
-        engine_mock.on_bar.return_value = [
-            TradeAction(action="close", size=1.0, reason="stop_loss", price=468.0),
-        ]
-        engine_mock.position = None
-        engine_mock._risk_manager = MagicMock()
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="close", size=1.0, reason="stop_loss", price=468.0),
+                kind="exit",
+            ),
+        ])
 
         loop = self._make_loop(config, engine_mock, news_enabled=True)
-        loop._execute_action = MagicMock()
+        loop._execute_action = MagicMock(return_value=True)
 
         with patch.object(loop._news_gate, "should_block", return_value=(True, "NFP")):
             bar = StreamBar(
