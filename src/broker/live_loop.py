@@ -77,6 +77,7 @@ class LiveTradingLoop:
         self._bar_count = 0
         self._last_signal_score: float = 0.0
         self._paused = False
+        self._killed = False
         self._stop_requested = False
 
         live_cfg = config["live"]
@@ -213,7 +214,11 @@ class LiveTradingLoop:
         fetching via REST.
         """
         try:
-            now = bar.timestamp
+            raw_ts = bar.timestamp
+            if raw_ts.tzinfo is None:
+                now = raw_ts.replace(tzinfo=self._tz)
+            else:
+                now = raw_ts.astimezone(self._tz)
             if not is_market_open(now, self._market_open, self._market_close):
                 return
 
@@ -255,6 +260,7 @@ class LiveTradingLoop:
             for action in actions:
                 if news_blocked and action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
+                    self._engine.position = None
                     continue
                 self._execute_action(action, bar.close)
 
@@ -328,6 +334,7 @@ class LiveTradingLoop:
             for action in actions:
                 if news_blocked and action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {action.action} ({action.reason})")
+                    self._engine.position = None
                     continue
                 self._execute_action(action, close_price)
 
@@ -415,8 +422,8 @@ class LiveTradingLoop:
             equity = account.equity
 
             if action.action in ("buy", "sell"):
-                if self._paused:
-                    logger.info(f"Paused — skipping entry {action.action}")
+                if self._paused or self._killed:
+                    logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
                     return
                 qty = self._size_to_shares(action.size, equity, current_price)
                 if qty <= 0:
@@ -488,6 +495,8 @@ class LiveTradingLoop:
 
         except Exception as e:
             logger.exception(f"Failed to execute action {action}: {e}")
+            if action.action in ("buy", "sell"):
+                self._engine.position = None
             self._notifier.send_error(str(e), context=f"execute_{action.action}")
 
     def _size_to_shares(self, size_fraction: float, equity: float, price: float) -> int:
@@ -497,26 +506,37 @@ class LiveTradingLoop:
         return int(math.floor(size_fraction * equity / price))
 
     def _force_close(self, now: datetime) -> None:
-        """Force-close any open position at end of day."""
+        """Force-close any open position at end of day with proper accounting."""
         logger.info("EOD force-close triggered")
         pos = self._broker.get_position(self._symbol)
+        if pos is None and self._engine.position is None:
+            return
+
+        current_price = None
         if pos is not None:
             close_side = "sell" if pos.side == "long" else "buy"
-            self._broker.submit_order(close_side, pos.qty, self._symbol)
-        self._engine.position = None
+            order = self._broker.submit_order(close_side, pos.qty, self._symbol)
+            current_price = order.filled_avg_price if order.filled_avg_price else pos.avg_entry_price
+
+        if self._engine.position is not None:
+            epos = self._engine.position
+            exit_price = current_price or epos.entry_price
+            self._engine._close_position(self._bar_count, now, exit_price, "eod_force_close")
+
         self._state.save_position(None)
+        self._persist_risk_state()
 
     def _persist_risk_state(self) -> None:
         """Save risk manager state after each bar for crash recovery."""
         rm = self._engine._risk_manager
         self._state.save_risk_state(rm._cumulative_pnl, rm._daily_pnl)
         self._state.save_last_trade_time(self._engine._last_trade_time)
+        self._state.save_circuit_breaker(rm._stop_loss_times, rm._circuit_breaker_until)
 
     def _daily_reset(self) -> None:
-        """Reset daily state at market open."""
+        """Reset daily state at market open (bar count kept monotonic for time-stop)."""
         logger.info("Daily reset")
         self._engine._risk_manager.reset_daily()
-        self._bar_count = 0
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00."""
@@ -527,6 +547,7 @@ class LiveTradingLoop:
             today = _date.today()
             horizon = today + timedelta(days=90)
             n = self._calendar_updater.update(today, horizon)
+            self._news_gate.reload()
             logger.info(f"Calendar refreshed: {n} events for {today}..{horizon}")
             if n == 0:
                 self._notifier.send_error(
@@ -624,11 +645,14 @@ class LiveTradingLoop:
         return "paused"
 
     def _cmd_resume(self, cmd: Command) -> str:
+        if self._killed:
+            raise RuntimeError("kill switch is active — restart the loop to resume trading")
         self._paused = False
         return "resumed"
 
     def _cmd_kill_switch(self, cmd: Command) -> str:
         self._paused = True
+        self._killed = True
         pos = self._broker.get_position(self._symbol)
         if pos is None:
             return "no position; trading paused"
@@ -656,16 +680,20 @@ class LiveTradingLoop:
         today = date.today()
         horizon = today + timedelta(days=days)
         n = self._calendar_updater.update(today, horizon)
+        self._news_gate.reload()
         if n == 0:
             raise RuntimeError("provider returned no events; calendar untouched")
         return f"refreshed {n} events ({days}d horizon)"
 
     def _cmd_reload_model(self, cmd: Command) -> str:
+        from src.model.predict import invalidate_model_cache
+
         new_path = cmd.args.get("path")
         if new_path:
             if not Path(new_path).exists():
                 raise FileNotFoundError(f"model file not found: {new_path}")
             self._model_path = new_path
+        invalidate_model_cache()
         self._signal_cache_score = None
         self._signal_cache_date = None
         return f"model reloaded: {self._model_path or 'none'}"

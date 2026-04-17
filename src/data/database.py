@@ -69,10 +69,17 @@ class Database:
         self.conn.commit()
 
     def get_bars(self, ticker: str, limit: int | None = None) -> pd.DataFrame:
-        query = "SELECT timestamp, ticker, open, high, low, close, volume, vwap FROM bars WHERE ticker = ? ORDER BY timestamp ASC"
         if limit:
-            query += f" LIMIT {limit}"
-        df = pd.read_sql_query(query, self.conn, params=(ticker,))
+            query = (
+                "SELECT * FROM ("
+                "SELECT timestamp, ticker, open, high, low, close, volume, vwap "
+                "FROM bars WHERE ticker = ? ORDER BY timestamp DESC LIMIT ?"
+                ") ORDER BY timestamp ASC"
+            )
+            df = pd.read_sql_query(query, self.conn, params=(ticker, limit))
+        else:
+            query = "SELECT timestamp, ticker, open, high, low, close, volume, vwap FROM bars WHERE ticker = ? ORDER BY timestamp ASC"
+            df = pd.read_sql_query(query, self.conn, params=(ticker,))
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         return df
 

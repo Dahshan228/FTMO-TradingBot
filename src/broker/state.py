@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
+from typing import Any
 
 from src.data.database import Database
 from src.execution.engine import Position
@@ -118,3 +119,27 @@ class StateManager:
         except ValueError:
             logger.warning(f"Corrupt last_trade_time in DB: {raw}")
             return None
+
+    def save_circuit_breaker(self, stop_loss_times: list[datetime],
+                             cooldown_until: datetime | None) -> None:
+        times_iso = [t.isoformat() for t in stop_loss_times]
+        self._db.set_state("cb_stop_loss_times", json.dumps(times_iso))
+        self._db.set_state("cb_cooldown_until",
+                           cooldown_until.isoformat() if cooldown_until else "")
+
+    def load_circuit_breaker(self) -> tuple[list[datetime], datetime | None]:
+        raw_times = self._db.get_state("cb_stop_loss_times")
+        raw_cd = self._db.get_state("cb_cooldown_until")
+        times: list[datetime] = []
+        if raw_times:
+            try:
+                times = [datetime.fromisoformat(t) for t in json.loads(raw_times)]
+            except (json.JSONDecodeError, ValueError):
+                logger.warning("Corrupt cb_stop_loss_times in DB, returning empty")
+        cooldown: datetime | None = None
+        if raw_cd:
+            try:
+                cooldown = datetime.fromisoformat(raw_cd)
+            except ValueError:
+                logger.warning("Corrupt cb_cooldown_until in DB, returning None")
+        return times, cooldown
