@@ -8,12 +8,16 @@ import signal
 import sys
 from datetime import date, datetime, timedelta
 
+from pathlib import Path
+
 from src.broker.adapter import BrokerAdapter
 from src.broker.calendar_updater import CalendarUpdater
+from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
+from src.broker.order_stream import OrderEvent, OrderEventStore, OrderStream
 from src.broker.state import StateManager
 from src.broker.stream import BarStream, StreamBar
 from src.execution.engine import ExecutionEngine, TradeAction
@@ -52,6 +56,9 @@ class LiveTradingLoop:
         metrics: TradeMetrics | None = None,
         calendar_updater: CalendarUpdater | None = None,
         bar_stream: BarStream | None = None,
+        control_bus: ControlBus | None = None,
+        order_stream: OrderStream | None = None,
+        order_event_store: OrderEventStore | None = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -62,9 +69,14 @@ class LiveTradingLoop:
         self._metrics = metrics
         self._calendar_updater = calendar_updater
         self._bar_stream = bar_stream
+        self._control_bus = control_bus
+        self._order_stream = order_stream
+        self._order_event_store = order_event_store
         self._running = False
         self._bar_count = 0
         self._last_signal_score: float = 0.0
+        self._paused = False
+        self._stop_requested = False
 
         live_cfg = config["live"]
         self._market_open = live_cfg["market_open"]
@@ -96,6 +108,7 @@ class LiveTradingLoop:
         from apscheduler.schedulers.background import BackgroundScheduler
         from apscheduler.schedulers.blocking import BlockingScheduler
         from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.interval import IntervalTrigger
 
         self._running = True
         streaming = self._bar_stream is not None
@@ -127,6 +140,31 @@ class LiveTradingLoop:
                 CronTrigger(day_of_week="sun", hour=18, minute=0),
                 id="weekly_calendar_refresh",
             )
+        if self._control_bus is not None:
+            scheduler.add_job(
+                self._poll_control,
+                IntervalTrigger(seconds=5),
+                id="control_poll",
+            )
+            scheduler.add_job(
+                self._heartbeat,
+                IntervalTrigger(seconds=10),
+                id="heartbeat",
+            )
+
+            def _check_shutdown():
+                if self._stop_requested:
+                    logger.info("Shutdown requested via control bus")
+                    self.stop()
+                    scheduler.shutdown(wait=False)
+                    if streaming and self._bar_stream is not None:
+                        self._bar_stream.stop()
+
+            scheduler.add_job(
+                _check_shutdown,
+                IntervalTrigger(seconds=5),
+                id="shutdown_check",
+            )
 
         def _signal_handler(sig, frame):
             logger.info(f"Received signal {sig}, shutting down...")
@@ -143,6 +181,15 @@ class LiveTradingLoop:
         logger.info(f"Live trading loop started in {mode} mode"
                     f"{' (websocket)' if streaming else ' (polling)'}")
 
+        if self._order_stream is not None:
+            import threading
+            if self._order_event_store is not None:
+                self._order_stream.subscribe(self._order_event_store.record)
+            self._order_stream.subscribe(self._on_order_event)
+            t = threading.Thread(target=self._order_stream.run, daemon=True, name="order_stream")
+            t.start()
+            logger.info("Order/fill stream started in background")
+
         try:
             if streaming:
                 scheduler.start()  # non-blocking
@@ -154,6 +201,8 @@ class LiveTradingLoop:
             self.stop()
             if streaming and self._bar_stream is not None:
                 self._bar_stream.stop()
+            if self._order_stream is not None:
+                self._order_stream.stop()
 
     def _on_stream_bar(self, bar: StreamBar) -> None:
         """Handler for aggregated bars from the websocket. Runs the same tick
@@ -349,6 +398,9 @@ class LiveTradingLoop:
             equity = account.equity
 
             if action.action in ("buy", "sell"):
+                if self._paused:
+                    logger.info(f"Paused — skipping entry {action.action}")
+                    return
                 qty = self._size_to_shares(action.size, equity, current_price)
                 if qty <= 0:
                     logger.warning(f"Computed qty=0 for action {action}, skipping")
@@ -488,3 +540,131 @@ class LiveTradingLoop:
             payload["mean_exit_slippage_bps"] = slip["mean_exit_slippage_bps"]
 
         self._notifier.send_daily_summary(payload)
+
+    def _on_order_event(self, ev: OrderEvent) -> None:
+        """React to async order updates from broker — alert on rejections/cancels."""
+        if ev.event_type in ("rejected", "canceled", "expired"):
+            self._notifier.send_error(
+                f"Order {ev.event_type}: {ev.side} {ev.qty} {ev.symbol} ({ev.status})",
+                context=f"order_{ev.event_type}",
+            )
+        elif ev.event_type == "partial_fill":
+            logger.warning(
+                f"Partial fill on {ev.order_id}: {ev.filled_qty}/{ev.qty} @ {ev.filled_avg_price}"
+            )
+
+    def _heartbeat(self) -> None:
+        """Write a heartbeat timestamp to state for dashboard liveness check."""
+        try:
+            self._state.db.set_state("heartbeat_iso", datetime.now().isoformat())
+            self._state.db.set_state("paused", "1" if self._paused else "0")
+            self._state.db.set_state("model_path", self._model_path or "")
+            self._state.db.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
+        except Exception:
+            logger.exception("heartbeat write failed")
+
+    def _poll_control(self) -> None:
+        """Claim and dispatch any pending control commands."""
+        if self._control_bus is None:
+            return
+        try:
+            pending = self._control_bus.claim_pending()
+        except Exception:
+            logger.exception("control_bus.claim_pending failed")
+            return
+        for cmd in pending:
+            self._handle_command(cmd)
+
+    def _handle_command(self, cmd: Command) -> None:
+        handlers = {
+            "kill_switch": self._cmd_kill_switch,
+            "pause": self._cmd_pause,
+            "resume": self._cmd_resume,
+            "close_position": self._cmd_close_position,
+            "refresh_calendar": self._cmd_refresh_calendar,
+            "reload_model": self._cmd_reload_model,
+            "reconcile": self._cmd_reconcile,
+            "shutdown": self._cmd_shutdown,
+        }
+        handler = handlers.get(cmd.command)
+        if handler is None:
+            self._control_bus.mark_failed(cmd.id, f"unknown command: {cmd.command}")
+            return
+        try:
+            result = handler(cmd)
+            self._control_bus.mark_completed(cmd.id, result)
+            logger.info(f"Control command {cmd.command} (#{cmd.id}): {result}")
+        except Exception as e:
+            logger.exception(f"Control command {cmd.command} failed")
+            self._control_bus.mark_failed(cmd.id, str(e))
+
+    def _cmd_pause(self, cmd: Command) -> str:
+        self._paused = True
+        return "paused"
+
+    def _cmd_resume(self, cmd: Command) -> str:
+        self._paused = False
+        return "resumed"
+
+    def _cmd_kill_switch(self, cmd: Command) -> str:
+        self._paused = True
+        pos = self._broker.get_position(self._symbol)
+        if pos is None:
+            return "no position; trading paused"
+        close_side = "sell" if pos.side == "long" else "buy"
+        self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        self._engine.position = None
+        self._state.save_position(None)
+        self._notifier.send_error("KILL SWITCH activated", context="kill_switch")
+        return f"flattened {pos.qty} {self._symbol}; trading paused"
+
+    def _cmd_close_position(self, cmd: Command) -> str:
+        pos = self._broker.get_position(self._symbol)
+        if pos is None:
+            return "no position to close"
+        close_side = "sell" if pos.side == "long" else "buy"
+        self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        self._engine.position = None
+        self._state.save_position(None)
+        return f"closed {pos.qty} {self._symbol}"
+
+    def _cmd_refresh_calendar(self, cmd: Command) -> str:
+        if self._calendar_updater is None:
+            raise RuntimeError("calendar updater not configured (FMP_API_KEY missing?)")
+        days = int(cmd.args.get("days", 90))
+        today = date.today()
+        horizon = today + timedelta(days=days)
+        n = self._calendar_updater.update(today, horizon)
+        if n == 0:
+            raise RuntimeError("provider returned no events; calendar untouched")
+        return f"refreshed {n} events ({days}d horizon)"
+
+    def _cmd_reload_model(self, cmd: Command) -> str:
+        new_path = cmd.args.get("path")
+        if new_path:
+            if not Path(new_path).exists():
+                raise FileNotFoundError(f"model file not found: {new_path}")
+            self._model_path = new_path
+        self._signal_cache_score = None
+        self._signal_cache_date = None
+        return f"model reloaded: {self._model_path or 'none'}"
+
+    def _cmd_reconcile(self, cmd: Command) -> str:
+        broker_pos = self._broker.get_position(self._symbol)
+        engine_pos = self._engine.position
+        if broker_pos is None and engine_pos is None:
+            return "in sync (no position)"
+        if broker_pos is not None and engine_pos is not None:
+            if broker_pos.qty == engine_pos.size and broker_pos.side == engine_pos.side:
+                return f"in sync ({broker_pos.side} {broker_pos.qty})"
+            return (
+                f"mismatch: broker={broker_pos.side} {broker_pos.qty}, "
+                f"engine={engine_pos.side} {engine_pos.size}"
+            )
+        if broker_pos is not None:
+            return f"broker has {broker_pos.side} {broker_pos.qty}, engine has none"
+        return f"engine has {engine_pos.side} {engine_pos.size}, broker has none"
+
+    def _cmd_shutdown(self, cmd: Command) -> str:
+        self._stop_requested = True
+        return "shutdown requested"

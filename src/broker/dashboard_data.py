@@ -148,3 +148,78 @@ def system_status(db: Database) -> dict:
         "last_signal_score": last_score,
         "last_signal_ts": last_score_ts,
     }
+
+
+def loop_status(db: Database) -> dict:
+    """Liveness signal from the loop's heartbeat job (writes every 10s)."""
+    hb_raw = db.get_state("heartbeat_iso")
+    paused_raw = db.get_state("paused")
+    model_path = db.get_state("model_path") or ""
+    stream_mode = db.get_state("stream_mode") == "1"
+
+    last_hb = None
+    seconds_since = None
+    is_alive = False
+    if hb_raw:
+        try:
+            last_hb = datetime.fromisoformat(hb_raw)
+            seconds_since = (datetime.now() - last_hb).total_seconds()
+            is_alive = seconds_since < 60.0
+        except ValueError:
+            pass
+
+    return {
+        "is_alive": is_alive,
+        "last_heartbeat": last_hb,
+        "seconds_since_heartbeat": seconds_since,
+        "paused": paused_raw == "1",
+        "model_path": model_path,
+        "stream_mode": stream_mode,
+    }
+
+
+def recent_orders(db: Database, limit: int = 25) -> pd.DataFrame:
+    """Recent broker order events (fills, partials, rejections, cancels)."""
+    try:
+        df = pd.read_sql_query(
+            "SELECT timestamp, order_id, event_type, symbol, side, qty, "
+            "filled_qty, filled_avg_price, status FROM order_events "
+            "ORDER BY id DESC LIMIT ?",
+            db.conn,
+            params=(limit,),
+        )
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "order_id", "event_type", "symbol",
+                                     "side", "qty", "filled_qty", "filled_avg_price", "status"])
+    if not df.empty:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+def recent_commands(db: Database, limit: int = 25) -> pd.DataFrame:
+    """Recent control commands (status, result, who submitted)."""
+    try:
+        df = pd.read_sql_query(
+            "SELECT id, command, status, created_at, executed_at, created_by, result "
+            "FROM control_commands ORDER BY id DESC LIMIT ?",
+            db.conn,
+            params=(limit,),
+        )
+    except Exception:
+        return pd.DataFrame(columns=["id", "command", "status", "created_at",
+                                     "executed_at", "created_by", "result"])
+    if not df.empty:
+        df["created_at"] = pd.to_datetime(df["created_at"])
+        df["executed_at"] = pd.to_datetime(df["executed_at"])
+    return df
+
+
+def env_check() -> dict:
+    """Check which optional env vars are set (booleans, never the values)."""
+    import os
+    return {
+        "ALPACA_API_KEY": bool(os.environ.get("ALPACA_API_KEY")),
+        "ALPACA_SECRET_KEY": bool(os.environ.get("ALPACA_SECRET_KEY")),
+        "DISCORD_WEBHOOK_URL": bool(os.environ.get("DISCORD_WEBHOOK_URL")),
+        "FMP_API_KEY": bool(os.environ.get("FMP_API_KEY")),
+    }

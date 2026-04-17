@@ -10,10 +10,12 @@ from pathlib import Path
 
 from src.broker.adapter import AlpacaAdapter
 from src.broker.calendar_updater import CalendarUpdater, FMPProvider
+from src.broker.control_bus import ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_loop import LiveTradingLoop
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
+from src.broker.order_stream import AlpacaOrderStream, OrderEventStore
 from src.broker.state import StateManager
 from src.broker.stream import AlpacaBarStream
 from src.config import load_config
@@ -74,6 +76,8 @@ def main() -> None:
 
     state_manager = StateManager(db)
     metrics = TradeMetrics(db)
+    control_bus = ControlBus(db)
+    order_event_store = OrderEventStore(db)
 
     saved_pos = state_manager.load_position()
     if saved_pos is not None:
@@ -119,6 +123,17 @@ def main() -> None:
         except (KeyError, EnvironmentError) as e:
             logger.warning(f"Websocket streaming disabled: {e}")
 
+    order_stream = None
+    try:
+        order_stream = AlpacaOrderStream(
+            api_key=os.environ["ALPACA_API_KEY"],
+            secret_key=os.environ["ALPACA_SECRET_KEY"],
+            paper=not args.live,
+        )
+        logger.info("Order/fill stream enabled (TradingStream)")
+    except (KeyError, EnvironmentError) as e:
+        logger.warning(f"Order stream disabled: {e}")
+
     fmp_key = os.environ.get("FMP_API_KEY")
     if fmp_key:
         calendar_updater = CalendarUpdater(
@@ -141,6 +156,9 @@ def main() -> None:
         metrics=metrics,
         calendar_updater=calendar_updater,
         bar_stream=bar_stream,
+        control_bus=control_bus,
+        order_stream=order_stream,
+        order_event_store=order_event_store,
     )
 
     loop.start()

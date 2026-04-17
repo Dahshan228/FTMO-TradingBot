@@ -9,14 +9,20 @@ import pandas as pd
 import pytest
 
 from src.broker.dashboard_data import (
+    env_check,
     equity_curve,
+    loop_status,
     open_position_summary,
+    recent_commands,
+    recent_orders,
     recent_trades,
     risk_state,
     signal_distribution_df,
     slippage_trend,
     system_status,
 )
+from src.broker.control_bus import ControlBus
+from src.broker.order_stream import OrderEvent, OrderEventStore
 from src.broker.metrics import TradeMetrics
 from src.broker.state import StateManager
 from src.data.database import Database
@@ -209,3 +215,75 @@ class TestSystemStatus:
         status = system_status(db)
         assert status["trades_today"] >= 0  # structural check
         assert "last_signal_score" in status
+
+
+class TestLoopStatus:
+    def test_no_heartbeat_means_dead(self):
+        db = _make_db()
+        s = loop_status(db)
+        assert s["is_alive"] is False
+        assert s["last_heartbeat"] is None
+
+    def test_recent_heartbeat_means_alive(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", datetime.now().isoformat())
+        db.set_state("paused", "0")
+        db.set_state("model_path", "models/fold_7.lgb")
+        db.set_state("stream_mode", "1")
+        s = loop_status(db)
+        assert s["is_alive"] is True
+        assert s["paused"] is False
+        assert s["model_path"] == "models/fold_7.lgb"
+        assert s["stream_mode"] is True
+
+    def test_old_heartbeat_means_dead(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", (datetime.now() - timedelta(minutes=5)).isoformat())
+        s = loop_status(db)
+        assert s["is_alive"] is False
+
+
+class TestRecentOrders:
+    def test_empty_when_no_table(self):
+        db = _make_db()
+        df = recent_orders(db)
+        assert df.empty
+
+    def test_returns_recorded_orders(self):
+        db = _make_db()
+        store = OrderEventStore(db)
+        store.record(OrderEvent(
+            order_id="o1", event_type="fill", symbol="SPY", side="buy",
+            qty=10, filled_qty=10, filled_avg_price=470.0, status="filled",
+            timestamp=datetime.now(),
+        ))
+        df = recent_orders(db)
+        assert len(df) == 1
+        assert df.iloc[0]["event_type"] == "fill"
+
+
+class TestRecentCommands:
+    def test_empty_when_no_table(self):
+        db = _make_db()
+        df = recent_commands(db)
+        assert df.empty
+
+    def test_returns_submitted_commands(self):
+        db = _make_db()
+        bus = ControlBus(db)
+        bus.submit("pause")
+        bus.submit("resume")
+        df = recent_commands(db)
+        assert len(df) == 2
+        assert set(df["command"]) == {"pause", "resume"}
+
+
+class TestEnvCheck:
+    def test_returns_bools_only(self, monkeypatch):
+        monkeypatch.setenv("ALPACA_API_KEY", "secret-not-leaked")
+        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        result = env_check()
+        assert result["ALPACA_API_KEY"] is True
+        assert result["FMP_API_KEY"] is False
+        # No values leaked through
+        assert all(isinstance(v, bool) for v in result.values())

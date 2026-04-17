@@ -181,19 +181,34 @@ class TradeMetrics:
 
     def backtest_divergence(
         self,
-        backtest_mean: float,
-        backtest_std: float,
+        backtest_mean: float | None = None,
+        backtest_std: float | None = None,
         n_days: int = 30,
+        baseline_path: str | None = "config/signal_baseline.json",
     ) -> dict:
-        """Z-score how far live signal distribution has drifted from the backtest baseline."""
+        """Z-score how far live signal distribution has drifted from backtest.
+
+        If `backtest_mean`/`backtest_std` are not provided, attempts to load them
+        from `baseline_path`. Returns zeroed stats if neither source provides them.
+        """
+        if (backtest_mean is None or backtest_std is None) and baseline_path:
+            from src.model.baseline import load_baseline
+            baseline = load_baseline(baseline_path)
+            if baseline is not None:
+                backtest_mean = baseline["mean"] if backtest_mean is None else backtest_mean
+                backtest_std = baseline["std"] if backtest_std is None else backtest_std
+
+        bm = backtest_mean if backtest_mean is not None else 0.0
+        bs = backtest_std if backtest_std is not None else 0.0
         live = self.signal_distribution(n_days=n_days)
-        if live["n"] == 0 or backtest_std <= 0:
+
+        if live["n"] == 0 or bs <= 0:
             return {
                 "live_n": live["n"],
                 "live_mean": live["mean"],
                 "live_std": live["std"],
-                "backtest_mean": backtest_mean,
-                "backtest_std": backtest_std,
+                "backtest_mean": bm,
+                "backtest_std": bs,
                 "mean_z": 0.0,
                 "std_ratio": 0.0,
             }
@@ -201,10 +216,10 @@ class TradeMetrics:
             "live_n": live["n"],
             "live_mean": live["mean"],
             "live_std": live["std"],
-            "backtest_mean": backtest_mean,
-            "backtest_std": backtest_std,
-            "mean_z": (live["mean"] - backtest_mean) / backtest_std,
-            "std_ratio": live["std"] / backtest_std,
+            "backtest_mean": bm,
+            "backtest_std": bs,
+            "mean_z": (live["mean"] - bm) / bs,
+            "std_ratio": live["std"] / bs,
         }
 
 
