@@ -241,7 +241,7 @@ class LiveTradingLoop:
             minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
             bar_interval = self._config["live"].get("bar_interval_minutes", 15)
             if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
-                self._force_close(now)
+                self._force_close(now, last_close=bar.close)
                 return
 
             # Extend the rolling buffer in-place with this bar — no REST call.
@@ -454,6 +454,8 @@ class LiveTradingLoop:
         try:
             multi_bars = self._fetcher.fetch()
             if not multi_bars:
+                logger.error("MultiTickerFetcher returned no data — signal falling back to 0.0")
+                self._alert_signal_fallback("multi-ticker fetch returned no data")
                 return 0.0
 
             from src.features.engine import compute_features
@@ -461,6 +463,8 @@ class LiveTradingLoop:
 
             features_df = compute_features(multi_bars)
             if features_df.empty:
+                logger.error("Feature engine returned empty DataFrame — signal falling back to 0.0")
+                self._alert_signal_fallback("feature engine returned empty DataFrame")
                 return 0.0
             cols = self._feature_cols or [c for c in features_df.columns if c != "timestamp"]
             settled = features_df.copy()
@@ -469,6 +473,9 @@ class LiveTradingLoop:
                 settled = settled.loc[ts_dates < today]
             settled = settled.dropna(subset=cols)
             if settled.empty:
+                # Expected at first tick after market open before T-1 data is
+                # fully settled. Do not alert — this resolves itself within a
+                # bar or two and is not a real failure mode.
                 logger.warning("No settled (T-1 or older) feature row available for signal")
                 return 0.0
             latest = settled.iloc[-1:]
@@ -481,8 +488,25 @@ class LiveTradingLoop:
                 self._metrics.record_signal(self._now(), score)
             return score
         except Exception as e:
-            logger.warning(f"Signal computation failed: {e}")
+            logger.exception(f"Signal computation failed: {e}")
+            self._alert_signal_fallback(f"{type(e).__name__}: {e}")
             return 0.0
+
+    def _alert_signal_fallback(self, detail: str) -> None:
+        """Notify operators when signal computation falls back to 0.0.
+
+        A silently-zeroed signal keeps the bot flat without operator awareness,
+        which means data/model issues can persist unseen. We alert through
+        Discord on every fallback path other than the benign 'no settled row
+        yet' case handled by the caller.
+        """
+        try:
+            self._notifier.send_error(
+                f"Signal fell back to 0.0 — bot will not trade until resolved. {detail}",
+                context="compute_signal",
+            )
+        except Exception:
+            logger.exception("Notifier failed while reporting signal fallback")
 
     def _compute_atr(self, bars, window: int = 14) -> float:
         """Compute ATR from bar data."""
@@ -766,7 +790,7 @@ class LiveTradingLoop:
             notional = min(notional, buying_power)
         return max(0, int(math.floor(notional / price)))
 
-    def _force_close(self, now: datetime) -> None:
+    def _force_close(self, now: datetime, last_close: float | None = None) -> None:
         """Force-close any open position at end of day with proper accounting.
 
         Waits for the broker to confirm the close has filled and verifies the
@@ -774,6 +798,11 @@ class LiveTradingLoop:
         lands, engine state is left untouched so reconcile catches the orphan
         next tick — clearing state while the broker still holds shares would
         leave an undetected overnight position.
+
+        ``last_close`` is used when the engine carries a phantom position
+        (engine thinks it's long, broker is flat) so that close-out PnL is
+        stamped with the current market price rather than the entry price.
+        Falls back to the latest bar-buffer close, then to entry price.
         """
         logger.info("EOD force-close triggered")
         try:
@@ -834,8 +863,30 @@ class LiveTradingLoop:
 
         if self._engine.position is not None:
             epos = self._engine.position
-            price = exit_price if exit_price is not None else epos.entry_price
-            self._engine._close_position(self._bar_count, now, price, "eod_force_close")
+            if exit_price is not None:
+                price = exit_price
+                reason = "eod_force_close"
+            else:
+                # Phantom engine position: broker is flat but engine thinks it
+                # holds shares. Record the close at the best market price we
+                # have rather than entry_price (which would fabricate zero
+                # PnL and hide a real loss from the risk manager).
+                price = last_close
+                if price is None and self._bars_buffer is not None and not self._bars_buffer.empty:
+                    price = float(self._bars_buffer.iloc[-1]["close"])
+                if price is None:
+                    price = epos.entry_price
+                    logger.warning(
+                        "Phantom engine position force-closed at entry price "
+                        "(no last market close available) — PnL will be zero"
+                    )
+                reason = "eod_force_close_phantom"
+                self._notifier.send_error(
+                    f"Engine had {epos.side} position but broker reports flat — "
+                    f"closing at last market {price:.2f} (entry {epos.entry_price:.2f})",
+                    context="eod_force_close",
+                )
+            self._engine._close_position(self._bar_count, now, price, reason)
 
         self._state.save_position(None)
         self._persist_risk_state()

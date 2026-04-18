@@ -78,3 +78,53 @@ class TestPredictSignal:
         scores = predict_batch(model_path, features_df)
         assert len(scores) == 20
         assert all(-1.0 <= s <= 1.0 for s in scores)
+
+
+class TestFeatureSchemaValidation:
+    """Models trained on a named DataFrame must reject mis-aligned callers."""
+
+    def _train_named_model(self, tmp_path, cols):
+        import lightgbm as lgb
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame(rng.standard_normal((200, len(cols))), columns=cols)
+        y = rng.choice([0, 1, 2], size=200)
+        train_data = lgb.Dataset(X, label=y)
+        params = {"objective": "multiclass", "num_class": 3,
+                  "verbosity": -1, "num_leaves": 4}
+        model = lgb.train(params, train_data, num_boost_round=10)
+        path = str(tmp_path / "named_model.lgb")
+        model.save_model(path)
+        from src.model.predict import invalidate_model_cache
+        invalidate_model_cache(path)
+        return path
+
+    def test_missing_feature_raises(self, tmp_path):
+        """A Series missing a model feature must raise, not silently misalign."""
+        cols = ["vix_level", "atr_norm", "rsi_14"]
+        model_path = self._train_named_model(tmp_path, cols)
+
+        features = pd.Series([1.0, 2.0], index=["vix_level", "atr_norm"])  # missing rsi_14
+        with pytest.raises(ValueError, match="Feature schema mismatch"):
+            predict_signal(model_path, features)
+
+    def test_reordered_columns_are_realigned(self, tmp_path):
+        """Reordered Series index must be reindexed back to the model's order."""
+        cols = ["a", "b", "c"]
+        model_path = self._train_named_model(tmp_path, cols)
+
+        ordered = pd.Series([0.1, 0.2, 0.3], index=["a", "b", "c"])
+        shuffled = pd.Series([0.3, 0.1, 0.2], index=["c", "a", "b"])
+
+        s1 = predict_signal(model_path, ordered)
+        s2 = predict_signal(model_path, shuffled)
+        assert s1 == s2, "Reindex must produce identical predictions regardless of input order"
+
+    def test_predict_batch_missing_column_raises(self, tmp_path):
+        """predict_batch must also enforce schema on DataFrame inputs."""
+        from src.model.predict import predict_batch
+        cols = ["vix_level", "atr_norm", "rsi_14"]
+        model_path = self._train_named_model(tmp_path, cols)
+
+        bad_df = pd.DataFrame(np.random.randn(5, 2), columns=["vix_level", "atr_norm"])
+        with pytest.raises(ValueError, match="Feature schema mismatch"):
+            predict_batch(model_path, bad_df)

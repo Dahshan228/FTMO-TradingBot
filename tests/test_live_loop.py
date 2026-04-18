@@ -1103,3 +1103,114 @@ class TestComputeSignal:
         # feature engine's *output* will carry today's date if the fetcher
         # supplies it, so the drop happens pre-score.
         assert predict_mock.called
+
+
+class TestSignalFallbackAlerts:
+    """Silent 0.0 signals hide real failures — operators must be alerted."""
+
+    def _build_loop(self, tmp_path, fetcher_mock, notifier):
+        config = _make_config()
+        model_path = _train_tiny_model(tmp_path)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=notifier,
+            model_path=str(model_path),
+            multi_ticker_fetcher=fetcher_mock,
+        )
+
+    def test_empty_fetch_triggers_alert(self, tmp_path):
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = {}
+        notifier = MagicMock(spec=DiscordNotifier)
+        loop = self._build_loop(tmp_path, fetcher_mock, notifier)
+        assert loop._compute_signal(None) == 0.0
+        notifier.send_error.assert_called_once()
+        assert "fetch" in notifier.send_error.call_args.args[0].lower()
+
+    def test_exception_triggers_alert(self, tmp_path):
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.side_effect = RuntimeError("boom")
+        notifier = MagicMock(spec=DiscordNotifier)
+        loop = self._build_loop(tmp_path, fetcher_mock, notifier)
+        assert loop._compute_signal(None) == 0.0
+        notifier.send_error.assert_called_once()
+        assert "RuntimeError" in notifier.send_error.call_args.args[0]
+
+
+class TestForceClosePhantomPosition:
+    """When engine thinks it has a position but broker is flat, the close price
+    must come from the market, not the stale entry price. Otherwise a real
+    loss is booked as zero PnL and the risk manager never sees it."""
+
+    def _setup(self, tmp_path, engine_side="long", entry_price=100.0):
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        broker = MockAdapter(equity=100_000)
+        # Broker reports flat — no open position.
+        engine = ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015)
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        stop_state = StopState.from_entry(
+            side=engine_side,
+            entry_price=entry_price,
+            atr=2.0,
+            atr_stop_loss_mult=1.5,
+            atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015,
+            partial_profit_pct=0.5,
+            partial_profit_threshold=0.04,
+            time_stop_bars=20,
+            entry_bar=0,
+        )
+        engine.position = Position(
+            side=engine_side,
+            entry_price=entry_price,
+            entry_bar=0,
+            entry_time=datetime(2024, 1, 2, 9, 30),
+            size=0.05,
+            stop_state=stop_state,
+        )
+        notifier = MagicMock(spec=DiscordNotifier)
+        loop = LiveTradingLoop(
+            config=config,
+            broker=broker,
+            engine=engine,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=notifier,
+        )
+        return loop, engine, notifier
+
+    def test_phantom_long_uses_last_close_not_entry(self, tmp_path):
+        loop, engine, notifier = self._setup(tmp_path, engine_side="long", entry_price=100.0)
+        loop._force_close(datetime(2024, 1, 2, 15, 45), last_close=95.0)
+
+        # Engine must be flat and the trade log must reflect the real loss.
+        assert engine.position is None
+        assert len(engine.trade_log) == 1
+        t = engine.trade_log[0]
+        assert t["exit_price"] == pytest.approx(95.0)
+        assert t["exit_reason"] == "eod_force_close_phantom"
+        # Long from 100 to 95 → -5% raw PnL.
+        assert t["pnl"] == pytest.approx(-0.05)
+        # Operator alerted.
+        notifier.send_error.assert_called_once()
+
+    def test_phantom_falls_back_to_entry_price_when_no_market_price(self, tmp_path):
+        loop, engine, notifier = self._setup(tmp_path, engine_side="long", entry_price=100.0)
+        # No last_close and no bar buffer — must not crash and must not invent a price.
+        loop._force_close(datetime(2024, 1, 2, 15, 45))
+        assert engine.position is None
+        assert engine.trade_log[0]["pnl"] == pytest.approx(0.0)

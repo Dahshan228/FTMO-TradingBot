@@ -98,17 +98,26 @@ def run_backtest(
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
 
-        # Record equity at end of bar (first bar records initial equity before
-        # any trade impact so that iloc[0] == initial_equity when no trade fires
-        # on bar 0, which is the expected behaviour for cooldown_bars > 0)
-        if i == 0:
-            # Check whether a trade closed on bar 0
-            if new_log_len > prev_log_len:
-                equity_values.append(equity)
+        # Mark-to-market any open position so the equity curve reflects
+        # unrealized drawdowns, not just realized PnL at close time. Without
+        # this, Sharpe and max_drawdown are understated (equity only moves on
+        # trade close) and the promotion gate sees optimistic risk stats.
+        pos = engine.position
+        if pos is not None:
+            if pos.side == "long":
+                unreal = (close - pos.entry_price) / pos.entry_price
             else:
-                equity_values.append(initial_equity)
+                unreal = (pos.entry_price - close) / pos.entry_price
+            mtm_equity = equity * (1.0 + unreal * pos.size)
         else:
-            equity_values.append(equity)
+            mtm_equity = equity
+
+        # Preserve initial_equity on bar 0 when nothing happened (matches the
+        # prior behaviour for cooldown_bars > 0 configs).
+        if i == 0 and new_log_len == prev_log_len and pos is None:
+            equity_values.append(initial_equity)
+        else:
+            equity_values.append(mtm_equity)
 
         timestamps.append(timestamp)
 

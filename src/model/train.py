@@ -224,8 +224,10 @@ def run_walk_forward(
         trades = backtest_signals(test_prices, signal_series,
                                   threshold=signal_threshold, cost_bps=cost_bps)
 
-        # Daily returns for Sharpe/drawdown
-        daily_returns = _daily_returns_from_trades(trades, len(test_prices))
+        # Daily returns for Sharpe/drawdown — computed from the real bar-by-bar
+        # price path during each trade's holding period so intra-trade drawdowns
+        # show up in the risk stats. See _daily_returns_from_trades docstring.
+        daily_returns = _daily_returns_from_trades(trades, test_prices, len(test_prices))
 
         metrics = compute_metrics(trades, daily_returns)
         metrics["test_year"] = fold["test_year"]
@@ -369,21 +371,44 @@ def _exec_backtest_to_fold_metrics(result) -> dict:
     }
 
 
-def _daily_returns_from_trades(trades: list[dict], n_days: int) -> pd.Series:
-    """Convert trade list to daily return series.
+def _daily_returns_from_trades(trades: list[dict], prices, n_days: int) -> pd.Series:
+    """Convert trade list to a bar-level return series using the real price path.
 
-    Simple approach: spread each trade's PnL evenly across its holding period.
-    Days with no position get 0 return.
+    For each trade, we walk the close-to-close returns between entry and exit
+    (signed by trade side), then stamp the round-trip cost on the exit bar.
+    This preserves intra-trade volatility and drawdowns so the Sharpe/max-dd
+    used by the promotion gate reflect the realized equity path, not a smoothed
+    approximation. A spread-evenly approach (previous behaviour) understates
+    volatility and overstates Sharpe, which would leak into sizing/promotion.
     """
     daily = np.zeros(n_days)
+    if isinstance(prices, pd.DataFrame):
+        close = prices["close"].to_numpy(dtype=float)
+    else:
+        close = np.asarray(prices, dtype=float)
+
     for t in trades:
-        entry = t["entry_bar"]
-        exit_ = t["exit_bar"]
-        if exit_ > entry:
-            daily_pnl = t["pnl"] / (exit_ - entry)
-            daily[entry:exit_] = daily_pnl
-        elif exit_ == entry:
-            daily[entry] += t["pnl"]
+        entry = int(t["entry_bar"])
+        exit_ = min(int(t["exit_bar"]), n_days - 1)
+        if exit_ == entry:
+            # Same-bar trade: no holding period to walk, dump net PnL on entry.
+            daily[entry] += float(t["pnl"])
+            continue
+        side_mult = 1.0 if t["side"] == "LONG" else -1.0
+        bar_sum = 0.0
+        for d in range(entry + 1, exit_ + 1):
+            if close[d - 1] == 0:
+                continue
+            bar_ret = (close[d] / close[d - 1] - 1.0) * side_mult
+            daily[d] += bar_ret
+            bar_sum += bar_ret
+        # Bar-level simple returns sum to ≈ raw_pnl (gross). The difference
+        # between this and t["pnl"] is the round-trip cost — charge it on the
+        # exit bar so the daily series includes frictions the same way the
+        # live equity curve does.
+        cost_adj = bar_sum - float(t["pnl"])
+        if cost_adj != 0.0:
+            daily[exit_] -= cost_adj
     return pd.Series(daily)
 
 

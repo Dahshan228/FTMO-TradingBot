@@ -33,18 +33,57 @@ def signal_score_from_proba(proba: np.ndarray) -> float:
     return float(proba[2] - proba[0])
 
 
+def _is_default_feature_names(names: list[str]) -> bool:
+    """LightGBM assigns Column_0/Column_1/... when trained on a numpy array.
+
+    Named DataFrame training produces real feature names; default names mean
+    the model has no schema to validate against and we fall back to positional.
+    """
+    return bool(names) and all(n == f"Column_{i}" for i, n in enumerate(names))
+
+
+def _align_features_series(model: lgb.Booster, features: pd.Series) -> np.ndarray:
+    """Reorder a single-row feature Series to match the model's training schema."""
+    names = model.feature_name()
+    if _is_default_feature_names(names):
+        return features.values.reshape(1, -1)
+    missing = [n for n in names if n not in features.index]
+    if missing:
+        raise ValueError(
+            f"Feature schema mismatch: model expects {names}, missing from input: {missing}"
+        )
+    return features.reindex(names).values.reshape(1, -1)
+
+
+def _align_features_df(model: lgb.Booster, features_df: pd.DataFrame) -> np.ndarray:
+    """Reorder a feature DataFrame to match the model's training schema."""
+    names = model.feature_name()
+    if _is_default_feature_names(names):
+        return features_df.values
+    missing = [n for n in names if n not in features_df.columns]
+    if missing:
+        raise ValueError(
+            f"Feature schema mismatch: model expects {names}, missing from input: {missing}"
+        )
+    return features_df[names].values
+
+
 def predict_signal(model_path: str, features: pd.Series) -> float:
     """Predict signal score for a single row of features.
 
+    The input Series is reindexed against the model's ``feature_name()`` so a
+    silent column reorder or missing feature becomes a loud ``ValueError``
+    instead of a corrupted prediction.
+
     Args:
         model_path: Path to saved LightGBM model file.
-        features: Series with 12 feature values.
+        features: Series whose index carries the feature names.
 
     Returns:
         Signal score in [-1, +1].
     """
     model = _get_model(model_path)
-    X = features.values.reshape(1, -1)
+    X = _align_features_series(model, features)
     proba = model.predict(X)[0]
     return signal_score_from_proba(proba)
 
@@ -52,13 +91,18 @@ def predict_signal(model_path: str, features: pd.Series) -> float:
 def predict_batch(model_path: str, features_df: pd.DataFrame) -> list[float]:
     """Predict signal scores for multiple rows.
 
+    Columns are reindexed against the model's ``feature_name()`` for the same
+    reason as ``predict_signal`` — drift between config and model is caught
+    before it can produce wrong signals.
+
     Args:
         model_path: Path to saved LightGBM model file.
-        features_df: DataFrame with 12 feature columns.
+        features_df: DataFrame whose columns carry the feature names.
 
     Returns:
         List of signal scores in [-1, +1].
     """
     model = _get_model(model_path)
-    proba_matrix = model.predict(features_df.values)
+    X = _align_features_df(model, features_df)
+    proba_matrix = model.predict(X)
     return [signal_score_from_proba(row) for row in proba_matrix]

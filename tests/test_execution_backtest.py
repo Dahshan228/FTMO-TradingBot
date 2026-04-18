@@ -163,3 +163,69 @@ def test_default_cost_bps_is_applied():
     assert len(result.trades) > 0
     for t in result.trades:
         assert t["cost"] == pytest.approx(10.0 / 10_000.0)
+
+
+def test_equity_curve_marks_open_positions_to_market():
+    """Unrealized drawdowns must show up in the equity curve while a position is open."""
+    n = 60
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    # Rising into entry, sharp selloff mid-hold, recovery back above entry.
+    close = np.concatenate([
+        np.linspace(100, 110, 20),   # rise
+        np.linspace(110, 90, 20),    # big drop while long
+        np.linspace(90, 108, 20),    # partial recovery
+    ])
+    prices = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": close + 0.5,
+        "low": close - 0.5,
+        "close": close,
+        "volume": np.full(n, 1_000_000),
+    })
+    signals = pd.Series([0.6] * n, index=dates)  # stay long
+    atr = pd.Series(np.full(n, 2.0), index=dates)
+
+    cfg = _make_config()
+    cfg["execution"]["atr_stop_loss_mult"] = 100.0
+    cfg["execution"]["atr_take_profit_mult"] = 100.0
+    cfg["execution"]["trailing_stop_pct"] = 1.0
+    cfg["execution"]["partial_profit_threshold"] = 10.0
+    cfg["execution"]["time_stop_bars"] = 100
+    result = run_backtest(prices, signals, atr, cfg, cost_bps=0.0)
+
+    eq = result.equity_curve.to_numpy()
+    # Equity must drop below the initial value during the mid-hold selloff —
+    # this is exactly what the un-MTM'd version failed to capture.
+    assert eq.min() < 100_000, "MTM equity curve should dip below initial during open loss"
+
+
+def test_max_drawdown_reflects_intra_trade_dip():
+    """Max drawdown with MTM must be strictly worse than peak-to-final return
+    when a trade dips mid-hold — proves unrealized drawdown is captured."""
+    n = 40
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.concatenate([
+        np.linspace(100, 115, 10),
+        np.linspace(115, 95, 15),   # 17% dip while long
+        np.linspace(95, 112, 15),
+    ])
+    prices = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": close + 0.3,
+        "low": close - 0.3,
+        "close": close,
+        "volume": np.full(n, 1_000_000),
+    })
+    signals = pd.Series([0.6] * n, index=dates)
+    atr = pd.Series(np.full(n, 2.0), index=dates)
+
+    cfg = _make_config()
+    cfg["execution"]["atr_stop_loss_mult"] = 100.0
+    cfg["execution"]["trailing_stop_pct"] = 1.0
+    cfg["execution"]["partial_profit_threshold"] = 10.0
+    cfg["execution"]["time_stop_bars"] = 100
+    result = run_backtest(prices, signals, atr, cfg, cost_bps=0.0)
+
+    assert result.summary["max_drawdown"] < 0.0, "Open-trade selloff must produce a negative drawdown"
