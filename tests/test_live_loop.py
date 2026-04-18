@@ -668,6 +668,33 @@ class TestForceCloseFillWait:
 
         assert loop._engine.position is not None
 
+    def test_force_close_preserves_state_on_broker_api_error(self):
+        """A transient broker.get_position failure must NOT clear local state.
+
+        Regression: previously AlpacaAdapter.get_position returned None on any
+        exception, so _force_close would treat a 500/timeout as 'flat' and wipe
+        engine state while Alpaca still held shares overnight.
+        """
+        from src.broker.adapter import BrokerAPIError
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=471.0)
+        loop = self._make_loop(config, adapter)
+        self._seed_position(loop, adapter)
+
+        def _raise(_symbol):
+            raise BrokerAPIError("simulated 500 from Alpaca")
+
+        adapter.get_position = _raise  # type: ignore[method-assign]
+
+        loop._force_close(datetime(2026, 4, 16, 15, 55))
+
+        # Engine state MUST remain — we don't know whether we're actually flat.
+        assert loop._engine.position is not None
+        # No close order should have been submitted.
+        assert all(o.side not in ("sell", "buy") or o.status == "filled"
+                   for o in adapter.order_history)
+
 
 class TestStreamHandler:
     def test_stream_bar_invokes_engine_on_bar(self):

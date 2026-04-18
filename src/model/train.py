@@ -14,7 +14,12 @@ from src.model.predict import signal_score_from_proba
 
 logger = logging.getLogger(__name__)
 
-# Walk-forward fold definitions: (train_end_year, test_year)
+# Walk-forward fold base: stride-2 scheme where test years are every other year
+# starting at FIRST_TEST_YEAR. Historic fallback kept in case data is sparse;
+# real fold list is derived from the data via generate_fold_defs() so newly
+# ingested years (2026+) are always covered.
+FIRST_TEST_YEAR = 2013
+
 FOLD_DEFS = [
     (2012, 2013),
     (2014, 2015),
@@ -26,6 +31,22 @@ FOLD_DEFS = [
 ]
 
 EMBARGO_DAYS = 5  # trading days between train and test
+
+
+def generate_fold_defs(
+    data_end_year: int,
+    first_test_year: int = FIRST_TEST_YEAR,
+) -> list[tuple[int, int]]:
+    """Build (train_end_year, test_year) pairs covering every odd year from
+    first_test_year up to data_end_year. Stride-2 preserves the original
+    expanding-window cadence: test 2013, 2015, … and train always ends the
+    year before the test year."""
+    pairs: list[tuple[int, int]] = []
+    test_year = first_test_year
+    while test_year <= data_end_year:
+        pairs.append((test_year - 1, test_year))
+        test_year += 2
+    return pairs
 
 LABEL_MAP = {"DOWN": 0, "FLAT": 1, "UP": 2}
 
@@ -51,6 +72,7 @@ def walk_forward_splits(
     features_df: pd.DataFrame,
     labels: pd.Series,
     embargo_days: int = EMBARGO_DAYS,
+    fold_defs: list[tuple[int, int]] | None = None,
 ) -> list[dict]:
     """Generate purged walk-forward CV splits.
 
@@ -58,6 +80,8 @@ def walk_forward_splits(
         features_df: DataFrame with 'timestamp' column + 12 feature columns.
         labels: Series of "UP"/"FLAT"/"DOWN" labels, aligned with features_df.
         embargo_days: Trading days to skip between train and test.
+        fold_defs: Explicit (train_end_year, test_year) list. When None,
+            derived from the data so 2026+ data extends folds automatically.
 
     Returns:
         List of fold dicts, each with:
@@ -67,8 +91,19 @@ def walk_forward_splits(
     ts = pd.to_datetime(features_df["timestamp"])
     feature_cols = [c for c in features_df.columns if c != "timestamp"]
 
+    if fold_defs is None:
+        # Use the last year with a full December of data as the upper bound —
+        # partial years produce noisy metrics and shouldn't define the final
+        # test fold. Fallback to max year when no December rows exist yet.
+        years_with_dec = ts[ts.dt.month == 12].dt.year.unique()
+        if len(years_with_dec) > 0:
+            data_end_year = int(years_with_dec.max())
+        else:
+            data_end_year = int(ts.dt.year.max())
+        fold_defs = generate_fold_defs(data_end_year=data_end_year)
+
     folds = []
-    for train_end_year, test_year in FOLD_DEFS:
+    for train_end_year, test_year in fold_defs:
         # Training: all data up to end of train_end_year
         train_mask = ts.dt.year <= train_end_year
 

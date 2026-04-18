@@ -4,6 +4,7 @@ import pytest
 
 from src.model.train import (
     aggregate_sizing_stats,
+    generate_fold_defs,
     load_sizing_stats,
     save_sizing_stats,
     walk_forward_splits,
@@ -68,6 +69,46 @@ class TestWalkForwardSplits:
         for fold in folds:
             assert len(fold["X_train"]) == len(fold["y_train"])
             assert len(fold["X_test"]) == len(fold["y_test"])
+
+    def test_extends_dynamically_when_data_spans_new_years(self):
+        """Adding 2027 data (full December) should add an 8th fold."""
+        df, labels = self._make_features(start="2006-01-03", end="2027-12-31")
+        folds = walk_forward_splits(df, labels)
+        # Original 7 folds plus new (2026, 2027) pair.
+        assert len(folds) == 8
+        assert folds[-1]["test_year"] == 2027
+        assert folds[-1]["train_end_year"] == 2026
+
+    def test_partial_current_year_excluded(self):
+        """A partial year without December data must not become a test fold."""
+        # Data through mid-2027 — no December 2027 rows.
+        df, labels = self._make_features(start="2006-01-03", end="2027-06-30")
+        folds = walk_forward_splits(df, labels)
+        assert all(f["test_year"] != 2027 for f in folds)
+
+    def test_explicit_fold_defs_override(self):
+        """Callers can still pass explicit fold_defs for reproducibility."""
+        df, labels = self._make_features(start="2012-01-03", end="2025-12-31")
+        folds = walk_forward_splits(df, labels, fold_defs=[(2022, 2023)])
+        assert len(folds) == 1
+        assert folds[0]["test_year"] == 2023
+
+
+class TestGenerateFoldDefs:
+    def test_produces_7_folds_through_2025(self):
+        assert generate_fold_defs(data_end_year=2025) == [
+            (2012, 2013), (2014, 2015), (2016, 2017), (2018, 2019),
+            (2020, 2021), (2022, 2023), (2024, 2025),
+        ]
+
+    def test_extends_to_2027(self):
+        defs = generate_fold_defs(data_end_year=2027)
+        assert (2026, 2027) in defs
+
+    def test_caps_at_last_complete_odd_year(self):
+        # 2026 is even; last odd year ≤ 2026 is 2025.
+        defs = generate_fold_defs(data_end_year=2026)
+        assert defs[-1] == (2024, 2025)
 
 
 class TestTrainFold:

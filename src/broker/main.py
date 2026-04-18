@@ -6,9 +6,11 @@ import argparse
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from src.broker.adapter import AlpacaAdapter
+from src.broker.adapter import AlpacaAdapter, BrokerAPIError
 from src.broker.calendar_updater import CalendarUpdater, FMPProvider
 from src.broker.control_bus import ControlBus
 from src.broker.discord import DiscordNotifier
@@ -22,6 +24,101 @@ from src.config import load_config
 from src.data.database import Database
 from src.execution.engine import ExecutionEngine
 from src.model.train import load_sizing_stats
+
+
+def is_daily_state_stale(
+    last_trade_time: datetime | None,
+    now: datetime,
+    trading_tz: ZoneInfo,
+) -> bool:
+    """Return True when restored daily state (daily_pnl, circuit breaker,
+    stop-loss timestamps) belongs to a prior trading day and must be cleared
+    before trading resumes.
+
+    If we have no last_trade_time we assume the state is stale — a fresh
+    install has nothing to protect and this lets any garbage zeros be replaced
+    with a clean reset.
+    """
+    if last_trade_time is None:
+        return True
+    if last_trade_time.tzinfo is None:
+        last_date = last_trade_time.date()
+    else:
+        last_date = last_trade_time.astimezone(trading_tz).date()
+    today = now.astimezone(trading_tz).date()
+    return last_date < today
+
+
+def reconcile_startup(
+    *,
+    saved_pos,
+    broker_pos,
+    sizing_equity: float | None = None,
+    qty_tolerance: int = 0,
+    price_tolerance_bps: float = 25.0,
+) -> tuple[str, str]:
+    """Compare DB-restored position to broker's current position on startup.
+
+    Returns a (status, message) tuple:
+        "ok"        → continue with current state
+        "clear_db"  → caller should clear DB position (broker is flat)
+        "halt"      → caller should exit; caller logs message as error
+
+    Side is always compared. Qty and avg_entry_price are compared when both
+    sides hold a position; deltas larger than tolerance mean a partial fill
+    or manual share adjustment slipped through and sizing would be wrong.
+    Halt rather than silently continue.
+    """
+    if saved_pos is None and broker_pos is None:
+        return "ok", ""
+    if saved_pos is None and broker_pos is not None:
+        return "halt", (
+            f"Broker holds {broker_pos.side} {broker_pos.qty} shares @ "
+            f"{broker_pos.avg_entry_price} but DB has no position. "
+            "Halting startup. Resolve via the dashboard (close or reconcile) "
+            "and restart."
+        )
+    if saved_pos is not None and broker_pos is None:
+        return "clear_db", (
+            "DB has position but broker does not — clearing DB position"
+        )
+
+    # Both sides hold a position — verify side, qty, and entry price match.
+    if saved_pos.side != broker_pos.side:
+        return "halt", (
+            f"Side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
+            f"engine={saved_pos.side}. Halting startup — reconcile manually."
+        )
+
+    # saved_pos.size is equity fraction. Convert to share count via
+    # notional = size * equity / entry_price, then compare to broker qty.
+    if sizing_equity is not None and saved_pos.entry_price > 0:
+        expected_qty = int(saved_pos.size * sizing_equity / saved_pos.entry_price)
+    else:
+        expected_qty = None
+
+    if expected_qty is not None and abs(broker_pos.qty - expected_qty) > qty_tolerance:
+        return "halt", (
+            f"Qty mismatch: broker={broker_pos.qty}, engine expected "
+            f"≈{expected_qty} (size={saved_pos.size}, entry={saved_pos.entry_price}). "
+            "Likely partial fill or manual adjustment — halting so Kelly sizing "
+            "is not applied to an unknown position."
+        )
+
+    if saved_pos.entry_price > 0:
+        price_delta_bps = (
+            abs(broker_pos.avg_entry_price - saved_pos.entry_price)
+            / saved_pos.entry_price
+            * 10_000.0
+        )
+        if price_delta_bps > price_tolerance_bps:
+            return "halt", (
+                f"Entry price mismatch: broker={broker_pos.avg_entry_price}, "
+                f"engine={saved_pos.entry_price} (Δ={price_delta_bps:.1f}bps > "
+                f"{price_tolerance_bps}bps tolerance). Halting — verify fills."
+            )
+
+    return "ok", f"Reconciled: {broker_pos.side} {broker_pos.qty} shares"
 
 
 def main() -> None:
@@ -100,6 +197,37 @@ def main() -> None:
         engine.position = saved_pos
 
     cum_pnl, daily_pnl = state_manager.load_risk_state()
+    last_trade_time = state_manager.load_last_trade_time()
+    cb_times, cb_until = state_manager.load_circuit_breaker()
+
+    # Daily state (daily_pnl, circuit breaker, stop-loss timestamps) is only
+    # valid for the trading day on which it was recorded. On a restart after
+    # the next market open, yesterday's losses would otherwise block trading
+    # until the scheduler's daily_reset fires. Cumulative P&L (kill switch)
+    # is preserved across days by design.
+    trading_tz = ZoneInfo(config.get("live", {}).get("timezone", "US/Eastern"))
+    stale_daily = is_daily_state_stale(
+        last_trade_time, datetime.now(trading_tz), trading_tz
+    )
+    today_trading = datetime.now(trading_tz).date()
+    last_trade_date = (
+        last_trade_time.astimezone(trading_tz).date()
+        if last_trade_time is not None and last_trade_time.tzinfo is not None
+        else (last_trade_time.date() if last_trade_time is not None else None)
+    )
+    if stale_daily and (daily_pnl != 0.0 or cb_times or cb_until is not None):
+        logger.info(
+            f"Clearing stale daily state on startup "
+            f"(last_trade_date={last_trade_date}, today={today_trading}): "
+            f"daily_pnl={daily_pnl:.4f}, cb_events={len(cb_times)}, "
+            f"cb_until={cb_until}"
+        )
+        daily_pnl = 0.0
+        cb_times = []
+        cb_until = None
+        state_manager.save_risk_state(cum_pnl, 0.0)
+        state_manager.save_circuit_breaker([], None)
+
     if cum_pnl != 0.0:
         engine._risk_manager._cumulative_pnl = cum_pnl
         logger.info(f"Restored cumulative P&L: {cum_pnl:.4f}")
@@ -107,12 +235,10 @@ def main() -> None:
         engine._risk_manager._daily_pnl = daily_pnl
         logger.info(f"Restored daily P&L: {daily_pnl:.4f}")
 
-    last_trade_time = state_manager.load_last_trade_time()
     if last_trade_time is not None:
         engine._last_trade_time = last_trade_time
         logger.info(f"Restored last trade time: {last_trade_time}")
 
-    cb_times, cb_until = state_manager.load_circuit_breaker()
     if cb_times:
         engine._risk_manager._stop_loss_times = cb_times
         logger.info(f"Restored circuit breaker: {len(cb_times)} recent stop-loss exits")
@@ -134,26 +260,40 @@ def main() -> None:
     if initial_bar_count > 0:
         logger.info(f"Restored bar count: {initial_bar_count}")
 
-    broker_pos = broker.get_position(config["broker"]["symbol"])
-    if saved_pos is None and broker_pos is not None:
+    try:
+        broker_pos = broker.get_position(config["broker"]["symbol"])
+    except BrokerAPIError as exc:
         logger.error(
-            f"Broker holds {broker_pos.side} {broker_pos.qty} shares @ "
-            f"{broker_pos.avg_entry_price} but DB has no position. "
-            "Halting startup. Resolve via the dashboard (close or reconcile) "
-            "and restart."
+            f"Startup reconciliation failed: broker.get_position raised {exc}. "
+            "Refusing to start — resolve broker connectivity and retry."
         )
         sys.exit(1)
-    elif saved_pos is not None and broker_pos is None:
-        logger.warning("DB has position but broker does not — clearing DB position")
+    sizing_equity: float | None = None
+    try:
+        sizing_equity = float(broker.get_account().equity)
+    except Exception as exc:  # noqa: BLE001 — best-effort for qty check only
+        logger.warning(
+            f"Could not fetch account equity for qty reconciliation: {exc}. "
+            "Skipping qty check; side and price mismatch still halt."
+        )
+    reconcile_status, reconcile_message = reconcile_startup(
+        saved_pos=saved_pos,
+        broker_pos=broker_pos,
+        sizing_equity=sizing_equity,
+        qty_tolerance=config.get("broker", {}).get("reconcile_qty_tolerance", 0),
+        price_tolerance_bps=config.get("broker", {}).get(
+            "reconcile_price_tolerance_bps", 25.0
+        ),
+    )
+    if reconcile_status == "halt":
+        logger.error(reconcile_message)
+        sys.exit(1)
+    if reconcile_status == "clear_db":
+        logger.warning(reconcile_message)
         engine.position = None
         state_manager.save_position(None)
-    elif saved_pos is not None and broker_pos is not None:
-        if saved_pos.side != broker_pos.side:
-            logger.error(
-                f"Side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
-                f"engine={saved_pos.side}. Halting startup — reconcile manually."
-            )
-            sys.exit(1)
+    elif reconcile_status == "ok" and reconcile_message:
+        logger.info(reconcile_message)
 
     model_path = config.get("model", {}).get("path")
     if model_path and not Path(model_path).exists():

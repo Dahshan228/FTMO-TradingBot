@@ -42,6 +42,23 @@ class AccountInfo:
     buying_power: float
 
 
+class BrokerAPIError(Exception):
+    """Raised when a broker call fails for any reason other than a well-defined
+    'no such resource' response. Callers must distinguish this from a None
+    result — a transient 500 from the broker must not be treated as 'flat'."""
+
+
+def _is_no_position_error(exc: BaseException) -> bool:
+    """Alpaca raises APIError with status_code=404 when the symbol has no open
+    position. Any other status means something went wrong and callers must not
+    interpret the failure as 'flat'."""
+    status = getattr(exc, "status_code", None)
+    if status == 404:
+        return True
+    msg = str(exc).lower()
+    return "position does not exist" in msg or "no position" in msg
+
+
 class BrokerAdapter(ABC):
     """Abstract interface for broker operations."""
 
@@ -156,8 +173,10 @@ class AlpacaAdapter(BrokerAdapter):
     def get_position(self, symbol: str) -> BrokerPosition | None:
         try:
             raw = self._retry(lambda: self._trading.get_open_position(symbol))
-        except Exception:
-            return None
+        except Exception as exc:
+            if _is_no_position_error(exc):
+                return None
+            raise BrokerAPIError(f"get_position({symbol}) failed: {exc}") from exc
 
         return BrokerPosition(
             symbol=symbol,

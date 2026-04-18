@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.broker.adapter import BrokerAdapter, Order
+from src.broker.adapter import BrokerAdapter, BrokerAPIError, Order
 from src.broker.calendar_updater import CalendarUpdater
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
@@ -776,7 +776,19 @@ class LiveTradingLoop:
         leave an undetected overnight position.
         """
         logger.info("EOD force-close triggered")
-        pos = self._broker.get_position(self._symbol)
+        try:
+            pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            # Broker call failed for something other than a 'no position'
+            # response. We must assume shares may still be held — never clear
+            # local state on an ambiguous result.
+            logger.error(f"EOD force-close: broker.get_position failed: {exc}")
+            self._notifier.send_error(
+                f"EOD close aborted — broker.get_position failed ({exc}). "
+                "Engine state preserved; reconcile manually.",
+                context="eod_force_close",
+            )
+            return
         if pos is None and self._engine.position is None:
             return
 
@@ -796,7 +808,18 @@ class LiveTradingLoop:
                     context="eod_force_close",
                 )
                 return
-            remaining = self._broker.get_position(self._symbol)
+            try:
+                remaining = self._broker.get_position(self._symbol)
+            except BrokerAPIError as exc:
+                logger.error(
+                    f"EOD close filled but verification call failed: {exc}"
+                )
+                self._notifier.send_error(
+                    f"EOD close filled but broker verification failed ({exc}) — "
+                    "engine state preserved; reconcile manually.",
+                    context="eod_force_close",
+                )
+                return
             if remaining is not None:
                 logger.error(
                     f"EOD close filled but broker still reports {remaining.qty} shares"
@@ -945,7 +968,18 @@ class LiveTradingLoop:
     def _cmd_kill_switch(self, cmd: Command) -> str:
         self._paused = True
         self._killed = True
-        pos = self._broker.get_position(self._symbol)
+        try:
+            pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            self._notifier.send_error(
+                f"KILL SWITCH: broker.get_position failed ({exc}) — trading "
+                "paused but position status unknown. MANUAL INTERVENTION REQUIRED.",
+                context="kill_switch",
+            )
+            raise RuntimeError(
+                f"kill switch engaged but broker call failed: {exc}. Trading paused; "
+                "verify position manually"
+            ) from exc
         if pos is None:
             self._engine.position = None
             self._state.save_position(None)
@@ -964,7 +998,17 @@ class LiveTradingLoop:
                 f"close order {final.status}; trading paused — "
                 f"MANUAL INTERVENTION REQUIRED"
             )
-        remaining = self._broker.get_position(self._symbol)
+        try:
+            remaining = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            self._notifier.send_error(
+                f"KILL SWITCH: broker verification failed ({exc}) — engine state "
+                "preserved, reconcile manually.",
+                context="kill_switch",
+            )
+            raise RuntimeError(
+                f"close filled but broker verification failed: {exc}"
+            ) from exc
         if remaining is not None:
             self._notifier.send_error(
                 f"KILL SWITCH: order filled but broker still shows "
@@ -978,7 +1022,12 @@ class LiveTradingLoop:
         return f"flattened {pos.qty} {self._symbol}; trading paused"
 
     def _cmd_close_position(self, cmd: Command) -> str:
-        pos = self._broker.get_position(self._symbol)
+        try:
+            pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            raise RuntimeError(
+                f"broker.get_position failed: {exc}. Retry or reconcile manually."
+            ) from exc
         if pos is None:
             return "no position to close"
         close_side = "sell" if pos.side == "long" else "buy"
@@ -991,7 +1040,13 @@ class LiveTradingLoop:
                 context="close_position",
             )
             return f"close order {final.status}; position not cleared"
-        remaining = self._broker.get_position(self._symbol)
+        try:
+            remaining = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            raise RuntimeError(
+                f"close order filled but broker verification failed: {exc}. "
+                "Engine state preserved; reconcile manually."
+            ) from exc
         if remaining is not None:
             self._notifier.send_error(
                 f"close_position: order filled but broker still shows "
@@ -1029,7 +1084,12 @@ class LiveTradingLoop:
         return f"model reloaded: {self._model_path or 'none'}"
 
     def _cmd_reconcile(self, cmd: Command) -> str:
-        broker_pos = self._broker.get_position(self._symbol)
+        try:
+            broker_pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            raise RuntimeError(
+                f"broker.get_position failed: {exc}; cannot reconcile"
+            ) from exc
         engine_pos = self._engine.position
         if broker_pos is None and engine_pos is None:
             return "in sync (no position)"

@@ -147,6 +147,59 @@ class TestPartialProfit:
         assert result.reason == "partial_profit"
         assert result.close_fraction == pytest.approx(0.50)
 
+    def test_partial_triggers_on_intrabar_high_even_when_close_below(self):
+        # Long entry=100, threshold=4%. Bar prints high=104.5 (above threshold)
+        # but retraces to close=103. Partial should still fire at 104.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result = check_stops(state, bar_idx=1, high=104.5, low=100.0, close=103.0)
+        assert result is not None
+        assert result.reason == "partial_profit"
+        assert result.exit_price == pytest.approx(104.0)
+
+    def test_partial_triggers_on_intrabar_low_for_short(self):
+        # Short entry=100, threshold=4%. Bar prints low=95.5 (profit >4%), close=97.
+        state = _make_state(
+            side="short",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result = check_stops(state, bar_idx=1, high=100.0, low=95.5, close=97.0)
+        assert result is not None
+        assert result.reason == "partial_profit"
+        assert result.exit_price == pytest.approx(96.0)
+
+    def test_partial_does_not_trigger_when_high_below_threshold(self):
+        # entry=100, threshold=4%. Bar high=103.5 (only 3.5% gain) → no trigger.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result = check_stops(state, bar_idx=1, high=103.5, low=101.0, close=103.0)
+        assert result is None
+
     def test_partial_only_fires_once(self):
         # After first partial, same price shouldn't fire again.
         state = _make_state(

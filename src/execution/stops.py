@@ -124,20 +124,28 @@ def check_stops(
             if high >= trail_price:
                 return StopResult(reason="trailing_stop", exit_price=trail_price)
 
-    # 4. Partial profit
+    # 4. Partial profit — use intrabar extreme (high for long, low for short)
+    # to match SL/TP semantics. Exit price is the threshold itself so reported
+    # PnL reflects a realistic scale-out fill, not the bar extreme.
     if not state.partial_taken:
         if state.side == "long":
-            gain_pct = (close - state.entry_price) / state.entry_price
+            threshold_price = state.entry_price * (1.0 + state.partial_profit_threshold)
+            if high >= threshold_price:
+                state.partial_taken = True
+                return StopResult(
+                    reason="partial_profit",
+                    exit_price=threshold_price,
+                    close_fraction=state.partial_profit_pct,
+                )
         else:
-            gain_pct = (state.entry_price - close) / state.entry_price
-
-        if gain_pct >= state.partial_profit_threshold:
-            state.partial_taken = True
-            return StopResult(
-                reason="partial_profit",
-                exit_price=close,
-                close_fraction=state.partial_profit_pct,
-            )
+            threshold_price = state.entry_price * (1.0 - state.partial_profit_threshold)
+            if low <= threshold_price:
+                state.partial_taken = True
+                return StopResult(
+                    reason="partial_profit",
+                    exit_price=threshold_price,
+                    close_fraction=state.partial_profit_pct,
+                )
 
     # 5. Time stop (lowest priority)
     bars_held = bar_idx - state.entry_bar
