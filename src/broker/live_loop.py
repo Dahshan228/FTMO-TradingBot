@@ -6,12 +6,15 @@ import logging
 import math
 import signal
 import sys
+import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from pathlib import Path
 
-from src.broker.adapter import BrokerAdapter
+import pandas as pd
+
+from src.broker.adapter import BrokerAdapter, Order
 from src.broker.calendar_updater import CalendarUpdater
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
@@ -88,6 +91,9 @@ class LiveTradingLoop:
         self._symbol = config["broker"]["symbol"]
 
         self._tz = ZoneInfo(live_cfg.get("timezone", "US/Eastern"))
+        self._fill_timeout_s = float(live_cfg.get("order_fill_timeout_s", 5.0))
+        self._fill_poll_s = float(live_cfg.get("order_poll_interval_s", 0.5))
+        self._max_notional_pct = float(live_cfg.get("max_notional_pct", 0.10))
 
         self._model_path = model_path
         self._model = None
@@ -101,6 +107,12 @@ class LiveTradingLoop:
         self._feature_cols = config.get("model", {}).get("features", [])
         self._signal_cache_score: float | None = None
         self._signal_cache_date: date | None = None
+
+        # Rolling intraday bar buffer — avoids re-fetching full lookback each tick.
+        # Populated on first tick, then topped up with a short trailing window or
+        # extended in-place from stream bars.
+        self._bars_buffer: pd.DataFrame | None = None
+        self._bars_buffer_max_rows = int(live_cfg.get("bar_buffer_size", 128))
 
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
@@ -230,8 +242,10 @@ class LiveTradingLoop:
                 self._force_close(now)
                 return
 
-            # Pull recent history for ATR — stream gives us only one completed bar
-            bars = self._fetch_bars()
+            # Extend the rolling buffer in-place with this bar — no REST call.
+            # Warm-up only happens on the very first tick after start.
+            self._append_stream_bar(bar)
+            bars = self._bars_buffer if self._bars_buffer is not None else pd.DataFrame()
             if bars.empty or len(bars) < 20:
                 logger.warning("Insufficient bar data, skipping stream tick")
                 return
@@ -347,27 +361,87 @@ class LiveTradingLoop:
             self._notifier.send_error(str(e), context="on_bar_tick")
 
     def _fetch_bars(self):
-        """Fetch enough historical bars for feature computation."""
+        """Return current intraday bar buffer, refreshing from REST as needed.
+
+        First call: fetches full lookback window.
+        Subsequent calls: fetches only a short trailing window (≈2 days) and
+        merges into the buffer. Prunes to ``bar_buffer_size`` rows.
+        """
+        if self._bars_buffer is None:
+            self._warm_bar_buffer()
+        else:
+            self._refresh_bar_buffer()
+        return self._bars_buffer.copy() if self._bars_buffer is not None else pd.DataFrame()
+
+    def _warm_bar_buffer(self) -> None:
+        """One-time load of the full lookback window into the buffer."""
         lookback = self._config["live"]["feature_lookback_days"]
         start = self._now() - timedelta(days=lookback)
-        return self._broker.get_bars(
+        df = self._broker.get_bars(
             self._symbol,
             self._config["broker"]["timeframe"],
             start=start,
         )
+        self._bars_buffer = self._trim_buffer(df)
+
+    def _refresh_bar_buffer(self) -> None:
+        """Pull only the trailing window (a few days) and merge into the buffer."""
+        window_days = int(self._config["live"].get("bar_refresh_window_days", 2))
+        start = self._now() - timedelta(days=window_days)
+        df = self._broker.get_bars(
+            self._symbol,
+            self._config["broker"]["timeframe"],
+            start=start,
+        )
+        if df is None or df.empty:
+            return
+        assert self._bars_buffer is not None
+        combined = pd.concat([self._bars_buffer, df], ignore_index=True)
+        self._bars_buffer = self._trim_buffer(combined)
+
+    def _append_stream_bar(self, bar: StreamBar) -> None:
+        """Append a freshly-completed bar from the websocket — no REST call."""
+        if self._bars_buffer is None:
+            self._warm_bar_buffer()
+        row = pd.DataFrame([{
+            "timestamp": bar.timestamp,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": bar.volume,
+        }])
+        assert self._bars_buffer is not None
+        combined = pd.concat([self._bars_buffer, row], ignore_index=True)
+        self._bars_buffer = self._trim_buffer(combined)
+
+    def _trim_buffer(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Dedupe on timestamp, sort ascending, keep the last N rows."""
+        if df is None or df.empty:
+            return df
+        out = df.drop_duplicates(subset=["timestamp"], keep="last")
+        out = out.sort_values("timestamp", kind="stable").reset_index(drop=True)
+        return out.tail(self._bars_buffer_max_rows).reset_index(drop=True)
 
     def _compute_signal(self, bars) -> float:
         """Compute signal score from multi-ticker daily features.
 
         Fetches VIX/TLT/HYG/DXY/etc via the MultiTickerFetcher (yfinance-backed),
         runs the feature engine, and scores the latest complete row through the
-        LightGBM model. Signal is cached per calendar day since features are daily.
+        LightGBM model. Signal is cached per *trading-TZ* calendar day since
+        features are daily.
+
+        Feature rows with timestamp dated on or after today's trading date are
+        dropped to avoid using an in-progress same-day daily bar — the model
+        was trained on settled T-1 daily closes and yfinance can return a
+        partial current-day row intraday.
+
         Returns 0.0 if the model isn't configured, fetch fails, or features are NaN.
         """
         if self._model_path is None or self._fetcher is None:
             return 0.0
 
-        today = date.today()
+        today = self._now().date()
         if self._signal_cache_date == today and self._signal_cache_score is not None:
             return self._signal_cache_score
 
@@ -380,11 +454,18 @@ class LiveTradingLoop:
             from src.model.predict import predict_signal
 
             features_df = compute_features(multi_bars)
-            cols = self._feature_cols or [c for c in features_df.columns if c != "timestamp"]
-            latest = features_df.dropna(subset=cols).iloc[-1:] if not features_df.empty else features_df
-            if latest.empty:
-                logger.warning("No complete feature row available for signal")
+            if features_df.empty:
                 return 0.0
+            cols = self._feature_cols or [c for c in features_df.columns if c != "timestamp"]
+            settled = features_df.copy()
+            if "timestamp" in settled.columns:
+                ts_dates = pd.to_datetime(settled["timestamp"]).dt.date
+                settled = settled.loc[ts_dates < today]
+            settled = settled.dropna(subset=cols)
+            if settled.empty:
+                logger.warning("No settled (T-1 or older) feature row available for signal")
+                return 0.0
+            latest = settled.iloc[-1:]
 
             score = predict_signal(self._model_path, latest[cols].iloc[0])
             self._signal_cache_score = score
@@ -417,20 +498,24 @@ class LiveTradingLoop:
         return sum(tr_values) / len(tr_values) if tr_values else 0.0
 
     def _execute_action(self, action: TradeAction, current_price: float) -> bool:
-        """Submit an order for the action. Return True if the broker accepted it.
+        """Submit an order for the action and wait for terminal status.
 
-        When False is returned, the caller must not ``commit`` the corresponding
-        proposal so engine state stays aligned with broker state.
+        Returns True only after the broker confirms ``filled``. On reject /
+        cancel / timeout the return is False so the engine does not commit,
+        keeping engine state aligned with the broker. Partial fills that never
+        reach ``filled`` within the timeout also return False — the next tick's
+        reconcile path will catch any orphaned shares.
         """
         try:
             account = self._broker.get_account()
             equity = account.equity
+            buying_power = account.buying_power
 
             if action.action in ("buy", "sell"):
                 if self._paused or self._killed:
                     logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
                     return False
-                qty = self._size_to_shares(action.size, equity, current_price)
+                qty = self._size_to_shares(action.size, equity, current_price, buying_power)
                 if qty <= 0:
                     logger.warning(f"Computed qty=0 for action {action}, skipping")
                     return False
@@ -440,7 +525,19 @@ class LiveTradingLoop:
                     symbol=self._symbol,
                 )
                 logger.info(f"Order submitted: {action.action} {qty} {self._symbol} — {order.status}")
-                fill_price = order.filled_avg_price if order.filled_avg_price else current_price
+                final = self._wait_for_fill(order)
+                if final.status != "filled":
+                    logger.warning(
+                        f"Order {order.id} not filled ({final.status}, "
+                        f"{final.filled_qty}/{qty}) — skipping commit"
+                    )
+                    if final.status in ("rejected", "canceled", "expired"):
+                        self._notifier.send_error(
+                            f"Order {final.status}: {action.action} {qty} {self._symbol}",
+                            context=f"order_{final.status}",
+                        )
+                    return False
+                fill_price = final.filled_avg_price if final.filled_avg_price else current_price
                 self._notifier.send_trade({
                     "side": action.action,
                     "entry_price": current_price,
@@ -473,7 +570,19 @@ class LiveTradingLoop:
                     symbol=self._symbol,
                 )
                 logger.info(f"Close order: {close_side} {close_qty} {self._symbol} — {order.status} ({action.reason})")
-                fill_price = order.filled_avg_price if order.filled_avg_price else current_price
+                final = self._wait_for_fill(order)
+                if final.status != "filled":
+                    logger.warning(
+                        f"Close order {order.id} not filled ({final.status}, "
+                        f"{final.filled_qty}/{close_qty}) — skipping commit"
+                    )
+                    if final.status in ("rejected", "canceled", "expired"):
+                        self._notifier.send_error(
+                            f"Close order {final.status}: {close_side} {close_qty} {self._symbol}",
+                            context=f"close_{final.status}",
+                        )
+                    return False
+                fill_price = final.filled_avg_price if final.filled_avg_price else current_price
                 pnl_pct = (
                     (current_price - pos.avg_entry_price) / pos.avg_entry_price
                     if pos.side == "long"
@@ -507,11 +616,49 @@ class LiveTradingLoop:
 
         return False
 
-    def _size_to_shares(self, size_fraction: float, equity: float, price: float) -> int:
-        """Convert position size fraction to number of shares."""
+    def _wait_for_fill(self, order: Order) -> Order:
+        """Poll broker until the order reaches a terminal state or timeout.
+
+        Terminal = filled, rejected, canceled, expired. Anything else
+        (``new``, ``accepted``, ``partially_filled``, ``pending_new``) keeps
+        us waiting up to ``order_fill_timeout_s``.
+        """
+        terminal = {"filled", "rejected", "canceled", "expired"}
+        if order.status in terminal:
+            return order
+
+        deadline = time.monotonic() + self._fill_timeout_s
+        current = order
+        while current.status not in terminal and time.monotonic() < deadline:
+            time.sleep(self._fill_poll_s)
+            try:
+                current = self._broker.get_order(current.id)
+            except Exception as e:
+                logger.warning(f"get_order({current.id}) failed: {e}")
+                break
+        return current
+
+    def _size_to_shares(
+        self,
+        size_fraction: float,
+        equity: float,
+        price: float,
+        buying_power: float | None = None,
+    ) -> int:
+        """Convert position size fraction to number of shares.
+
+        Capped by both the execution engine's sizing fraction and by the
+        account's buying power (notional must not exceed buying_power) and
+        by ``max_notional_pct`` of equity as a per-order ceiling.
+        """
         if price <= 0:
             return 0
-        return int(math.floor(size_fraction * equity / price))
+        notional_cap_equity = self._max_notional_pct * equity
+        requested_notional = size_fraction * equity
+        notional = min(requested_notional, notional_cap_equity)
+        if buying_power is not None:
+            notional = min(notional, buying_power)
+        return max(0, int(math.floor(notional / price)))
 
     def _force_close(self, now: datetime) -> None:
         """Force-close any open position at end of day with proper accounting."""

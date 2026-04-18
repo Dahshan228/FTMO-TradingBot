@@ -3,6 +3,9 @@ import pandas as pd
 import pytest
 
 from src.model.train import (
+    aggregate_sizing_stats,
+    load_sizing_stats,
+    save_sizing_stats,
     walk_forward_splits,
     train_fold,
     run_walk_forward,
@@ -89,3 +92,36 @@ class TestTrainFold:
         _, proba = train_fold(X_train, y_train, X_test)
         row_sums = proba.sum(axis=1)
         np.testing.assert_allclose(row_sums, 1.0, atol=1e-6)
+
+
+class TestSizingStats:
+    """Trade-weighted aggregation of fold metrics to Kelly inputs."""
+
+    def test_returns_defaults_when_no_trades(self):
+        stats = aggregate_sizing_stats([{"num_trades": 0, "win_rate": 0.0,
+                                         "avg_win": 0.0, "avg_loss": 0.0}])
+        assert stats["num_trades"] == 0
+        assert stats["win_rate"] == 0.55
+        assert stats["avg_win"] == 0.02
+        assert stats["avg_loss"] == 0.015
+
+    def test_trade_weighted_across_folds(self):
+        folds = [
+            {"num_trades": 10, "win_rate": 0.60, "avg_win": 0.03, "avg_loss": 0.02},
+            {"num_trades": 30, "win_rate": 0.50, "avg_win": 0.02, "avg_loss": 0.015},
+        ]
+        stats = aggregate_sizing_stats(folds)
+        # Weighted win_rate = (0.60*10 + 0.50*30) / 40 = 21/40 = 0.525
+        assert abs(stats["win_rate"] - 0.525) < 1e-9
+        assert stats["num_trades"] == 40
+        assert stats["avg_win"] > 0
+        assert stats["avg_loss"] > 0
+
+    def test_save_and_load_roundtrip(self, tmp_path):
+        stats = {"win_rate": 0.52, "avg_win": 0.018, "avg_loss": 0.012, "num_trades": 47}
+        save_sizing_stats(stats, str(tmp_path))
+        loaded = load_sizing_stats(tmp_path / "sizing_stats.json")
+        assert loaded == stats
+
+    def test_load_returns_none_when_missing(self, tmp_path):
+        assert load_sizing_stats(tmp_path / "nope.json") is None

@@ -26,12 +26,22 @@ class MockAdapter(BrokerAdapter):
         equity: float = 100_000,
         fill_price: float = 100.0,
         bars: pd.DataFrame | None = None,
+        buying_power: float | None = None,
+        submit_status: str = "filled",
+        fill_on_get: bool = True,
     ) -> None:
         self._equity = equity
         self.fill_price = fill_price
         self._bars = bars if bars is not None else pd.DataFrame()
         self._positions: dict[str, BrokerPosition] = {}
         self.order_history: list[Order] = []
+        self._buying_power = buying_power if buying_power is not None else equity
+        # Status that submit_order returns. "filled" keeps the historic contract;
+        # tests can pass "accepted"/"new" to simulate broker-side async fills.
+        self._submit_status = submit_status
+        # If True, get_order() flips a pending order to "filled" on first call,
+        # mirroring fast broker fills. Tests can set False to simulate a stuck order.
+        self._fill_on_get = fill_on_get
 
     def submit_order(
         self,
@@ -41,21 +51,36 @@ class MockAdapter(BrokerAdapter):
         order_type: str = "market",
         time_in_force: str = "day",
     ) -> Order:
+        filled_now = self._submit_status == "filled"
         order = Order(
             id=str(uuid4()),
             symbol=symbol,
             side=side,
             qty=qty,
-            filled_qty=qty,
-            status="filled",
-            filled_avg_price=self.fill_price,
+            filled_qty=qty if filled_now else 0,
+            status=self._submit_status,
+            filled_avg_price=self.fill_price if filled_now else None,
         )
         self.order_history.append(order)
-        self._update_position(symbol, side, qty, self.fill_price)
+        if filled_now:
+            self._update_position(symbol, side, qty, self.fill_price)
         return order
 
     def cancel_order(self, order_id: str) -> None:
         pass
+
+    def get_order(self, order_id: str) -> Order:
+        for o in self.order_history:
+            if o.id == order_id:
+                if o.status == "filled":
+                    return o
+                if self._fill_on_get:
+                    o.status = "filled"
+                    o.filled_qty = o.qty
+                    o.filled_avg_price = self.fill_price
+                    self._update_position(o.symbol, o.side, o.qty, self.fill_price)
+                return o
+        raise KeyError(f"unknown order_id: {order_id}")
 
     def get_position(self, symbol: str) -> BrokerPosition | None:
         return self._positions.get(symbol)
@@ -64,7 +89,7 @@ class MockAdapter(BrokerAdapter):
         return AccountInfo(
             equity=self._equity,
             cash=self._equity,
-            buying_power=self._equity,
+            buying_power=self._buying_power,
         )
 
     def get_bars(

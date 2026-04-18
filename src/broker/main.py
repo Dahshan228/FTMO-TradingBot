@@ -21,6 +21,7 @@ from src.broker.stream import AlpacaBarStream
 from src.config import load_config
 from src.data.database import Database
 from src.execution.engine import ExecutionEngine
+from src.model.train import load_sizing_stats
 
 
 def main() -> None:
@@ -58,11 +59,25 @@ def main() -> None:
     db = Database(config["data"]["db_path"])
     db.create_tables()
 
+    # Load sizing stats from the last training run if available; otherwise
+    # fall back to conservative defaults. Keeps Kelly calibrated to actual
+    # walk-forward edge rather than hardcoded constants.
+    sizing_cfg_path = config.get("model", {}).get(
+        "sizing_stats_path", "models/sizing_stats.json"
+    )
+    stats = load_sizing_stats(sizing_cfg_path) or {
+        "win_rate": 0.55, "avg_win": 0.02, "avg_loss": 0.015,
+    }
+    logger.info(
+        f"Sizing stats (win_rate={stats['win_rate']:.3f}, "
+        f"avg_win={stats['avg_win']:.4f}, avg_loss={stats['avg_loss']:.4f})"
+    )
+
     engine = ExecutionEngine(
         config,
-        win_rate=0.55,
-        avg_win=0.02,
-        avg_loss=0.015,
+        win_rate=stats["win_rate"],
+        avg_win=stats["avg_win"],
+        avg_loss=stats["avg_loss"],
     )
 
     news_cfg = config.get("news", {})

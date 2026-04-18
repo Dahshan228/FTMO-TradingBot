@@ -304,6 +304,8 @@ def _exec_backtest_to_fold_metrics(result) -> dict:
             "payoff_ratio": 0.0,
             "profit_factor": 0.0,
             "num_trades": 0,
+            "avg_win": 0.0,
+            "avg_loss": 0.0,
         }
 
     pnls = [t["pnl"] for t in trades]
@@ -323,6 +325,8 @@ def _exec_backtest_to_fold_metrics(result) -> dict:
         "profit_factor": float(summary["profit_factor"])
             if summary["profit_factor"] != float("inf") else float("inf"),
         "num_trades": num_trades,
+        "avg_win": avg_win,
+        "avg_loss": avg_loss,
     }
 
 
@@ -356,25 +360,79 @@ def _save_results(save_dir: str, models: list, metrics: list[dict]):
         json.dump(metrics, f, indent=2, default=str)
 
 
+def aggregate_sizing_stats(fold_metrics: list[dict]) -> dict:
+    """Trade-weighted aggregation of win_rate / avg_win / avg_loss across folds.
+
+    Feeds the Kelly sizer in the live ExecutionEngine so position sizing is
+    calibrated to the model's actual walk-forward performance, not hardcoded
+    constants. Folds with zero trades or missing avg_win/avg_loss are skipped.
+    """
+    usable = [m for m in fold_metrics
+              if m.get("num_trades", 0) > 0
+              and "avg_win" in m and "avg_loss" in m]
+    if not usable:
+        return {"win_rate": 0.55, "avg_win": 0.02, "avg_loss": 0.015, "num_trades": 0}
+
+    total_trades = sum(m["num_trades"] for m in usable)
+    win_rate = sum(m["win_rate"] * m["num_trades"] for m in usable) / total_trades
+    avg_win = (
+        sum(m["avg_win"] * m["num_trades"] for m in usable if m["avg_win"] > 0)
+        / max(1, sum(m["num_trades"] for m in usable if m["avg_win"] > 0))
+    )
+    avg_loss = (
+        sum(m["avg_loss"] * m["num_trades"] for m in usable if m["avg_loss"] > 0)
+        / max(1, sum(m["num_trades"] for m in usable if m["avg_loss"] > 0))
+    )
+    return {
+        "win_rate": float(win_rate),
+        "avg_win": float(avg_win) if avg_win > 0 else 0.02,
+        "avg_loss": float(avg_loss) if avg_loss > 0 else 0.015,
+        "num_trades": int(total_trades),
+    }
+
+
+def save_sizing_stats(stats: dict, save_dir: str) -> Path:
+    path = Path(save_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    out = path / "sizing_stats.json"
+    with open(out, "w") as f:
+        json.dump(stats, f, indent=2)
+    return out
+
+
+def load_sizing_stats(path: str | Path) -> dict | None:
+    p = Path(path)
+    if not p.exists():
+        return None
+    with open(p) as f:
+        return json.load(f)
+
+
 def tune_hyperparameters(
     features_df: pd.DataFrame,
     labels: pd.Series,
-    prices: pd.Series,
+    ohlc_df: pd.DataFrame,
+    atr: pd.Series,
+    config: dict,
     n_trials: int = 100,
-    signal_threshold: float = 0.3,
-    cost_bps: float = 10,
 ) -> dict:
     """Find best LightGBM hyperparameters via Optuna.
+
+    Evaluates each trial against the real ExecutionEngine (stops, cooldown,
+    sizing) — the same path the promotion gate uses. Optimizing against the
+    simplified signal backtester had the bot tuning for a strategy it doesn't
+    actually run.
 
     Objective: median walk-forward Sharpe across all folds.
 
     Args:
         features_df: DataFrame with 'timestamp' + feature columns.
         labels: Series of "UP"/"FLAT"/"DOWN" labels.
-        prices: SPY close prices, must share the same RangeIndex as features_df.
+        ohlc_df: DataFrame with [timestamp, open, high, low, close, volume]
+            aligned with features_df.
+        atr: ATR values aligned with features_df / ohlc_df.
+        config: Full trading config (used by ExecutionEngine during backtest).
         n_trials: Number of Optuna trials.
-        signal_threshold: Backtester entry/exit threshold.
-        cost_bps: Round-trip cost in basis points.
 
     Returns:
         Dict of best LightGBM parameters.
@@ -395,11 +453,13 @@ def tune_hyperparameters(
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
         }
 
-        result = run_walk_forward(
-            features_df, labels, prices,
+        result = run_walk_forward_exec_engine(
+            features_df=features_df,
+            labels=labels,
+            ohlc_df=ohlc_df,
+            atr=atr,
+            config=config,
             params=params,
-            signal_threshold=signal_threshold,
-            cost_bps=cost_bps,
         )
 
         sharpes = [m["sharpe"] for m in result["fold_metrics"]]

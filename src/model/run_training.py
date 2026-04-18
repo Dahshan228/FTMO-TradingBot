@@ -18,8 +18,10 @@ from src.data.database import Database
 from src.features.engine import compute_features
 from src.features.labels import generate_labels
 from src.model.train import (
+    aggregate_sizing_stats,
     run_walk_forward,
     run_walk_forward_exec_engine,
+    save_sizing_stats,
     tune_hyperparameters,
     walk_forward_splits,
 )
@@ -96,11 +98,19 @@ def main():
 
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
 
-    # 3. Optional: tune hyperparameters
+    # 3. Optional: tune hyperparameters — uses the real ExecutionEngine so the
+    #    tuned params optimize the same strategy the promotion gate evaluates.
     params = None
     if args.tune:
         logger.info(f"Tuning hyperparameters ({args.n_trials} trials)...")
-        params = tune_hyperparameters(features_df, labels, prices, n_trials=args.n_trials)
+        params = tune_hyperparameters(
+            features_df=features_df,
+            labels=labels,
+            ohlc_df=ohlc_df,
+            atr=atr,
+            config=config,
+            n_trials=args.n_trials,
+        )
         logger.info(f"Best params: {params}")
         Path(save_dir).mkdir(parents=True, exist_ok=True)
         with open(Path(save_dir) / "best_params.json", "w") as f:
@@ -149,6 +159,16 @@ def main():
     logger.info("Running promotion gate...")
     gate = run_promotion_gate(result["fold_metrics"], shap_rpt)
     save_promotion_result(gate, save_dir)
+
+    # 6b. Sizing stats — aggregated win_rate/avg_win/avg_loss for live Kelly.
+    sizing_stats = aggregate_sizing_stats(result["fold_metrics"])
+    save_sizing_stats(sizing_stats, save_dir)
+    logger.info(
+        f"Sizing stats: win_rate={sizing_stats['win_rate']:.3f}, "
+        f"avg_win={sizing_stats['avg_win']:.4f}, "
+        f"avg_loss={sizing_stats['avg_loss']:.4f}, "
+        f"n={sizing_stats['num_trades']}"
+    )
 
     if gate["passed"]:
         logger.info("=== PROMOTION GATE: PASSED ===")

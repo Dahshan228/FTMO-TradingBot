@@ -61,6 +61,11 @@ class BrokerAdapter(ABC):
         ...
 
     @abstractmethod
+    def get_order(self, order_id: str) -> Order:
+        """Return the current state of an order by ID."""
+        ...
+
+    @abstractmethod
     def get_position(self, symbol: str) -> BrokerPosition | None:
         ...
 
@@ -135,6 +140,18 @@ class AlpacaAdapter(BrokerAdapter):
 
     def cancel_order(self, order_id: str) -> None:
         self._retry(lambda: self._trading.cancel_order_by_id(order_id))
+
+    def get_order(self, order_id: str) -> Order:
+        raw = self._retry(lambda: self._trading.get_order_by_id(order_id))
+        return Order(
+            id=str(raw.id),
+            symbol=str(raw.symbol),
+            side=str(raw.side.value) if raw.side else "",
+            qty=int(raw.qty or 0),
+            filled_qty=int(raw.filled_qty or 0),
+            status=str(raw.status.value) if raw.status else "unknown",
+            filled_avg_price=float(raw.filled_avg_price) if raw.filled_avg_price else None,
+        )
 
     def get_position(self, symbol: str) -> BrokerPosition | None:
         try:
