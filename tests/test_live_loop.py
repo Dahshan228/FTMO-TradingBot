@@ -369,6 +369,98 @@ class TestDailyATR:
         assert loop._fetcher is None
         assert loop._daily_atr(bars_fallback=intraday) == pytest.approx(loop._compute_atr(intraday))
 
+    def test_fails_closed_to_last_known_good_on_fetcher_empty(self):
+        """With a fetcher present, an empty fetch must return last known good, not intraday."""
+        config = _make_config()
+        good_daily = self._make_daily()
+        call = {"n": 0}
+
+        class FlakyFetcher:
+            def fetch(self):
+                call["n"] += 1
+                return {"SPY": good_daily} if call["n"] == 1 else {}
+
+        intraday = _make_bars(n=100)
+        loop = self._make_loop(
+            config,
+            MockAdapter(equity=100_000, bars=intraday),
+            fetcher=FlakyFetcher(),
+        )
+
+        # First call caches last known good.
+        first = loop._daily_atr(bars_fallback=intraday)
+        assert first == pytest.approx(10.0, rel=1e-3)
+
+        # Force cache miss by pretending it is a new day.
+        loop._atr_cache_date = None
+        loop._atr_cache_value = None
+
+        # Second call: fetcher returns {}, intraday would be < 5.
+        second = loop._daily_atr(bars_fallback=intraday)
+        assert second == pytest.approx(10.0, rel=1e-3), (
+            "Must return last known good daily ATR, not intraday fallback"
+        )
+        intraday_atr = loop._compute_atr(intraday)
+        assert intraday_atr < 5.0, "Sanity check: intraday ATR much smaller than daily"
+
+    def test_fails_closed_to_zero_without_any_cache(self):
+        """No prior good ATR and fetcher fails → return 0.0 (blocks entries)."""
+        config = _make_config()
+
+        class DeadFetcher:
+            def fetch(self):
+                return {}
+
+        intraday = _make_bars(n=100)
+        loop = self._make_loop(
+            config,
+            MockAdapter(equity=100_000, bars=intraday),
+            fetcher=DeadFetcher(),
+        )
+        assert loop._daily_atr(bars_fallback=intraday) == 0.0
+
+    def test_fails_closed_on_fetcher_exception(self):
+        """Exception in fetcher.fetch() → fail closed to last known good."""
+        config = _make_config()
+        good_daily = self._make_daily()
+
+        class ToggleFetcher:
+            def __init__(self):
+                self.fail = False
+
+            def fetch(self):
+                if self.fail:
+                    raise RuntimeError("network down")
+                return {"SPY": good_daily}
+
+        fetcher = ToggleFetcher()
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=fetcher)
+
+        first = loop._daily_atr()
+        assert first == pytest.approx(10.0, rel=1e-3)
+
+        fetcher.fail = True
+        loop._atr_cache_date = None
+        loop._atr_cache_value = None
+
+        assert loop._daily_atr() == pytest.approx(10.0, rel=1e-3)
+
+    def test_alerts_on_atr_fallback(self):
+        """Fail-closed path must fire a Discord alert so operators notice."""
+        config = _make_config()
+
+        class DeadFetcher:
+            def fetch(self):
+                return {}
+
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=DeadFetcher())
+        loop._notifier.send_error = MagicMock()
+
+        loop._daily_atr()
+        assert loop._notifier.send_error.called
+        call_args = loop._notifier.send_error.call_args
+        assert "ATR" in call_args.args[0] or "ATR" in str(call_args.kwargs)
+
 
 class TestFillAwareCommit:
     """_execute_action must only return True after fill is confirmed."""
@@ -462,6 +554,224 @@ class TestFillAwareCommit:
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.00)
         result = loop._execute_action(action, 470.00)
         assert result == pytest.approx(470.15)
+
+
+class TestFetchCircuitBreaker:
+    """Coordinated data-outage handling: trip circuit after N consecutive failures."""
+
+    def _make_loop(self, config, fetcher):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            multi_ticker_fetcher=fetcher,
+        )
+
+    def test_trips_after_threshold_failures(self):
+        from unittest.mock import patch as _patch
+
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 3
+
+        class DeadFetcher:
+            def fetch(self):
+                return {}
+
+        loop = self._make_loop(config, DeadFetcher())
+        loop._notifier.send_error = MagicMock()
+
+        for i in range(3):
+            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
+            with _patch.object(loop, "_now", return_value=day):
+                loop._fetch_multi()
+
+        assert loop._fetch_circuit_tripped is True
+        assert loop._paused is True
+        assert loop._notifier.send_error.called
+
+    def test_does_not_double_count_within_same_day(self):
+        """Two callers (signal + ATR) on the same tick must increment once, not twice."""
+        from unittest.mock import patch as _patch
+
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 3
+
+        class DeadFetcher:
+            def fetch(self):
+                return {}
+
+        loop = self._make_loop(config, DeadFetcher())
+
+        day = datetime(2026, 4, 13, 10, 30, tzinfo=loop._tz)
+        with _patch.object(loop, "_now", return_value=day):
+            loop._fetch_multi()
+            loop._fetch_multi()
+            loop._fetch_multi()
+            loop._fetch_multi()
+
+        assert loop._fetch_failure_count == 1, "Same-day calls must not double-count"
+        assert loop._fetch_circuit_tripped is False
+
+    def test_success_resets_counter(self):
+        from unittest.mock import patch as _patch
+
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 5
+
+        class FlakyFetcher:
+            def __init__(self):
+                self.fail = True
+
+            def fetch(self):
+                return {} if self.fail else {"SPY": pd.DataFrame(
+                    {"timestamp": pd.bdate_range("2024-01-02", periods=30),
+                     "open": [400.0] * 30, "high": [405.0] * 30,
+                     "low": [395.0] * 30, "close": [400.0] * 30,
+                     "volume": [1_000_000] * 30}
+                )}
+
+        fetcher = FlakyFetcher()
+        loop = self._make_loop(config, fetcher)
+
+        for i in range(3):
+            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
+            with _patch.object(loop, "_now", return_value=day):
+                loop._fetch_multi()
+
+        assert loop._fetch_failure_count == 3
+
+        fetcher.fail = False
+        recovery_day = datetime(2026, 4, 17, 10, 30, tzinfo=loop._tz)
+        with _patch.object(loop, "_now", return_value=recovery_day):
+            result = loop._fetch_multi()
+
+        assert result != {}
+        assert loop._fetch_failure_count == 0
+        assert loop._fetch_last_failure_date is None
+
+    def test_fetcher_exception_counts_as_failure(self):
+        from unittest.mock import patch as _patch
+
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 2
+
+        class ExplodingFetcher:
+            def fetch(self):
+                raise RuntimeError("boom")
+
+        loop = self._make_loop(config, ExplodingFetcher())
+
+        for i in range(2):
+            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
+            with _patch.object(loop, "_now", return_value=day):
+                loop._fetch_multi()
+
+        assert loop._fetch_circuit_tripped is True
+        assert loop._paused is True
+
+
+class TestPartialCloseSizing:
+    """Partial close must be strictly partial — never flatten the position."""
+
+    def _make_loop(self, config, adapter):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def _seed(self, loop, adapter, qty: int):
+        from src.broker.adapter import BrokerPosition
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=qty, side="long",
+            avg_entry_price=470.0, current_price=490.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+    def test_partial_with_single_share_skips_and_marks_taken(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=490.0)
+        loop = self._make_loop(config, adapter)
+        self._seed(loop, adapter, qty=1)
+
+        action = TradeAction(action="close", size=0.5, reason="partial_profit", price=490.0)
+        result = loop._execute_action(action, 490.0)
+
+        assert result is None, "Partial must skip rather than flatten a 1-share position"
+        assert len(adapter.order_history) == 0, "No order should be submitted"
+        assert loop._engine.position is not None, "Position must remain open"
+        assert loop._engine.position.stop_state.partial_taken is True, (
+            "Partial must be marked taken so it does not retry every bar"
+        )
+
+    def test_partial_with_two_shares_closes_one(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=490.0)
+        loop = self._make_loop(config, adapter)
+        self._seed(loop, adapter, qty=2)
+
+        action = TradeAction(action="close", size=0.5, reason="partial_profit", price=490.0)
+        loop._execute_action(action, 490.0)
+
+        assert len(adapter.order_history) == 1
+        assert adapter.order_history[0].qty == 1, "Must close exactly 1 share, not 2"
+        assert adapter.order_history[0].side == "sell"
+
+    def test_partial_with_ten_shares_closes_five(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=490.0)
+        loop = self._make_loop(config, adapter)
+        self._seed(loop, adapter, qty=10)
+
+        action = TradeAction(action="close", size=0.5, reason="partial_profit", price=490.0)
+        loop._execute_action(action, 490.0)
+
+        assert adapter.order_history[0].qty == 5
+
+    def test_full_close_with_one_share_closes_one(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=490.0)
+        loop = self._make_loop(config, adapter)
+        self._seed(loop, adapter, qty=1)
+
+        action = TradeAction(action="close", size=1.0, reason="take_profit", price=490.0)
+        loop._execute_action(action, 490.0)
+
+        assert adapter.order_history[0].qty == 1
 
 
 class TestAdjustProposalToFill:

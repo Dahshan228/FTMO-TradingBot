@@ -51,6 +51,11 @@ execution:
   partial_profit_threshold: 0.04
   cooldown_bars: 8
   cooldown_minutes: 120
+  # Live uses 15-min bars — 4 trading days × 26 bars/day = 104. Labels were
+  # trained with lookahead_bars=4 (on daily bars), so holding ~4 trading days
+  # matches the horizon the signal was learned on. Training/backtest overrides
+  # this to a daily-bar-appropriate value (see run_training.py).
+  time_stop_bars: 104
 
 risk:
   circuit_breaker_count: 3

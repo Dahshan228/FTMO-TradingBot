@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.model.run_training import _clone_config_for_backtest
 from src.model.train import (
     aggregate_sizing_stats,
     generate_fold_defs,
@@ -11,6 +12,41 @@ from src.model.train import (
     train_fold,
     run_walk_forward,
 )
+
+
+class TestBacktestConfigClone:
+    """Walk-forward backtest must translate live time_stop_bars to daily bars."""
+
+    def test_converts_live_bars_to_daily_bars(self):
+        config = {
+            "execution": {"time_stop_bars": 104},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
+        # 104 × 15min = 1560min = 4 trading days → 4 daily bars.
+        assert cloned["execution"]["time_stop_bars"] == 4
+
+    def test_does_not_mutate_original(self):
+        config = {
+            "execution": {"time_stop_bars": 104},
+            "live": {"bar_interval_minutes": 15},
+        }
+        _clone_config_for_backtest(config)
+        assert config["execution"]["time_stop_bars"] == 104
+
+    def test_handles_missing_live_interval(self):
+        config = {"execution": {"time_stop_bars": 104}}
+        cloned = _clone_config_for_backtest(config)
+        # Default 15min → 4 daily bars.
+        assert cloned["execution"]["time_stop_bars"] == 4
+
+    def test_clamps_to_at_least_one_day(self):
+        config = {
+            "execution": {"time_stop_bars": 2},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
+        assert cloned["execution"]["time_stop_bars"] >= 1
 
 
 class TestWalkForwardSplits:

@@ -31,6 +31,26 @@ from src.model.validate import run_promotion_gate, save_promotion_result
 logger = logging.getLogger(__name__)
 
 
+def _clone_config_for_backtest(config: dict) -> dict:
+    """Produce a config variant suited to daily-bar walk-forward backtests.
+
+    settings.yaml carries ``time_stop_bars`` in the live 15-min bar scale
+    (~104 bars = 4 trading days). The walk-forward harness runs on daily bars,
+    so the same integer would translate to ~5 months of holding — so long it
+    effectively disables the time stop. Convert to daily-bar units instead.
+    """
+    import copy
+
+    cloned = copy.deepcopy(config)
+    exec_cfg = cloned.setdefault("execution", {})
+    live_cfg = cloned.get("live", {}) or {}
+    live_bars_per_day = 390 // max(1, int(live_cfg.get("bar_interval_minutes", 15)))
+    live_bars = int(exec_cfg.get("time_stop_bars", 104))
+    days = max(1, round(live_bars / max(1, live_bars_per_day)))
+    exec_cfg["time_stop_bars"] = days  # one bar == one trading day in backtest
+    return cloned
+
+
 def _simple_atr(bars: pd.DataFrame, window: int = 14) -> pd.Series:
     """14-bar simple ATR from OHLC bars. Returns NaN for the first `window` rows."""
     high = bars["high"]
@@ -98,6 +118,11 @@ def main():
 
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
 
+    # Training/backtest runs on daily bars but settings.yaml carries the live
+    # 15-min bar count for time_stop_bars. Override to a daily-bar horizon so
+    # the promotion gate reflects a realistic swing-trade hold window.
+    backtest_config = _clone_config_for_backtest(config)
+
     # 3. Optional: tune hyperparameters — uses the real ExecutionEngine so the
     #    tuned params optimize the same strategy the promotion gate evaluates.
     params = None
@@ -108,7 +133,7 @@ def main():
             labels=labels,
             ohlc_df=ohlc_df,
             atr=atr,
-            config=config,
+            config=backtest_config,
             n_trials=args.n_trials,
         )
         logger.info(f"Best params: {params}")
@@ -125,7 +150,7 @@ def main():
         labels=labels,
         ohlc_df=ohlc_df,
         atr=atr,
-        config=config,
+        config=backtest_config,
         params=params,
         save_dir=save_dir,
     )

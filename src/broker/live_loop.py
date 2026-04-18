@@ -109,6 +109,17 @@ class LiveTradingLoop:
         self._signal_cache_date: date | None = None
         self._atr_cache_value: float | None = None
         self._atr_cache_date: date | None = None
+        # Persists across trading days so a transient data outage falls back
+        # to the last known good daily ATR rather than tightening stops.
+        self._last_valid_daily_atr: float | None = None
+        self._atr_fallback_alerted_on: date | None = None
+        # Data-outage circuit breaker: pause the loop after N consecutive
+        # fetch failures so we do not operate half-degraded indefinitely.
+        self._fetch_failure_count: int = 0
+        self._fetch_circuit_threshold: int = int(live_cfg.get("fetch_circuit_threshold", 3))
+        self._fetch_circuit_tripped: bool = False
+        self._fetch_last_failure_date: date | None = None
+        self._fetch_last_error: str | None = None
 
         # Rolling intraday bar buffer — avoids re-fetching full lookback each tick.
         # Populated on first tick, then topped up with a short trailing window or
@@ -452,10 +463,11 @@ class LiveTradingLoop:
             return self._signal_cache_score
 
         try:
-            multi_bars = self._fetcher.fetch()
+            multi_bars = self._fetch_multi()
             if not multi_bars:
-                logger.error("MultiTickerFetcher returned no data — signal falling back to 0.0")
-                self._alert_signal_fallback("multi-ticker fetch returned no data")
+                detail = self._fetch_last_error or "multi-ticker fetch returned no data"
+                logger.error(f"MultiTickerFetcher returned no data — signal falling back to 0.0 ({detail})")
+                self._alert_signal_fallback(detail)
                 return 0.0
 
             from src.features.engine import compute_features
@@ -491,6 +503,72 @@ class LiveTradingLoop:
             logger.exception(f"Signal computation failed: {e}")
             self._alert_signal_fallback(f"{type(e).__name__}: {e}")
             return 0.0
+
+    def _fetch_multi(self) -> dict:
+        """Shared fetch wrapper with a data-outage circuit breaker.
+
+        Both signal and ATR depend on ``MultiTickerFetcher.fetch()`` — if it
+        returns ``{}`` (which is fail-open at the source: any single-ticker
+        failure drops the whole dict), every downstream computation degrades.
+        Track consecutive failures across callers and auto-pause the loop so
+        operators can triage rather than watching the bot trade on stale data.
+
+        The failure counter is incremented at most once per trading day so
+        two callers (signal, ATR) on the same tick cannot double-count.
+        """
+        if self._fetcher is None:
+            return {}
+        try:
+            result = self._fetcher.fetch()
+            if not result:
+                self._fetch_last_error = "fetcher returned empty result"
+        except Exception as e:
+            self._fetch_last_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"Multi-ticker fetch raised: {self._fetch_last_error}")
+            result = {}
+
+        today = self._now().date()
+        if not result:
+            if self._fetch_last_failure_date != today:
+                self._fetch_last_failure_date = today
+                self._fetch_failure_count += 1
+                if (
+                    self._fetch_failure_count >= self._fetch_circuit_threshold
+                    and not self._fetch_circuit_tripped
+                ):
+                    self._trip_fetch_circuit()
+            return {}
+
+        if self._fetch_failure_count > 0 or self._fetch_circuit_tripped:
+            logger.info(
+                f"Multi-ticker fetch recovered after {self._fetch_failure_count} failures"
+            )
+        self._fetch_failure_count = 0
+        self._fetch_last_failure_date = None
+        self._fetch_last_error = None
+        return result
+
+    def _trip_fetch_circuit(self) -> None:
+        """Pause the loop and alert when the data-outage threshold trips.
+
+        Pause persists until an operator manually resumes via the dashboard —
+        auto-resume on the next good fetch would hide intermittent issues.
+        """
+        self._fetch_circuit_tripped = True
+        self._paused = True
+        logger.error(
+            f"Fetch circuit breaker tripped after "
+            f"{self._fetch_failure_count} consecutive failures — loop paused."
+        )
+        try:
+            self._notifier.send_error(
+                f"Data-outage circuit breaker tripped "
+                f"({self._fetch_failure_count} consecutive fetch failures). "
+                f"Loop paused — resume manually once upstream data is healthy.",
+                context="fetch_circuit_breaker",
+            )
+        except Exception:
+            logger.exception("Notifier failed while reporting fetch circuit trip")
 
     def _alert_signal_fallback(self, detail: str) -> None:
         """Notify operators when signal computation falls back to 0.0.
@@ -531,24 +609,47 @@ class LiveTradingLoop:
         """Return previous-day daily ATR from the multi-ticker fetcher.
 
         Live stops must be calibrated on the same horizon the model was trained
-        with — daily ATR, not intraday. Falls back to the intraday buffer only
-        when the fetcher is unavailable (tests, first-tick startup) so the
-        loop still runs deterministically in those paths.
+        with — daily ATR, not intraday. Fails closed on fetch failure: returns
+        the last known good daily ATR rather than the intraday buffer, since
+        intraday ATR is ~5-10x smaller and would collapse stops to noise.
+
+        The only path that still uses ``bars_fallback`` is the no-fetcher case
+        (tests with no tickers configured) — in production the fetcher is
+        always present, so this branch never runs live.
         """
         today = self._now().date()
         if self._atr_cache_date == today and self._atr_cache_value is not None:
             return self._atr_cache_value
 
+        if self._fetcher is None:
+            # Test/no-ticker bootstrap path only.
+            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+
         spy_daily = None
-        if self._fetcher is not None:
-            try:
-                multi_bars = self._fetcher.fetch()
-                spy_daily = multi_bars.get(self._symbol) if multi_bars else None
-            except Exception as e:
-                logger.warning(f"Daily ATR fetch failed: {e}")
+        fetch_error: str | None = None
+        multi_bars = self._fetch_multi()
+        if multi_bars:
+            spy_daily = multi_bars.get(self._symbol)
+        else:
+            fetch_error = "multi-ticker fetch returned no data"
+
+        def _fail_closed(reason: str) -> float:
+            if self._last_valid_daily_atr is not None:
+                logger.error(
+                    f"Daily ATR fail-closed: {reason}. Using last known good "
+                    f"ATR={self._last_valid_daily_atr:.4f}"
+                )
+                self._alert_atr_fallback(reason, self._last_valid_daily_atr)
+                return self._last_valid_daily_atr
+            logger.error(
+                f"Daily ATR fail-closed: {reason}. No prior ATR cached — "
+                f"returning 0.0 (entries will be blocked)."
+            )
+            self._alert_atr_fallback(reason, 0.0)
+            return 0.0
 
         if spy_daily is None or spy_daily.empty:
-            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+            return _fail_closed(fetch_error or "fetcher returned no SPY data")
 
         settled = spy_daily
         if "timestamp" in settled.columns:
@@ -556,7 +657,7 @@ class LiveTradingLoop:
             settled = settled.loc[ts_dates < today]
 
         if len(settled) < window + 1:
-            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+            return _fail_closed(f"only {len(settled)} settled daily bars (need >{window})")
 
         high = settled["high"]
         low = settled["low"]
@@ -570,11 +671,26 @@ class LiveTradingLoop:
         atr_val = float(atr_series.iloc[-1])
 
         if pd.isna(atr_val) or atr_val <= 0:
-            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+            return _fail_closed(f"computed ATR invalid ({atr_val})")
 
         self._atr_cache_value = atr_val
         self._atr_cache_date = today
+        self._last_valid_daily_atr = atr_val
         return atr_val
+
+    def _alert_atr_fallback(self, reason: str, used_atr: float) -> None:
+        """Alert once per trading day when daily ATR falls back."""
+        today = self._now().date()
+        if self._atr_fallback_alerted_on == today:
+            return
+        self._atr_fallback_alerted_on = today
+        try:
+            self._notifier.send_error(
+                f"Daily ATR fail-closed: {reason}. Using ATR={used_atr:.4f}",
+                context="daily_atr_fallback",
+            )
+        except Exception:
+            logger.exception("Notifier failed while reporting ATR fallback")
 
     def _execute_action(self, action: TradeAction, current_price: float) -> float | None:
         """Submit an order, wait for terminal status, return the fill price.
@@ -643,7 +759,22 @@ class LiveTradingLoop:
                     logger.warning("Close action but no broker position found")
                     return None
                 close_side = "sell" if pos.side == "long" else "buy"
-                close_qty = pos.qty if action.size >= 1.0 else max(1, int(action.size * pos.qty))
+                if action.size >= 1.0:
+                    close_qty = pos.qty
+                else:
+                    # Partial close — must leave at least 1 share on the book,
+                    # otherwise we'd silently flatten and defeat the scale-out.
+                    close_qty = max(1, int(action.size * pos.qty))
+                    if close_qty >= pos.qty:
+                        logger.warning(
+                            f"Skipping partial close: pos.qty={pos.qty} too small "
+                            f"for size={action.size} (would flatten). Mark partial taken."
+                        )
+                        # Advance stop_state so the same partial does not re-fire every bar.
+                        engine_pos = self._engine.position
+                        if engine_pos is not None and engine_pos.stop_state is not None:
+                            engine_pos.stop_state.partial_taken = True
+                        return None
                 order = self._broker.submit_order(
                     side=close_side,
                     qty=close_qty,
