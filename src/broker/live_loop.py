@@ -107,6 +107,8 @@ class LiveTradingLoop:
         self._feature_cols = config.get("model", {}).get("features", [])
         self._signal_cache_score: float | None = None
         self._signal_cache_date: date | None = None
+        self._atr_cache_value: float | None = None
+        self._atr_cache_date: date | None = None
 
         # Rolling intraday bar buffer — avoids re-fetching full lookback each tick.
         # Populated on first tick, then topped up with a short trailing window or
@@ -252,7 +254,7 @@ class LiveTradingLoop:
 
             signal_score = self._compute_signal(bars)
             self._last_signal_score = signal_score
-            atr = self._compute_atr(bars)
+            atr = self._daily_atr(bars_fallback=bars)
 
             news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
@@ -276,7 +278,9 @@ class LiveTradingLoop:
                 if news_blocked and p.action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
                     continue
-                if self._execute_action(p.action, bar.close):
+                fill_price = self._execute_action(p.action, bar.close)
+                if fill_price is not None:
+                    self._adjust_proposal_to_fill(p, fill_price, atr)
                     self._engine.commit(p)
 
             self._state.save_position(self._engine.position)
@@ -326,7 +330,7 @@ class LiveTradingLoop:
 
             signal_score = self._compute_signal(bars)
             self._last_signal_score = signal_score
-            atr = self._compute_atr(bars)
+            atr = self._daily_atr(bars_fallback=bars)
 
             news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
@@ -350,7 +354,9 @@ class LiveTradingLoop:
                 if news_blocked and p.action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
                     continue
-                if self._execute_action(p.action, close_price):
+                fill_price = self._execute_action(p.action, close_price)
+                if fill_price is not None:
+                    self._adjust_proposal_to_fill(p, fill_price, atr)
                     self._engine.commit(p)
 
             self._state.save_position(self._engine.position)
@@ -497,14 +503,64 @@ class LiveTradingLoop:
 
         return sum(tr_values) / len(tr_values) if tr_values else 0.0
 
-    def _execute_action(self, action: TradeAction, current_price: float) -> bool:
-        """Submit an order for the action and wait for terminal status.
+    def _daily_atr(self, bars_fallback=None, window: int = 14) -> float:
+        """Return previous-day daily ATR from the multi-ticker fetcher.
 
-        Returns True only after the broker confirms ``filled``. On reject /
-        cancel / timeout the return is False so the engine does not commit,
-        keeping engine state aligned with the broker. Partial fills that never
-        reach ``filled`` within the timeout also return False — the next tick's
-        reconcile path will catch any orphaned shares.
+        Live stops must be calibrated on the same horizon the model was trained
+        with — daily ATR, not intraday. Falls back to the intraday buffer only
+        when the fetcher is unavailable (tests, first-tick startup) so the
+        loop still runs deterministically in those paths.
+        """
+        today = self._now().date()
+        if self._atr_cache_date == today and self._atr_cache_value is not None:
+            return self._atr_cache_value
+
+        spy_daily = None
+        if self._fetcher is not None:
+            try:
+                multi_bars = self._fetcher.fetch()
+                spy_daily = multi_bars.get(self._symbol) if multi_bars else None
+            except Exception as e:
+                logger.warning(f"Daily ATR fetch failed: {e}")
+
+        if spy_daily is None or spy_daily.empty:
+            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+
+        settled = spy_daily
+        if "timestamp" in settled.columns:
+            ts_dates = pd.to_datetime(settled["timestamp"]).dt.date
+            settled = settled.loc[ts_dates < today]
+
+        if len(settled) < window + 1:
+            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+
+        high = settled["high"]
+        low = settled["low"]
+        close = settled["close"]
+        prev_close = close.shift(1)
+        tr = pd.concat(
+            [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr_series = tr.rolling(window=window, min_periods=window).mean()
+        atr_val = float(atr_series.iloc[-1])
+
+        if pd.isna(atr_val) or atr_val <= 0:
+            return self._compute_atr(bars_fallback) if bars_fallback is not None else 0.0
+
+        self._atr_cache_value = atr_val
+        self._atr_cache_date = today
+        return atr_val
+
+    def _execute_action(self, action: TradeAction, current_price: float) -> float | None:
+        """Submit an order, wait for terminal status, return the fill price.
+
+        Returns the ``filled_avg_price`` only after the broker confirms
+        ``filled``. On reject / cancel / timeout / partial fill the return is
+        ``None`` so the engine does not commit, keeping engine state aligned
+        with the broker. The returned fill price is used by the caller to
+        rebuild the proposal with actual entry/exit prices, so risk manager
+        and trade log reflect executed reality rather than theoretical close.
         """
         try:
             account = self._broker.get_account()
@@ -514,11 +570,11 @@ class LiveTradingLoop:
             if action.action in ("buy", "sell"):
                 if self._paused or self._killed:
                     logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
-                    return False
+                    return None
                 qty = self._size_to_shares(action.size, equity, current_price, buying_power)
                 if qty <= 0:
                     logger.warning(f"Computed qty=0 for action {action}, skipping")
-                    return False
+                    return None
                 order = self._broker.submit_order(
                     side=action.action,
                     qty=qty,
@@ -536,11 +592,11 @@ class LiveTradingLoop:
                             f"Order {final.status}: {action.action} {qty} {self._symbol}",
                             context=f"order_{final.status}",
                         )
-                    return False
+                    return None
                 fill_price = final.filled_avg_price if final.filled_avg_price else current_price
                 self._notifier.send_trade({
                     "side": action.action,
-                    "entry_price": current_price,
+                    "entry_price": fill_price,
                     "size": qty,
                     "reason": action.reason,
                 })
@@ -555,13 +611,13 @@ class LiveTradingLoop:
                         signal_score=self._last_signal_score,
                         reason=action.reason,
                     )
-                return True
+                return fill_price
 
             elif action.action == "close":
                 pos = self._broker.get_position(self._symbol)
                 if pos is None:
                     logger.warning("Close action but no broker position found")
-                    return False
+                    return None
                 close_side = "sell" if pos.side == "long" else "buy"
                 close_qty = pos.qty if action.size >= 1.0 else max(1, int(action.size * pos.qty))
                 order = self._broker.submit_order(
@@ -581,17 +637,17 @@ class LiveTradingLoop:
                             f"Close order {final.status}: {close_side} {close_qty} {self._symbol}",
                             context=f"close_{final.status}",
                         )
-                    return False
+                    return None
                 fill_price = final.filled_avg_price if final.filled_avg_price else current_price
                 pnl_pct = (
-                    (current_price - pos.avg_entry_price) / pos.avg_entry_price
+                    (fill_price - pos.avg_entry_price) / pos.avg_entry_price
                     if pos.side == "long"
-                    else (pos.avg_entry_price - current_price) / pos.avg_entry_price
+                    else (pos.avg_entry_price - fill_price) / pos.avg_entry_price
                 )
                 self._notifier.send_trade({
                     "side": pos.side,
                     "entry_price": pos.avg_entry_price,
-                    "exit_price": current_price,
+                    "exit_price": fill_price,
                     "size": close_qty,
                     "exit_reason": action.reason,
                     "pnl": pnl_pct,
@@ -607,14 +663,64 @@ class LiveTradingLoop:
                         exit_reason=action.reason,
                         pnl_pct=pnl_pct,
                     )
-                return True
+                return fill_price
 
         except Exception as e:
             logger.exception(f"Failed to execute action {action}: {e}")
             self._notifier.send_error(str(e), context=f"execute_{action.action}")
-            return False
+            return None
 
-        return False
+        return None
+
+    def _adjust_proposal_to_fill(self, p: TradeProposal, fill_price: float, atr: float) -> None:
+        """Rewrite proposal price fields using the actual fill price.
+
+        Without this, engine state / risk manager / trade log see the
+        theoretical close used for decision-making, not the price that
+        actually cleared. For entries, the stop state is rebuilt around the
+        fill price so SL/TP/trailing levels are anchored on executed entry.
+        """
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        if p.kind in ("enter_long", "enter_short"):
+            assert p.new_position is not None
+            old = p.new_position
+            stop_state = StopState.from_entry(
+                side=old.side,
+                entry_price=fill_price,
+                atr=atr,
+                atr_stop_loss_mult=self._engine._atr_stop_loss_mult,
+                atr_take_profit_mult=self._engine._atr_take_profit_mult,
+                trailing_stop_pct=self._engine._trailing_stop_pct,
+                partial_profit_pct=self._engine._partial_profit_pct,
+                partial_profit_threshold=self._engine._partial_profit_threshold,
+                time_stop_bars=self._engine._time_stop_bars,
+                entry_bar=old.entry_bar,
+            )
+            p.new_position = Position(
+                side=old.side,
+                entry_price=fill_price,
+                entry_bar=old.entry_bar,
+                entry_time=old.entry_time,
+                size=old.size,
+                stop_state=stop_state,
+            )
+            p.action.price = fill_price
+            return
+
+        if p.kind in ("full_close", "partial_close"):
+            pos = self._engine.position
+            if pos is None:
+                return
+            raw_pnl = (
+                (fill_price - pos.entry_price) / pos.entry_price
+                if pos.side == "long"
+                else (pos.entry_price - fill_price) / pos.entry_price
+            )
+            p.exit_price = fill_price
+            p.raw_pnl = raw_pnl
+            p.action.price = fill_price
 
     def _wait_for_fill(self, order: Order) -> Order:
         """Poll broker until the order reaches a terminal state or timeout.
@@ -661,22 +767,52 @@ class LiveTradingLoop:
         return max(0, int(math.floor(notional / price)))
 
     def _force_close(self, now: datetime) -> None:
-        """Force-close any open position at end of day with proper accounting."""
+        """Force-close any open position at end of day with proper accounting.
+
+        Waits for the broker to confirm the close has filled and verifies the
+        broker reports flat before clearing local state. If the fill never
+        lands, engine state is left untouched so reconcile catches the orphan
+        next tick — clearing state while the broker still holds shares would
+        leave an undetected overnight position.
+        """
         logger.info("EOD force-close triggered")
         pos = self._broker.get_position(self._symbol)
         if pos is None and self._engine.position is None:
             return
 
-        current_price = None
+        exit_price = None
         if pos is not None:
             close_side = "sell" if pos.side == "long" else "buy"
             order = self._broker.submit_order(close_side, pos.qty, self._symbol)
-            current_price = order.filled_avg_price if order.filled_avg_price else pos.avg_entry_price
+            final = self._wait_for_fill(order)
+            if final.status != "filled":
+                logger.error(
+                    f"EOD force-close did not fill: {final.status} "
+                    f"({final.filled_qty}/{pos.qty})"
+                )
+                self._notifier.send_error(
+                    f"EOD close {final.status} ({final.filled_qty}/{pos.qty}) — "
+                    f"position may remain overnight",
+                    context="eod_force_close",
+                )
+                return
+            remaining = self._broker.get_position(self._symbol)
+            if remaining is not None:
+                logger.error(
+                    f"EOD close filled but broker still reports {remaining.qty} shares"
+                )
+                self._notifier.send_error(
+                    f"EOD close filled but broker still shows {remaining.qty} "
+                    f"{self._symbol} — manual intervention required",
+                    context="eod_force_close",
+                )
+                return
+            exit_price = final.filled_avg_price if final.filled_avg_price else pos.avg_entry_price
 
         if self._engine.position is not None:
             epos = self._engine.position
-            exit_price = current_price or epos.entry_price
-            self._engine._close_position(self._bar_count, now, exit_price, "eod_force_close")
+            price = exit_price if exit_price is not None else epos.entry_price
+            self._engine._close_position(self._bar_count, now, price, "eod_force_close")
 
         self._state.save_position(None)
         self._persist_risk_state()
@@ -811,9 +947,31 @@ class LiveTradingLoop:
         self._killed = True
         pos = self._broker.get_position(self._symbol)
         if pos is None:
+            self._engine.position = None
+            self._state.save_position(None)
+            self._notifier.send_error("KILL SWITCH activated (no position)", context="kill_switch")
             return "no position; trading paused"
         close_side = "sell" if pos.side == "long" else "buy"
-        self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        order = self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        final = self._wait_for_fill(order)
+        if final.status != "filled":
+            self._notifier.send_error(
+                f"KILL SWITCH: close {final.status} ({final.filled_qty}/{pos.qty}) — "
+                f"position remains, manual intervention required",
+                context="kill_switch",
+            )
+            return (
+                f"close order {final.status}; trading paused — "
+                f"MANUAL INTERVENTION REQUIRED"
+            )
+        remaining = self._broker.get_position(self._symbol)
+        if remaining is not None:
+            self._notifier.send_error(
+                f"KILL SWITCH: order filled but broker still shows "
+                f"{remaining.qty} {self._symbol}",
+                context="kill_switch",
+            )
+            return f"order filled but broker position persists; MANUAL INTERVENTION REQUIRED"
         self._engine.position = None
         self._state.save_position(None)
         self._notifier.send_error("KILL SWITCH activated", context="kill_switch")
@@ -824,7 +982,23 @@ class LiveTradingLoop:
         if pos is None:
             return "no position to close"
         close_side = "sell" if pos.side == "long" else "buy"
-        self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        order = self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        final = self._wait_for_fill(order)
+        if final.status != "filled":
+            self._notifier.send_error(
+                f"close_position: order {final.status} "
+                f"({final.filled_qty}/{pos.qty})",
+                context="close_position",
+            )
+            return f"close order {final.status}; position not cleared"
+        remaining = self._broker.get_position(self._symbol)
+        if remaining is not None:
+            self._notifier.send_error(
+                f"close_position: order filled but broker still shows "
+                f"{remaining.qty} {self._symbol}",
+                context="close_position",
+            )
+            return f"order filled but broker position persists"
         self._engine.position = None
         self._state.save_position(None)
         return f"closed {pos.qty} {self._symbol}"

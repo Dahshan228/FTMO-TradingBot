@@ -180,7 +180,10 @@ def run_walk_forward(
         test_mask = test_mask & valid_labels
         test_prices = prices.loc[test_mask].reset_index(drop=True)
 
-        signal_series = pd.Series(signals)
+        # Shift signals by one bar: live trades day t using T-1 features. Without
+        # this shift the backtest enters at close[i] using features derived from
+        # close[i], which is lookahead and overstates Sharpe.
+        signal_series = pd.Series(signals).shift(1).fillna(0.0)
 
         # Backtest
         trades = backtest_signals(test_prices, signal_series,
@@ -259,7 +262,8 @@ def run_walk_forward_exec_engine(
         n_rows = min(len(test_ohlc), len(signals))
         test_ohlc = test_ohlc.iloc[:n_rows].reset_index(drop=True)
         test_atr = test_atr.iloc[:n_rows].reset_index(drop=True)
-        signal_series = pd.Series(signals[:n_rows])
+        # Shift to match live T-1 behaviour — see run_walk_forward for rationale.
+        signal_series = pd.Series(signals[:n_rows]).shift(1).fillna(0.0)
 
         result = run_backtest(
             prices=test_ohlc,

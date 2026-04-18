@@ -125,3 +125,78 @@ class TestSizingStats:
 
     def test_load_returns_none_when_missing(self, tmp_path):
         assert load_sizing_stats(tmp_path / "nope.json") is None
+
+
+class TestSignalShiftLookahead:
+    """Backtests must consume T-1 signals to match live behaviour."""
+
+    def _make_panel(self):
+        dates = pd.bdate_range("2006-01-03", "2025-12-31")
+        n = len(dates)
+        rng = np.random.default_rng(0)
+        df = pd.DataFrame({
+            "timestamp": dates,
+            **{f"f{i}": rng.standard_normal(n) for i in range(12)},
+        })
+        labels = pd.Series(rng.choice(["UP", "FLAT", "DOWN"], size=n))
+        prices = pd.Series(100 + np.cumsum(rng.standard_normal(n) * 0.1))
+        return df, labels, prices
+
+    def test_run_walk_forward_shifts_signals(self, monkeypatch):
+        from src.model import train as train_mod
+
+        df, labels, prices = self._make_panel()
+        captured: list[pd.Series] = []
+
+        def fake_backtest(test_prices, signals, **kwargs):
+            captured.append(signals.reset_index(drop=True).copy())
+            return []
+
+        monkeypatch.setattr(train_mod, "backtest_signals", fake_backtest)
+        train_mod.run_walk_forward(df, labels, prices)
+
+        assert captured, "backtest_signals should have been called"
+        for sig in captured:
+            assert sig.iloc[0] == 0.0, "first bar must have no signal (T-1 of nothing)"
+
+    def test_run_walk_forward_exec_engine_shifts_signals(self, monkeypatch):
+        from src.execution.backtest import BacktestResult
+        from src.model import train as train_mod
+
+        df, labels, prices = self._make_panel()
+        ohlc = pd.DataFrame({
+            "timestamp": df["timestamp"],
+            "open": prices, "high": prices + 0.5, "low": prices - 0.5,
+            "close": prices, "volume": [1_000_000] * len(df),
+        })
+        atr_series = pd.Series([1.0] * len(df))
+        config = {
+            "execution": {
+                "kelly_fraction": 0.10, "max_position_pct": 0.10,
+                "atr_stop_loss_mult": 1.5, "atr_take_profit_mult": 3.0,
+                "trailing_stop_pct": 0.015, "partial_profit_pct": 0.50,
+                "partial_profit_threshold": 0.04, "cooldown_bars": 8,
+                "cooldown_minutes": 120, "time_stop_bars": 20,
+            },
+            "model": {"signal_threshold": 0.3},
+            "risk": {
+                "circuit_breaker_count": 3, "circuit_breaker_window_min": 60,
+                "kill_switch_pct": 0.06, "daily_loss_limit_pct": 0.03,
+            },
+        }
+
+        captured: list[pd.Series] = []
+
+        def fake_run_backtest(*, prices, signals, atr, config, **kwargs):
+            captured.append(signals.reset_index(drop=True).copy())
+            return BacktestResult(equity_curve=pd.Series([100_000.0]), trades=[], summary={
+                "total_return": 0.0, "sharpe": 0.0, "max_drawdown": 0.0,
+                "win_rate": 0.0, "profit_factor": 0.0, "num_trades": 0,
+            })
+
+        monkeypatch.setattr(train_mod, "run_backtest", fake_run_backtest)
+        train_mod.run_walk_forward_exec_engine(df, labels, ohlc, atr_series, config)
+
+        assert captured, "run_backtest should have been called"
+        for sig in captured:
+            assert sig.iloc[0] == 0.0, "first bar must have no signal (T-1 of nothing)"

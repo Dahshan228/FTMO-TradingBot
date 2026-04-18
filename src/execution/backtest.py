@@ -27,6 +27,7 @@ def run_backtest(
     win_rate: float = 0.55,
     avg_win: float = 0.02,
     avg_loss: float = 0.015,
+    cost_bps: float = 10.0,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -44,12 +45,18 @@ def run_backtest(
         Starting portfolio value in dollars.
     win_rate, avg_win, avg_loss:
         Kelly sizing parameters forwarded to ExecutionEngine.
+    cost_bps:
+        Round-trip transaction cost in basis points. Applied to every closed
+        trade's raw PnL so promotion-gate metrics reflect executable, not
+        frictionless, performance. 10 bps ≈ 0.10% covers typical
+        spread + commission on SPY.
     """
     engine = ExecutionEngine(config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss)
 
     equity = initial_equity
     equity_values: list[float] = []
     timestamps: list = []
+    cost_fraction = cost_bps / 10_000.0
 
     prices_reset = prices.reset_index(drop=True)
     n_bars = len(prices_reset)
@@ -80,9 +87,14 @@ def run_backtest(
         )
 
         # Process any new trade_log entries (full closes only; partial profits
-        # don't produce a trade_log entry in the current engine implementation)
+        # don't produce a trade_log entry in the current engine implementation).
+        # Each closed trade pays round-trip cost — promotion gate must see
+        # after-cost metrics so kelly sizing and pass/fail reflect reality.
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
+            trade["pnl"] -= cost_fraction
+            trade["gross_pnl"] = trade["pnl"] + cost_fraction
+            trade["cost"] = cost_fraction
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
 
@@ -123,6 +135,9 @@ def run_backtest(
 
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
+            trade["pnl"] -= cost_fraction
+            trade["gross_pnl"] = trade["pnl"] + cost_fraction
+            trade["cost"] = cost_fraction
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
         # Update last bar equity

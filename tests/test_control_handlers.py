@@ -162,6 +162,64 @@ class TestKillSwitch:
         assert loop._paused is True
         assert bus.get(cid).status == "completed"
 
+    def test_kill_switch_does_not_clear_state_on_rejected_order(self, loop_with_bus):
+        """A rejected flatten order must leave engine state intact so reconcile catches it."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        loop, bus, adapter, _ = loop_with_bus
+        loop._fill_timeout_s = 0.1
+        loop._fill_poll_s = 0.01
+        adapter._submit_status = "rejected"
+        adapter._fill_on_get = False
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=470.0, current_price=470.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+        cid = bus.submit("kill_switch")
+        loop._poll_control()
+
+        assert loop._paused is True
+        # Engine state NOT cleared — reconcile must catch the orphan
+        assert loop._engine.position is not None
+        cmd = bus.get(cid)
+        assert cmd.status == "completed"
+        assert "MANUAL INTERVENTION" in cmd.result
+
+    def test_kill_switch_clears_stale_engine_state_when_broker_flat(self, loop_with_bus):
+        """Broker flat but engine has a stale position → clear engine state."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        loop, bus, adapter, _ = loop_with_bus
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+        cid = bus.submit("kill_switch")
+        loop._poll_control()
+
+        assert loop._paused is True
+        assert loop._engine.position is None
+
 
 class TestClosePosition:
     def test_close_when_position_exists(self, loop_with_bus):

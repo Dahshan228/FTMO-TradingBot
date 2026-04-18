@@ -275,6 +275,101 @@ class TestBarBuffer:
         assert loop._bars_buffer["close"].iloc[-1] == 1.5
 
 
+class TestDailyATR:
+    """ATR used for live stops must match training horizon (daily)."""
+
+    def _make_loop(self, config, adapter, fetcher=None):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            multi_ticker_fetcher=fetcher,
+        )
+
+    def _make_daily(self, periods=50, high=405.0, low=395.0, close=400.0, end=None):
+        if end is None:
+            dates = pd.bdate_range("2024-01-02", periods=periods)
+        else:
+            dates = pd.bdate_range(end=end, periods=periods)
+        return pd.DataFrame({
+            "timestamp": dates,
+            "open": [close] * periods,
+            "high": [high] * periods,
+            "low": [low] * periods,
+            "close": [close] * periods,
+            "volume": [100_000_000] * periods,
+        })
+
+    def test_uses_fetcher_daily_bars_not_intraday(self):
+        config = _make_config()
+        intraday = _make_bars(n=100)
+        daily = self._make_daily()
+
+        class FakeFetcher:
+            def fetch(self):
+                return {"SPY": daily}
+
+        loop = self._make_loop(config, MockAdapter(equity=100_000, bars=intraday), fetcher=FakeFetcher())
+
+        # All daily TRs = max(10, |5|, |-5|) = 10 → ATR = 10.
+        assert loop._daily_atr(bars_fallback=intraday) == pytest.approx(10.0, rel=1e-3)
+        # Intraday ATR of random 15m bars should be much smaller.
+        assert loop._compute_atr(intraday) < 5.0
+
+    def test_drops_today_partial_row(self):
+        from unittest.mock import patch as _patch
+
+        config = _make_config()
+        today = datetime(2026, 4, 17, 10, 30)
+        daily = self._make_daily(periods=30, end=today.date())
+        # Corrupt today's row — if it leaks through, ATR would jump.
+        daily.loc[daily.index[-1], "high"] = 500.0
+        daily.loc[daily.index[-1], "low"] = 300.0
+
+        class FakeFetcher:
+            def fetch(self):
+                return {"SPY": daily.copy()}
+
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=FakeFetcher())
+        today_aware = today.replace(tzinfo=loop._tz)
+        with _patch.object(loop, "_now", return_value=today_aware):
+            atr = loop._daily_atr()
+
+        assert atr == pytest.approx(10.0, rel=1e-3)
+
+    def test_cached_per_trading_day(self):
+        config = _make_config()
+        daily = self._make_daily()
+        call_counter = {"n": 0}
+
+        class FakeFetcher:
+            def fetch(self):
+                call_counter["n"] += 1
+                return {"SPY": daily}
+
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=FakeFetcher())
+        loop._daily_atr()
+        loop._daily_atr()
+        loop._daily_atr()
+        assert call_counter["n"] == 1
+
+    def test_falls_back_to_intraday_without_fetcher(self):
+        config = _make_config()
+        config["data"]["tickers"] = []
+        intraday = _make_bars(n=100)
+        loop = self._make_loop(config, MockAdapter(equity=100_000, bars=intraday))
+
+        assert loop._fetcher is None
+        assert loop._daily_atr(bars_fallback=intraday) == pytest.approx(loop._compute_atr(intraday))
+
+
 class TestFillAwareCommit:
     """_execute_action must only return True after fill is confirmed."""
 
@@ -300,7 +395,7 @@ class TestFillAwareCommit:
         loop = self._make_loop(config, adapter)
 
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
-        assert loop._execute_action(action, 470.0) is True
+        assert loop._execute_action(action, 470.0) == pytest.approx(470.0)
         assert len(adapter.order_history) == 1
 
     def test_polls_until_fill_after_pending_submit(self):
@@ -319,7 +414,7 @@ class TestFillAwareCommit:
         loop = self._make_loop(config, adapter)
 
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
-        assert loop._execute_action(action, 470.0) is True
+        assert loop._execute_action(action, 470.0) == pytest.approx(470.0)
 
     def test_rejects_commit_on_rejected_order(self):
         from src.execution.engine import TradeAction
@@ -336,10 +431,10 @@ class TestFillAwareCommit:
         loop = self._make_loop(config, adapter)
 
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
-        assert loop._execute_action(action, 470.0) is False
+        assert loop._execute_action(action, 470.0) is None
 
     def test_rejects_commit_on_timeout(self):
-        """Order never reaches terminal → return False, do not commit."""
+        """Order never reaches terminal → return None, do not commit."""
         from src.execution.engine import TradeAction
 
         config = _make_config()
@@ -354,7 +449,224 @@ class TestFillAwareCommit:
         loop = self._make_loop(config, adapter)
 
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
-        assert loop._execute_action(action, 470.0) is False
+        assert loop._execute_action(action, 470.0) is None
+
+    def test_returns_fill_price_for_slipped_entry(self):
+        """Fill price differs from expected close — return price must reflect broker fill."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=470.15)
+        loop = self._make_loop(config, adapter)
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.00)
+        result = loop._execute_action(action, 470.00)
+        assert result == pytest.approx(470.15)
+
+
+class TestAdjustProposalToFill:
+    """Engine state / risk manager must see fill price, not expected close."""
+
+    def _make_loop(self, config, adapter):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_entry_anchored_on_fill_price(self):
+        from src.execution.engine import Position, TradeAction, TradeProposal
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=471.50)
+        loop = self._make_loop(config, adapter)
+
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        new_pos = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+        prop = TradeProposal(
+            action=TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0),
+            kind="enter_long",
+            new_position=new_pos,
+        )
+
+        loop._adjust_proposal_to_fill(prop, fill_price=471.50, atr=2.0)
+
+        assert prop.new_position.entry_price == pytest.approx(471.50)
+        # Stop levels must be anchored to fill price, not original 470.0
+        assert prop.new_position.stop_state.stop_loss_price == pytest.approx(471.50 - 1.5 * 2.0)
+        assert prop.new_position.stop_state.take_profit_price == pytest.approx(471.50 + 3.0 * 2.0)
+        assert prop.action.price == pytest.approx(471.50)
+
+    def test_exit_raw_pnl_uses_fill_price(self):
+        from src.execution.engine import Position, TradeAction, TradeProposal
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000)
+        loop = self._make_loop(config, adapter)
+
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+        prop = TradeProposal(
+            action=TradeAction(action="close", size=1.0, reason="take_profit", price=476.0),
+            kind="full_close",
+            exit_price=476.0,
+            exit_reason="take_profit",
+            exit_bar=5,
+            exit_time=datetime(2026, 4, 16, 11, 30),
+            raw_pnl=(476.0 - 470.0) / 470.0,  # theoretical trigger
+            close_equity_frac=0.08,
+        )
+
+        # Actual fill lands below the theoretical TP due to slippage.
+        loop._adjust_proposal_to_fill(prop, fill_price=475.20, atr=2.0)
+
+        expected_pnl = (475.20 - 470.0) / 470.0
+        assert prop.raw_pnl == pytest.approx(expected_pnl)
+        assert prop.exit_price == pytest.approx(475.20)
+
+    def test_risk_manager_sees_fill_pnl_after_commit(self):
+        """Full pipeline: commit + fill slippage → risk manager daily PnL reflects fill."""
+        from src.execution.engine import Position, TradeAction, TradeProposal
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000)
+        loop = self._make_loop(config, adapter)
+
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+        prop = TradeProposal(
+            action=TradeAction(action="close", size=1.0, reason="take_profit", price=476.0),
+            kind="full_close",
+            exit_price=476.0,  # theoretical
+            exit_reason="take_profit",
+            exit_bar=5,
+            exit_time=datetime(2026, 4, 16, 11, 30),
+            raw_pnl=(476.0 - 470.0) / 470.0,
+            close_equity_frac=0.08,
+        )
+
+        loop._adjust_proposal_to_fill(prop, fill_price=475.20, atr=2.0)
+        loop._engine.commit(prop)
+
+        # RiskManager tracks account-weighted PnL built from fill, not theoretical.
+        expected_daily = ((475.20 - 470.0) / 470.0) * 0.08
+        assert loop._engine._risk_manager._daily_pnl == pytest.approx(expected_daily)
+
+
+class TestForceCloseFillWait:
+    """EOD force-close must wait for fill and verify flat before clearing state."""
+
+    def _make_loop(self, config, adapter):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def _seed_position(self, loop, adapter):
+        from src.broker.adapter import BrokerPosition
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=470.0, current_price=470.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+    def test_force_close_clears_state_on_fill(self):
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=471.0)
+        loop = self._make_loop(config, adapter)
+        self._seed_position(loop, adapter)
+
+        loop._force_close(datetime(2026, 4, 16, 15, 55))
+
+        assert loop._engine.position is None
+        assert any(o.side == "sell" for o in adapter.order_history)
+
+    def test_force_close_preserves_state_on_rejected_order(self):
+        config = _make_config()
+        config["live"]["order_fill_timeout_s"] = 0.1
+        config["live"]["order_poll_interval_s"] = 0.01
+        adapter = MockAdapter(
+            equity=100_000, fill_price=471.0,
+            submit_status="rejected", fill_on_get=False,
+        )
+        loop = self._make_loop(config, adapter)
+        self._seed_position(loop, adapter)
+
+        loop._force_close(datetime(2026, 4, 16, 15, 55))
+
+        # Engine state MUST remain — reconcile catches orphan next tick
+        assert loop._engine.position is not None
+
+    def test_force_close_preserves_state_on_timeout(self):
+        config = _make_config()
+        config["live"]["order_fill_timeout_s"] = 0.1
+        config["live"]["order_poll_interval_s"] = 0.01
+        adapter = MockAdapter(
+            equity=100_000, fill_price=471.0,
+            submit_status="accepted", fill_on_get=False,
+        )
+        loop = self._make_loop(config, adapter)
+        self._seed_position(loop, adapter)
+
+        loop._force_close(datetime(2026, 4, 16, 15, 55))
+
+        assert loop._engine.position is not None
 
 
 class TestStreamHandler:
@@ -533,7 +845,7 @@ class TestNewsGateAllowsExits:
         ])
 
         loop = self._make_loop(config, engine_mock, news_enabled=True)
-        loop._execute_action = MagicMock(return_value=True)
+        loop._execute_action = MagicMock(return_value=469.5)
 
         with patch.object(loop._news_gate, "should_block", return_value=(True, "NFP")):
             bar = StreamBar(

@@ -135,3 +135,31 @@ def test_summary_has_required_keys():
     result = run_backtest(prices, signals, atr, _make_config())
     required = {"total_return", "sharpe", "max_drawdown", "win_rate", "profit_factor", "num_trades"}
     assert required.issubset(result.summary.keys())
+
+
+def test_costs_reduce_trade_pnl():
+    """Each closed trade pays cost_bps — promotion gate must see after-cost metrics."""
+    prices, signals, atr = _trending_up_data()
+    free = run_backtest(prices, signals, atr, _make_config(), cost_bps=0.0)
+    costed = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0)
+
+    assert len(free.trades) == len(costed.trades)
+    assert len(costed.trades) > 0
+
+    cost_fraction = 10.0 / 10_000.0
+    for f, c in zip(free.trades, costed.trades):
+        assert c["pnl"] == pytest.approx(f["pnl"] - cost_fraction)
+        assert c["gross_pnl"] == pytest.approx(f["pnl"])
+        assert c["cost"] == pytest.approx(cost_fraction)
+
+    # Net return after costs must be strictly less than frictionless return.
+    assert costed.summary["total_return"] < free.summary["total_return"]
+
+
+def test_default_cost_bps_is_applied():
+    """Default cost_bps (10) is applied when caller omits the parameter."""
+    prices, signals, atr = _trending_up_data()
+    result = run_backtest(prices, signals, atr, _make_config())
+    assert len(result.trades) > 0
+    for t in result.trades:
+        assert t["cost"] == pytest.approx(10.0 / 10_000.0)
