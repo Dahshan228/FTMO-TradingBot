@@ -19,6 +19,7 @@ from src.broker.calendar_updater import CalendarUpdater
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
+from src.broker.market_calendar import effective_close, is_trading_day
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.order_stream import OrderEvent, OrderEventStore, OrderStream
@@ -30,12 +31,20 @@ logger = logging.getLogger(__name__)
 
 
 def is_market_open(dt: datetime, market_open: str, market_close: str) -> bool:
-    """Check if the given datetime falls within market hours on a weekday."""
-    if dt.weekday() >= 5:
+    """Check if ``dt`` falls within a real NYSE session.
+
+    Rejects weekends, full-day holidays, and applies the 13:00 ET early-close
+    bell on half-days. A pure weekday-plus-HH:MM check would keep the loop
+    running past the bell on half-days (carrying risk overnight) and run
+    scheduled jobs on holidays (acting on stale data).
+    """
+    if not is_trading_day(dt.date()):
         return False
 
+    close_str = effective_close(dt.date(), market_close)
+
     open_h, open_m = map(int, market_open.split(":"))
-    close_h, close_m = map(int, market_close.split(":"))
+    close_h, close_m = map(int, close_str.split(":"))
 
     open_minutes = open_h * 60 + open_m
     close_minutes = close_h * 60 + close_m
@@ -152,6 +161,12 @@ class LiveTradingLoop:
         # keep the original Kelly fraction, inflating risk manager P&L math.
         self._last_fill_qty: int | None = None
         self._last_fill_equity: float | None = None
+
+        # Set by _handle_close_partial_fill when a close order partially filled
+        # and the broker still holds residual shares. _adjust_proposal_to_fill
+        # reads this to demote a full_close proposal to a partial_close so
+        # engine.commit doesn't nil out a position the broker still holds.
+        self._pending_close_fill_fraction: float | None = None
 
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
@@ -279,7 +294,10 @@ class LiveTradingLoop:
             if not is_market_open(now, self._market_open, self._market_close):
                 return
 
-            close_h, close_m = map(int, self._market_close.split(":"))
+            # Half-days close at 13:00 ET; using self._market_close here would
+            # leave EOD force-close dormant past the bell.
+            close_str = effective_close(now.date(), self._market_close)
+            close_h, close_m = map(int, close_str.split(":"))
             minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
             bar_interval = self._config["live"].get("bar_interval_minutes", 15)
             if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
@@ -361,7 +379,8 @@ class LiveTradingLoop:
             if not is_market_open(now, self._market_open, self._market_close):
                 return
 
-            close_h, close_m = map(int, self._market_close.split(":"))
+            close_str = effective_close(now.date(), self._market_close)
+            close_h, close_m = map(int, close_str.split(":"))
             minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
             bar_interval = self._config["live"].get("bar_interval_minutes", 15)
             if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
@@ -799,6 +818,11 @@ class LiveTradingLoop:
                         f"Order {order.id} not filled ({final.status}, "
                         f"{final.filled_qty}/{qty}) — skipping commit"
                     )
+                    if (final.filled_qty or 0) > 0:
+                        # Residual shares landed on the broker before cancel/reject.
+                        # Flatten them so engine and broker stay in sync — otherwise
+                        # the orphan sits unwatched (no stops, no MTM, no kill switch).
+                        self._flatten_entry_partial(action.action, int(final.filled_qty))
                     if final.status in ("rejected", "canceled", "expired"):
                         self._notifier.send_error(
                             f"Order {final.status}: {action.action} {qty} {self._symbol}",
@@ -834,16 +858,23 @@ class LiveTradingLoop:
                 if pos is None:
                     logger.warning("Close action but no broker position found")
                     return None
-                close_side = "sell" if pos.side == "long" else "buy"
+                # Snapshot qty / side / avg_entry_price before submit: some
+                # adapters mutate the BrokerPosition instance in place when the
+                # order fills, so reading pos.qty after submit would return the
+                # post-fill qty — breaking the partial-close retry math.
+                pos_qty_at_submit = pos.qty
+                pos_side_at_submit = pos.side
+                pos_entry_at_submit = pos.avg_entry_price
+                close_side = "sell" if pos_side_at_submit == "long" else "buy"
                 if action.size >= 1.0:
-                    close_qty = pos.qty
+                    close_qty = pos_qty_at_submit
                 else:
                     # Partial close — must leave at least 1 share on the book,
                     # otherwise we'd silently flatten and defeat the scale-out.
-                    close_qty = max(1, int(action.size * pos.qty))
-                    if close_qty >= pos.qty:
+                    close_qty = max(1, int(action.size * pos_qty_at_submit))
+                    if close_qty >= pos_qty_at_submit:
                         logger.warning(
-                            f"Skipping partial close: pos.qty={pos.qty} too small "
+                            f"Skipping partial close: pos.qty={pos_qty_at_submit} too small "
                             f"for size={action.size} (would flatten). Mark partial taken."
                         )
                         # Advance stop_state so the same partial does not re-fire every bar.
@@ -863,6 +894,21 @@ class LiveTradingLoop:
                         f"Close order {order.id} not filled ({final.status}, "
                         f"{final.filled_qty}/{close_qty}) — skipping commit"
                     )
+                    if (final.filled_qty or 0) > 0:
+                        # Partial close: broker position shrank, engine still thinks
+                        # it holds the full size. Retry the residual; if the retry
+                        # also fails, resize engine down to match the broker so the
+                        # leftover shares remain watched by stops and MTM.
+                        return self._handle_close_partial_fill(
+                            action=action,
+                            close_side=close_side,
+                            initial_fill_qty=int(final.filled_qty),
+                            initial_fill_price=final.filled_avg_price,
+                            pos_qty_before=pos_qty_at_submit,
+                            pos_avg_entry_price=pos_entry_at_submit,
+                            pos_side=pos_side_at_submit,
+                            current_price=current_price,
+                        )
                     if final.status in ("rejected", "canceled", "expired"):
                         self._notifier.send_error(
                             f"Close order {final.status}: {close_side} {close_qty} {self._symbol}",
@@ -963,6 +1009,17 @@ class LiveTradingLoop:
             p.exit_price = fill_price
             p.raw_pnl = raw_pnl
             p.action.price = fill_price
+
+            # Broker partially filled a close → demote full_close to partial_close
+            # so engine retains the residual shares that are still on the book.
+            pending = self._pending_close_fill_fraction
+            self._pending_close_fill_fraction = None
+            if pending is not None and pending < 1.0 and p.kind == "full_close":
+                p.kind = "partial_close"
+                p.partial_fraction = pending
+                p.close_equity_frac = pending * pos.size
+                p.exit_reason = p.exit_reason or "partial_fill_residual"
+                p.new_stop_state = pos.stop_state
 
     def _update_unrealized_pnl(self, current_price: float) -> None:
         """Push current unrealized P&L into the risk manager for MTM gating.
@@ -1088,8 +1145,13 @@ class LiveTradingLoop:
         The timeout path cancels pending orders, but a race remains: Alpaca
         could fill just before the cancel request lands. If engine believes
         it's flat while the broker holds shares, a fresh Kelly entry would
-        stack exposure on top of the orphan. Abort the entry and alert so an
-        operator can reconcile manually.
+        stack exposure on top of the orphan.
+
+        Orphan handling: engine-flat but broker-long (or short) → submit an
+        immediate flattening order so the next entry proceeds against a clean
+        book. Side mismatch (engine-long, broker-short or vice versa) is still
+        aborted; that implies a deeper state desync that warrants operator
+        review before any automated action.
 
         Returns True when it is safe to submit the entry, False otherwise.
         """
@@ -1108,15 +1170,28 @@ class LiveTradingLoop:
             return True
 
         if engine_pos is None:
-            logger.error(
-                f"Orphan broker position detected: {broker_pos.side} {broker_pos.qty} "
-                f"{self._symbol} — engine is flat. Skipping entry."
-            )
-            self._notifier.send_error(
-                f"Orphan broker position ({broker_pos.side} {broker_pos.qty} "
-                f"{self._symbol}) — entry skipped; run reconcile",
-                context="orphan_position",
-            )
+            flattened = self._auto_flatten_orphan(broker_pos)
+            if flattened:
+                logger.warning(
+                    f"Orphan broker position flattened automatically: "
+                    f"{broker_pos.side} {broker_pos.qty} {self._symbol}. "
+                    "Entry skipped for this bar — re-evaluates next tick."
+                )
+                self._notifier.send_error(
+                    f"Orphan broker position auto-flattened "
+                    f"({broker_pos.side} {broker_pos.qty} {self._symbol}). "
+                    "Entry skipped this bar.",
+                    context="orphan_position_flattened",
+                )
+            else:
+                self._notifier.send_error(
+                    f"Orphan broker position ({broker_pos.side} {broker_pos.qty} "
+                    f"{self._symbol}) — auto-flatten failed; manual reconcile required",
+                    context="orphan_position",
+                )
+            # Always skip the entry on this bar — orphan handling must not
+            # stack with a fresh Kelly entry in the same tick. Next bar,
+            # broker should report flat and we proceed normally.
             return False
 
         if broker_pos.side != engine_pos.side:
@@ -1131,6 +1206,30 @@ class LiveTradingLoop:
             )
             return False
 
+        return True
+
+    def _auto_flatten_orphan(self, broker_pos) -> bool:
+        """Close an orphan broker position (engine is flat, broker is not).
+
+        Returns True on a clean full fill, False otherwise. Non-fills are
+        escalated via the caller's alert path; we do not retry here — the
+        next tick's reconcile will re-attempt or downgrade to a manual flag.
+        """
+        close_side = "sell" if broker_pos.side == "long" else "buy"
+        try:
+            order = self._broker.submit_order(
+                side=close_side, qty=broker_pos.qty, symbol=self._symbol
+            )
+        except Exception as exc:
+            logger.exception(f"Auto-flatten submit failed: {exc}")
+            return False
+        final = self._wait_for_fill(order)
+        if final.status != "filled":
+            logger.error(
+                f"Auto-flatten did not fully fill ({final.status}, "
+                f"{final.filled_qty}/{broker_pos.qty})"
+            )
+            return False
         return True
 
     def _wait_for_fill(self, order: Order) -> Order:
@@ -1181,6 +1280,134 @@ class LiveTradingLoop:
                 logger.warning(f"post-cancel get_order({current.id}) failed: {e}")
                 break
         return current
+
+    def _flatten_entry_partial(self, entry_side: str, filled_qty: int) -> None:
+        """Flatten a residual position left behind by a partially filled entry.
+
+        Why: an entry that times out / cancels with filled_qty > 0 leaves shares
+        on the broker that the engine never committed — no stops, no MTM, no
+        kill-switch coverage. We submit a counter-order to flatten them so the
+        engine-flat invariant holds. If the counter-order itself can't fully
+        fill, we escalate loudly: operator must intervene.
+        """
+        counter_side = "sell" if entry_side == "buy" else "buy"
+        logger.warning(
+            f"Flattening entry partial fill: {counter_side} {filled_qty} {self._symbol}"
+        )
+        try:
+            counter = self._broker.submit_order(
+                side=counter_side, qty=filled_qty, symbol=self._symbol
+            )
+        except Exception as exc:
+            logger.exception(f"Partial-fill flatten submit failed: {exc}")
+            self._notifier.send_error(
+                f"CRITICAL: partial-fill flatten crashed ({exc}). "
+                f"{filled_qty} {self._symbol} shares may remain on broker — manual intervention required.",
+                context="partial_fill_stuck",
+            )
+            return
+        counter_final = self._wait_for_fill(counter)
+        if counter_final.status != "filled":
+            stuck = filled_qty - int(counter_final.filled_qty or 0)
+            self._notifier.send_error(
+                f"CRITICAL: partial-fill flatten incomplete — {stuck} {self._symbol} "
+                f"shares still on broker (counter status={counter_final.status}). "
+                "Manual reconcile required.",
+                context="partial_fill_stuck",
+            )
+
+    def _handle_close_partial_fill(
+        self,
+        *,
+        action: TradeAction,
+        close_side: str,
+        initial_fill_qty: int,
+        initial_fill_price: float | None,
+        pos_qty_before: int,
+        pos_avg_entry_price: float,
+        pos_side: str,
+        current_price: float,
+    ) -> float | None:
+        """Reconcile a partially filled close so engine size matches broker.
+
+        Strategy: retry the close once for the remaining broker qty. If the
+        retry fully fills, combine into one execution; if the retry also fails,
+        commit a partial close to the engine so pos.size tracks the leftover
+        shares that are still on the book. Alert on anything non-clean.
+        """
+        self._notifier.send_error(
+            f"Close partial fill: {close_side} {initial_fill_qty}/{pos_qty_before} "
+            f"{self._symbol} — retrying residual",
+            context="close_partial_fill",
+        )
+        residual_qty = pos_qty_before - initial_fill_qty
+        total_filled_qty = initial_fill_qty
+        total_fill_notional = (initial_fill_price or current_price) * initial_fill_qty
+
+        if residual_qty > 0:
+            try:
+                retry = self._broker.submit_order(
+                    side=close_side, qty=residual_qty, symbol=self._symbol
+                )
+                retry_final = self._wait_for_fill(retry)
+            except Exception as exc:
+                logger.exception(f"Close retry submit failed: {exc}")
+                retry_final = None
+
+            if retry_final is not None and (retry_final.filled_qty or 0) > 0:
+                retry_fill_price = retry_final.filled_avg_price or current_price
+                total_filled_qty += int(retry_final.filled_qty)
+                total_fill_notional += retry_fill_price * int(retry_final.filled_qty)
+
+            if retry_final is None or retry_final.status != "filled":
+                still_stuck = pos_qty_before - total_filled_qty
+                self._notifier.send_error(
+                    f"CRITICAL: close retry incomplete — {still_stuck} {self._symbol} "
+                    f"shares still on broker after partial + retry. Engine resized to "
+                    f"match; next bar should reconcile.",
+                    context="close_partial_stuck",
+                )
+
+        if total_filled_qty <= 0:
+            return None
+
+        avg_fill_price = total_fill_notional / total_filled_qty
+        # Stash the filled fraction of the original position so
+        # _adjust_proposal_to_fill can demote a full_close proposal to a
+        # partial_close when the broker only closed part of the position.
+        # Without this, engine.commit(full_close) would clear position=None
+        # even though residual shares remain on the broker.
+        filled_fraction_of_position = total_filled_qty / pos_qty_before
+        filled_fraction_of_position = max(0.0, min(1.0, filled_fraction_of_position))
+        self._pending_close_fill_fraction = filled_fraction_of_position
+        if filled_fraction_of_position < 1.0:
+            action.size = filled_fraction_of_position
+
+        pnl_pct = (
+            (avg_fill_price - pos_avg_entry_price) / pos_avg_entry_price
+            if pos_side == "long"
+            else (pos_avg_entry_price - avg_fill_price) / pos_avg_entry_price
+        )
+        self._notifier.send_trade({
+            "side": pos_side,
+            "entry_price": pos_avg_entry_price,
+            "exit_price": avg_fill_price,
+            "size": total_filled_qty,
+            "exit_reason": action.reason,
+            "pnl": pnl_pct,
+        })
+        if self._metrics is not None:
+            self._metrics.record_exit(
+                timestamp=self._now(),
+                symbol=self._symbol,
+                side=close_side,
+                expected_price=current_price,
+                fill_price=avg_fill_price,
+                qty=total_filled_qty,
+                exit_reason=action.reason,
+                pnl_pct=pnl_pct,
+            )
+        return avg_fill_price
 
     def _size_to_shares(
         self,

@@ -100,6 +100,58 @@ class TestIsMarketOpen:
         dt = datetime(2026, 4, 18, 11, 0)
         assert is_market_open(dt, "09:30", "16:00") is False
 
+    def test_closed_on_nyse_holiday(self):
+        # 2026-01-01 is New Year's Day (Thursday) — full-day closure.
+        dt = datetime(2026, 1, 1, 11, 0)
+        assert is_market_open(dt, "09:30", "16:00") is False
+
+    def test_closed_on_good_friday(self):
+        # 2026-04-03 is Good Friday.
+        dt = datetime(2026, 4, 3, 11, 0)
+        assert is_market_open(dt, "09:30", "16:00") is False
+
+    def test_open_during_half_day_morning(self):
+        # 2026-11-27 (day after Thanksgiving) — half-day, bell at 13:00.
+        dt = datetime(2026, 11, 27, 11, 0)
+        assert is_market_open(dt, "09:30", "16:00") is True
+
+    def test_closed_after_half_day_bell(self):
+        # 2026-11-27 at 13:30 — already past the 13:00 early close.
+        dt = datetime(2026, 11, 27, 13, 30)
+        assert is_market_open(dt, "09:30", "16:00") is False
+
+    def test_closed_right_at_half_day_bell(self):
+        dt = datetime(2026, 11, 27, 13, 0)
+        assert is_market_open(dt, "09:30", "16:00") is False
+
+
+class TestMarketCalendarHelpers:
+    """effective_close drives EOD force-close timing — half-days must return 13:00."""
+
+    def test_regular_day_returns_default(self):
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import effective_close
+
+        assert effective_close(date_t(2026, 4, 15), "16:00") == "16:00"
+
+    def test_half_day_returns_early_bell(self):
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import effective_close
+
+        assert effective_close(date_t(2026, 11, 27), "16:00") == "13:00"
+        assert effective_close(date_t(2026, 12, 24), "16:00") == "13:00"
+
+    def test_is_trading_day_rejects_holiday(self):
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import is_trading_day
+
+        assert is_trading_day(date_t(2026, 4, 3)) is False  # Good Friday
+        assert is_trading_day(date_t(2026, 12, 25)) is False  # Christmas
+        assert is_trading_day(date_t(2026, 4, 15)) is True
+
 
 class TestLiveTradingLoopActions:
     def test_converts_trade_action_to_order(self):
@@ -747,8 +799,8 @@ class TestFillAwareCommit:
         assert len(adapter.order_history) == 0
         assert loop._engine.position is not None
 
-    def test_reconcile_before_entry_blocks_orphan(self):
-        """Broker has a position engine doesn't know about → entry aborted."""
+    def test_reconcile_before_entry_auto_flattens_orphan(self):
+        """Broker has a position engine doesn't know about → auto-flatten, skip entry."""
         from src.execution.engine import TradeAction
 
         config = _make_config()
@@ -766,12 +818,279 @@ class TestFillAwareCommit:
 
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
         result = loop._execute_action(action, 470.0)
+        # Entry still skipped this bar — auto-flatten never stacks with a
+        # fresh Kelly entry on the same tick.
         assert result is None
-        # No new order was submitted — only the pre-existing position remains.
-        assert len(adapter.order_history) == 0
-        assert loop._notifier.send_error.called
+        # Exactly one order: the flattening sell. No fresh buy.
+        assert len(adapter.order_history) == 1
+        assert adapter.order_history[0].side == "sell"
+        assert adapter.order_history[0].qty == 10
+        # Broker now flat — next tick can enter cleanly.
+        assert adapter.get_position("SPY") is None
+        # Alert fired with the auto-flatten context.
         ctx = loop._notifier.send_error.call_args.kwargs.get("context", "")
-        assert "orphan" in ctx or "reconcile" in ctx
+        assert "orphan_position_flattened" in ctx
+
+    def test_reconcile_before_entry_side_mismatch_still_aborts(self):
+        """Side mismatch → abort (no automated flatten)."""
+        from src.broker.adapter import BrokerPosition
+        from src.execution.engine import Position, TradeAction
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="short",
+            avg_entry_price=468.0, current_price=470.0, unrealized_pnl=-20.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=470.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+        loop._notifier.send_error = MagicMock()
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        result = loop._execute_action(action, 470.0)
+        assert result is None
+        # No order — side mismatch must NOT auto-act.
+        assert len(adapter.order_history) == 0
+        ctx = loop._notifier.send_error.call_args.kwargs.get("context", "")
+        assert "side_mismatch" in ctx
+
+
+class _PartialFillAdapter(MockAdapter):
+    """MockAdapter that yields a partial fill on the first order, then behaves
+    normally for subsequent orders (retry/counter-order paths). Lets us cover
+    both entry-partial and close-partial code paths deterministically."""
+
+    def __init__(self, *args, partial_fill_qty: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._partial_fill_qty = partial_fill_qty
+        self._orders_seen = 0
+
+    def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+        self._orders_seen += 1
+        if self._orders_seen == 1:
+            from uuid import uuid4
+            from src.broker.adapter import Order
+            order = Order(
+                id=str(uuid4()),
+                symbol=symbol,
+                side=side,
+                qty=qty,
+                filled_qty=self._partial_fill_qty,
+                status="partially_filled",
+                filled_avg_price=self.fill_price,
+            )
+            self.order_history.append(order)
+            # Apply the partial fill to the broker position so subsequent
+            # get_position reflects residual.
+            self._update_position(symbol, side, self._partial_fill_qty, self.fill_price)
+            return order
+        return super().submit_order(side, qty, symbol, order_type, time_in_force)
+
+    def get_order(self, order_id):
+        for o in self.order_history:
+            if o.id == order_id:
+                # The first (partial) order never progresses further — wait_for_fill
+                # will time out and cancel it. Subsequent orders behave normally.
+                if o.status == "partially_filled":
+                    return o
+                return super().get_order(order_id)
+        raise KeyError(order_id)
+
+    def cancel_order(self, order_id):
+        for o in self.order_history:
+            if o.id == order_id and o.status == "partially_filled":
+                # Cancel leaves the partial fill intact on the position.
+                o.status = "canceled"
+                return
+        super().cancel_order(order_id)
+
+
+class TestPartialFillHandling:
+    """Partial fills must not leave orphan shares on the broker unwatched."""
+
+    def _make_loop(self, config, adapter, engine=None):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=engine or ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_entry_partial_triggers_counter_flatten(self):
+        """Partial entry leaves filled_qty on broker → counter-order flattens it."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.01
+        adapter = _PartialFillAdapter(equity=100_000, fill_price=470.0, partial_fill_qty=5)
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        result = loop._execute_action(action, 470.0)
+
+        # Engine never commits a partial entry.
+        assert result is None
+        # Two orders: the partial buy, then a counter sell to flatten.
+        assert len(adapter.order_history) == 2
+        assert adapter.order_history[0].side == "buy"
+        assert adapter.order_history[1].side == "sell"
+        assert adapter.order_history[1].qty == 5
+        # Broker flat after flatten.
+        assert adapter.get_position("SPY") is None
+
+    def test_entry_partial_flatten_failure_escalates(self):
+        """If the counter-order itself can't fully fill, raise a hard alert."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.01
+
+        class BrokenFlattenAdapter(_PartialFillAdapter):
+            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+                if self._orders_seen >= 1:
+                    # Counter-order also fails — simulate broker rejecting it.
+                    from uuid import uuid4
+                    from src.broker.adapter import Order
+                    self._orders_seen += 1
+                    order = Order(
+                        id=str(uuid4()), symbol=symbol, side=side,
+                        qty=qty, filled_qty=0, status="rejected",
+                    )
+                    self.order_history.append(order)
+                    return order
+                return super().submit_order(side, qty, symbol, order_type, time_in_force)
+
+        adapter = BrokenFlattenAdapter(equity=100_000, fill_price=470.0, partial_fill_qty=5)
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        loop._execute_action(action, 470.0)
+
+        contexts = [c.kwargs.get("context", "") for c in loop._notifier.send_error.call_args_list]
+        assert any("partial_fill_stuck" in c for c in contexts)
+
+    def test_close_partial_retry_completes(self):
+        """Close partial fill → retry completes the close, engine fully closes."""
+        from src.broker.adapter import BrokerPosition
+        from src.execution.engine import Position, TradeAction
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.01
+        adapter = _PartialFillAdapter(equity=100_000, fill_price=475.0, partial_fill_qty=7)
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=20, side="long",
+            avg_entry_price=470.0, current_price=475.0, unrealized_pnl=100.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=470.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+
+        action = TradeAction(action="close", size=1.0, reason="signal_reversal", price=475.0)
+        fill_price = loop._execute_action(action, 475.0)
+
+        assert fill_price is not None
+        # Partial 7 + retry 13 = fully closed broker position.
+        assert adapter.get_position("SPY") is None
+        # Full-fill fraction stashed as 1.0 so proposal stays full_close.
+        assert loop._pending_close_fill_fraction == pytest.approx(1.0)
+
+    def test_close_partial_retry_failure_demotes_to_partial(self):
+        """If retry fails too, engine should be demoted to a partial close
+        sized to the shares that actually cleared — not a phantom full close."""
+        from src.broker.adapter import BrokerPosition
+        from src.execution.engine import Position, TradeAction, TradeProposal
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.01
+
+        class CloseThenRejectAdapter(_PartialFillAdapter):
+            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+                if self._orders_seen >= 1:
+                    from uuid import uuid4
+                    from src.broker.adapter import Order
+                    self._orders_seen += 1
+                    order = Order(
+                        id=str(uuid4()), symbol=symbol, side=side,
+                        qty=qty, filled_qty=0, status="rejected",
+                    )
+                    self.order_history.append(order)
+                    return order
+                return super().submit_order(side, qty, symbol, order_type, time_in_force)
+
+        adapter = CloseThenRejectAdapter(equity=100_000, fill_price=475.0, partial_fill_qty=8)
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=20, side="long",
+            avg_entry_price=470.0, current_price=475.0, unrealized_pnl=100.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+        pos = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=470.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+        loop._engine.position = pos
+
+        action = TradeAction(action="close", size=1.0, reason="stop_loss", price=475.0)
+        # Simulate the full flow: build a full_close proposal, _execute_action,
+        # then _adjust_proposal_to_fill should demote to partial_close.
+        proposal = TradeProposal(
+            action=action, kind="full_close",
+            exit_price=475.0, exit_reason="stop_loss",
+            close_equity_frac=0.10, raw_pnl=0.0,
+        )
+        fill_price = loop._execute_action(action, 475.0)
+        assert fill_price is not None
+        loop._adjust_proposal_to_fill(proposal, fill_price, atr=5.0)
+
+        # Only 8/20 shares closed → partial_close with fraction 0.4.
+        assert proposal.kind == "partial_close"
+        assert proposal.partial_fraction == pytest.approx(0.4)
+        assert proposal.close_equity_frac == pytest.approx(0.4 * 0.10)
+        # Broker retains 12 shares — still watched once engine commits the partial.
+        assert adapter.get_position("SPY").qty == 12
 
 
 class TestFetchCircuitBreaker:

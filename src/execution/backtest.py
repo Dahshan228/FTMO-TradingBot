@@ -75,6 +75,21 @@ def run_backtest(
 
         prev_log_len = len(engine.trade_log)
 
+        # Mark-to-market any open position before on_bar so the engine's
+        # can_trade() gate sees the current unrealized drawdown — matching
+        # the live loop's _update_unrealized_pnl. Without this, kill-switch
+        # and daily-loss trip only on realized exits and backtest Kelly
+        # stats end up more optimistic than live behaviour.
+        pos = engine.position
+        if pos is not None:
+            if pos.side == "long":
+                unreal_raw = (close - pos.entry_price) / pos.entry_price
+            else:
+                unreal_raw = (pos.entry_price - close) / pos.entry_price
+            engine._risk_manager.update_unrealized(unreal_raw * pos.size)
+        else:
+            engine._risk_manager.update_unrealized(0.0)
+
         actions = engine.on_bar(
             bar_idx=i,
             timestamp=timestamp,
