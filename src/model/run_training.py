@@ -34,20 +34,39 @@ logger = logging.getLogger(__name__)
 def _clone_config_for_backtest(config: dict) -> dict:
     """Produce a config variant suited to daily-bar walk-forward backtests.
 
-    settings.yaml carries ``time_stop_bars`` in the live 15-min bar scale
-    (~104 bars = 4 trading days). The walk-forward harness runs on daily bars,
-    so the same integer would translate to ~5 months of holding — so long it
-    effectively disables the time stop. Convert to daily-bar units instead.
+    settings.yaml carries ``time_stop_bars`` and ``cooldown_bars`` in the live
+    15-min bar scale. On daily bars one bar == one trading day, so the same
+    integers translate into very different real-time horizons. Without
+    rescaling, the promotion gate's Kelly stats / hit rate are calibrated to a
+    much slower system than what actually trades:
+
+      * ``time_stop_bars=104`` (4 trading days live) → ~5 months daily.
+      * ``cooldown_bars=8`` (2 hours live) → 8 trading days daily.
+      * ``cooldown_minutes=120`` is sub-bar granularity and irrelevant on
+        daily bars (gap between bars is already 1 day).
     """
     import copy
 
     cloned = copy.deepcopy(config)
     exec_cfg = cloned.setdefault("execution", {})
     live_cfg = cloned.get("live", {}) or {}
-    live_bars_per_day = 390 // max(1, int(live_cfg.get("bar_interval_minutes", 15)))
+    live_bar_min = max(1, int(live_cfg.get("bar_interval_minutes", 15)))
+    live_bars_per_day = 390 // live_bar_min
+
+    # time_stop: keep at least 1 daily bar so the time stop stays active.
     live_bars = int(exec_cfg.get("time_stop_bars", 104))
-    days = max(1, round(live_bars / max(1, live_bars_per_day)))
-    exec_cfg["time_stop_bars"] = days  # one bar == one trading day in backtest
+    exec_cfg["time_stop_bars"] = max(1, round(live_bars / max(1, live_bars_per_day)))
+
+    # cooldown_bars: allow 0 — a sub-day live cooldown maps to no daily-bar
+    # lockout (the natural inter-bar gap exceeds it anyway).
+    if "cooldown_bars" in exec_cfg:
+        live_cooldown = int(exec_cfg["cooldown_bars"])
+        exec_cfg["cooldown_bars"] = round(live_cooldown / max(1, live_bars_per_day))
+
+    # cooldown_minutes: zero out — daily bars have no minute granularity.
+    if "cooldown_minutes" in exec_cfg:
+        exec_cfg["cooldown_minutes"] = 0
+
     return cloned
 
 

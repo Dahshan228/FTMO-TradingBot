@@ -48,6 +48,39 @@ class TestBacktestConfigClone:
         cloned = _clone_config_for_backtest(config)
         assert cloned["execution"]["time_stop_bars"] >= 1
 
+    def test_cooldown_bars_rescaled_to_daily(self):
+        """cooldown_bars=8 in 15-min live means a 2-hour lockout. On daily bars
+        the same integer is an 8-day lockout — far stricter than live, which
+        miscalibrates the promotion gate / Kelly stats. Convert to daily-bar
+        equivalent (typically 0 since live cooldown < 1 trading day)."""
+        config = {
+            "execution": {"time_stop_bars": 104, "cooldown_bars": 8, "cooldown_minutes": 120},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
+        # 8 × 15min = 120 min < 1 trading day (390 min) → 0 daily bars.
+        assert cloned["execution"]["cooldown_bars"] == 0
+
+    def test_cooldown_minutes_zeroed_for_daily(self):
+        """cooldown_minutes is sub-bar granularity in live (15-min) but on
+        daily bars the inter-bar gap is already 1 day = 1440 min, so any live
+        minute cooldown is dwarfed and meaningless. Zero it to avoid confusion."""
+        config = {
+            "execution": {"time_stop_bars": 104, "cooldown_bars": 8, "cooldown_minutes": 120},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
+        assert cloned["execution"]["cooldown_minutes"] == 0
+
+    def test_cooldown_rescale_does_not_mutate_original(self):
+        config = {
+            "execution": {"time_stop_bars": 104, "cooldown_bars": 8, "cooldown_minutes": 120},
+            "live": {"bar_interval_minutes": 15},
+        }
+        _clone_config_for_backtest(config)
+        assert config["execution"]["cooldown_bars"] == 8
+        assert config["execution"]["cooldown_minutes"] == 120
+
 
 class TestWalkForwardSplits:
     """Test purged walk-forward CV split generation."""

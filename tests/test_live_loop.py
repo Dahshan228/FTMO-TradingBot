@@ -575,8 +575,6 @@ class TestFetchCircuitBreaker:
         )
 
     def test_trips_after_threshold_failures(self):
-        from unittest.mock import patch as _patch
-
         config = _make_config()
         config["live"]["fetch_circuit_threshold"] = 3
 
@@ -587,19 +585,16 @@ class TestFetchCircuitBreaker:
         loop = self._make_loop(config, DeadFetcher())
         loop._notifier.send_error = MagicMock()
 
-        for i in range(3):
-            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
-            with _patch.object(loop, "_now", return_value=day):
-                loop._fetch_multi()
+        for _ in range(3):
+            loop._bar_count += 1
+            loop._fetch_multi()
 
         assert loop._fetch_circuit_tripped is True
         assert loop._paused is True
         assert loop._notifier.send_error.called
 
-    def test_does_not_double_count_within_same_day(self):
-        """Two callers (signal + ATR) on the same tick must increment once, not twice."""
-        from unittest.mock import patch as _patch
-
+    def test_does_not_double_count_within_same_tick(self):
+        """Two callers (signal + ATR) within one bar must increment once, not twice."""
         config = _make_config()
         config["live"]["fetch_circuit_threshold"] = 3
 
@@ -609,19 +604,39 @@ class TestFetchCircuitBreaker:
 
         loop = self._make_loop(config, DeadFetcher())
 
-        day = datetime(2026, 4, 13, 10, 30, tzinfo=loop._tz)
-        with _patch.object(loop, "_now", return_value=day):
-            loop._fetch_multi()
-            loop._fetch_multi()
-            loop._fetch_multi()
-            loop._fetch_multi()
+        # Same _bar_count across all four calls — represents one tick.
+        loop._bar_count = 1
+        loop._fetch_multi()
+        loop._fetch_multi()
+        loop._fetch_multi()
+        loop._fetch_multi()
 
-        assert loop._fetch_failure_count == 1, "Same-day calls must not double-count"
+        assert loop._fetch_failure_count == 1, "Same-tick calls must not double-count"
         assert loop._fetch_circuit_tripped is False
 
-    def test_success_resets_counter(self):
-        from unittest.mock import patch as _patch
+    def test_consecutive_failures_within_same_day_accumulate(self):
+        """Multiple ticks within one day failing back-to-back must trip the circuit.
+        Previously the dedup key was the calendar date, so intraday outages
+        never reached the threshold no matter how many ticks failed."""
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 3
 
+        class DeadFetcher:
+            def fetch(self):
+                return {}
+
+        loop = self._make_loop(config, DeadFetcher())
+
+        # Three different ticks, all on the same calendar day.
+        for _ in range(3):
+            loop._bar_count += 1
+            loop._fetch_multi()
+
+        assert loop._fetch_failure_count == 3
+        assert loop._fetch_circuit_tripped is True
+        assert loop._paused is True
+
+    def test_success_resets_counter(self):
         config = _make_config()
         config["live"]["fetch_circuit_threshold"] = 5
 
@@ -640,25 +655,21 @@ class TestFetchCircuitBreaker:
         fetcher = FlakyFetcher()
         loop = self._make_loop(config, fetcher)
 
-        for i in range(3):
-            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
-            with _patch.object(loop, "_now", return_value=day):
-                loop._fetch_multi()
+        for _ in range(3):
+            loop._bar_count += 1
+            loop._fetch_multi()
 
         assert loop._fetch_failure_count == 3
 
         fetcher.fail = False
-        recovery_day = datetime(2026, 4, 17, 10, 30, tzinfo=loop._tz)
-        with _patch.object(loop, "_now", return_value=recovery_day):
-            result = loop._fetch_multi()
+        loop._bar_count += 1
+        result = loop._fetch_multi()
 
         assert result != {}
         assert loop._fetch_failure_count == 0
-        assert loop._fetch_last_failure_date is None
+        assert loop._fetch_last_failure_tick is None
 
     def test_fetcher_exception_counts_as_failure(self):
-        from unittest.mock import patch as _patch
-
         config = _make_config()
         config["live"]["fetch_circuit_threshold"] = 2
 
@@ -668,10 +679,9 @@ class TestFetchCircuitBreaker:
 
         loop = self._make_loop(config, ExplodingFetcher())
 
-        for i in range(2):
-            day = datetime(2026, 4, 13 + i, 10, 30, tzinfo=loop._tz)
-            with _patch.object(loop, "_now", return_value=day):
-                loop._fetch_multi()
+        for _ in range(2):
+            loop._bar_count += 1
+            loop._fetch_multi()
 
         assert loop._fetch_circuit_tripped is True
         assert loop._paused is True
@@ -897,6 +907,45 @@ class TestAdjustProposalToFill:
         # RiskManager tracks account-weighted PnL built from fill, not theoretical.
         expected_daily = ((475.20 - 470.0) / 470.0) * 0.08
         assert loop._engine._risk_manager._daily_pnl == pytest.approx(expected_daily)
+
+    def test_entry_size_reconciled_to_executed_notional(self):
+        """Buying-power cap forces qty < requested → pos.size must reflect executed
+        notional fraction, not the original Kelly fraction. Otherwise risk
+        manager P&L math (account_pnl = raw_pnl * close_equity_frac) is inflated."""
+        from src.execution.engine import Position, TradeAction, TradeProposal
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        # Buying power forces a small fill: equity=100k, BP=2k → can only buy
+        # ~$2k of SPY at $470 = 4 shares, not the requested 0.10 * 100k = $10k.
+        adapter = MockAdapter(equity=100_000, fill_price=470.0, buying_power=2_000.0)
+        loop = self._make_loop(config, adapter)
+
+        action = TradeAction(action="buy", size=0.10, reason="signal_long", price=470.0)
+        fill_price = loop._execute_action(action, 470.0)
+        assert fill_price is not None
+
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        prop = TradeProposal(
+            action=TradeAction(action="buy", size=0.10, reason="signal_long", price=470.0),
+            kind="enter_long",
+            new_position=Position(
+                side="long", entry_price=470.0, entry_bar=0,
+                entry_time=datetime(2026, 4, 16, 10, 30),
+                size=0.10,  # original Kelly fraction
+                stop_state=stop,
+            ),
+        )
+        loop._adjust_proposal_to_fill(prop, fill_price=fill_price, atr=2.0)
+
+        # 4 shares × 470 = 1880 / 100_000 = 0.0188 actual notional fraction
+        expected_size = (4 * 470.0) / 100_000
+        assert prop.new_position.size == pytest.approx(expected_size)
 
 
 class TestForceCloseFillWait:
@@ -1518,9 +1567,17 @@ class TestForceClosePhantomPosition:
         # Operator alerted.
         notifier.send_error.assert_called_once()
 
-    def test_phantom_falls_back_to_entry_price_when_no_market_price(self, tmp_path):
+    def test_phantom_aborts_when_no_market_price(self, tmp_path):
+        """No last_close and no bar buffer → must NOT close at entry price
+        (which would silently book 0 P&L and leave the risk manager blind to
+        the real move). Preserve engine state and alert for manual reconcile."""
         loop, engine, notifier = self._setup(tmp_path, engine_side="long", entry_price=100.0)
-        # No last_close and no bar buffer — must not crash and must not invent a price.
         loop._force_close(datetime(2024, 1, 2, 15, 45))
-        assert engine.position is None
-        assert engine.trade_log[0]["pnl"] == pytest.approx(0.0)
+
+        # Engine state preserved — phantom position still present for reconcile.
+        assert engine.position is not None
+        assert engine.trade_log == []
+        # Operator alerted with a clear directive.
+        notifier.send_error.assert_called_once()
+        msg = notifier.send_error.call_args.args[0].lower()
+        assert "phantom" in msg or "manual" in msg or "reconcile" in msg

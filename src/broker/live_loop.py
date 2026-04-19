@@ -118,7 +118,10 @@ class LiveTradingLoop:
         self._fetch_failure_count: int = 0
         self._fetch_circuit_threshold: int = int(live_cfg.get("fetch_circuit_threshold", 3))
         self._fetch_circuit_tripped: bool = False
-        self._fetch_last_failure_date: date | None = None
+        # Dedup at tick granularity, not day. Two callers (signal + ATR) on the
+        # same tick share _bar_count and must increment once. A previous
+        # date-based key meant intraday outages never accumulated past 1.
+        self._fetch_last_failure_tick: int | None = None
         self._fetch_last_error: str | None = None
 
         # Rolling intraday bar buffer — avoids re-fetching full lookback each tick.
@@ -126,6 +129,13 @@ class LiveTradingLoop:
         # extended in-place from stream bars.
         self._bars_buffer: pd.DataFrame | None = None
         self._bars_buffer_max_rows = int(live_cfg.get("bar_buffer_size", 128))
+
+        # Last successful fill — used by _adjust_proposal_to_fill to reconcile
+        # pos.size to the executed notional fraction. Without this, buying-power
+        # / max_notional_pct caps shrink the broker fill but engine state would
+        # keep the original Kelly fraction, inflating risk manager P&L math.
+        self._last_fill_qty: int | None = None
+        self._last_fill_equity: float | None = None
 
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
@@ -513,8 +523,10 @@ class LiveTradingLoop:
         Track consecutive failures across callers and auto-pause the loop so
         operators can triage rather than watching the bot trade on stale data.
 
-        The failure counter is incremented at most once per trading day so
-        two callers (signal, ATR) on the same tick cannot double-count.
+        Dedup uses ``_bar_count`` (per-tick) so the two callers on a single
+        tick increment once. Failures across separate ticks accumulate even
+        within one calendar day — a date-based key would never reach the
+        threshold during an intraday outage.
         """
         if self._fetcher is None:
             return {}
@@ -527,10 +539,9 @@ class LiveTradingLoop:
             logger.warning(f"Multi-ticker fetch raised: {self._fetch_last_error}")
             result = {}
 
-        today = self._now().date()
         if not result:
-            if self._fetch_last_failure_date != today:
-                self._fetch_last_failure_date = today
+            if self._fetch_last_failure_tick != self._bar_count:
+                self._fetch_last_failure_tick = self._bar_count
                 self._fetch_failure_count += 1
                 if (
                     self._fetch_failure_count >= self._fetch_circuit_threshold
@@ -544,7 +555,7 @@ class LiveTradingLoop:
                 f"Multi-ticker fetch recovered after {self._fetch_failure_count} failures"
             )
         self._fetch_failure_count = 0
-        self._fetch_last_failure_date = None
+        self._fetch_last_failure_tick = None
         self._fetch_last_error = None
         return result
 
@@ -734,6 +745,10 @@ class LiveTradingLoop:
                         )
                     return None
                 fill_price = final.filled_avg_price if final.filled_avg_price else current_price
+                # Stash for _adjust_proposal_to_fill so engine pos.size reflects
+                # the executed notional, not the requested Kelly fraction.
+                self._last_fill_qty = int(final.filled_qty) if final.filled_qty else qty
+                self._last_fill_equity = equity
                 self._notifier.send_trade({
                     "side": action.action,
                     "entry_price": fill_price,
@@ -841,6 +856,17 @@ class LiveTradingLoop:
         if p.kind in ("enter_long", "enter_short"):
             assert p.new_position is not None
             old = p.new_position
+            # Reconcile size to the executed notional. _size_to_shares may have
+            # capped qty by buying_power or max_notional_pct, so the requested
+            # Kelly fraction overstates what actually cleared. Risk manager P&L
+            # = raw_pnl * size, so an inflated size inflates kill-switch math.
+            actual_size = old.size
+            if (
+                self._last_fill_qty is not None
+                and self._last_fill_equity is not None
+                and self._last_fill_equity > 0
+            ):
+                actual_size = (self._last_fill_qty * fill_price) / self._last_fill_equity
             stop_state = StopState.from_entry(
                 side=old.side,
                 entry_price=fill_price,
@@ -858,7 +884,7 @@ class LiveTradingLoop:
                 entry_price=fill_price,
                 entry_bar=old.entry_bar,
                 entry_time=old.entry_time,
-                size=old.size,
+                size=actual_size,
                 stop_state=stop_state,
             )
             p.action.price = fill_price
@@ -1006,11 +1032,22 @@ class LiveTradingLoop:
                 if price is None and self._bars_buffer is not None and not self._bars_buffer.empty:
                     price = float(self._bars_buffer.iloc[-1]["close"])
                 if price is None:
-                    price = epos.entry_price
-                    logger.warning(
-                        "Phantom engine position force-closed at entry price "
-                        "(no last market close available) — PnL will be zero"
+                    # No market price available — closing at entry price would
+                    # silently book 0 P&L and leave the risk manager blind to
+                    # the real move. Preserve engine state and require a
+                    # manual reconcile rather than fabricate a number.
+                    logger.error(
+                        "Phantom engine position: broker flat, engine has "
+                        f"{epos.side} from {epos.entry_price:.2f} but no market "
+                        "price available — preserving engine state, manual reconcile required"
                     )
+                    self._notifier.send_error(
+                        f"Phantom {epos.side} position — broker flat, engine "
+                        f"holds entry {epos.entry_price:.2f}; no market price "
+                        "to close against. Engine state preserved; reconcile manually.",
+                        context="eod_force_close",
+                    )
+                    return
                 reason = "eod_force_close_phantom"
                 self._notifier.send_error(
                     f"Engine had {epos.side} position but broker reports flat — "

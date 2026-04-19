@@ -244,6 +244,12 @@ class ExecutionEngine:
         if abs(signal) <= self._signal_threshold:
             return None
 
+        # ATR guard: stops are derived from ATR; ATR<=0 (e.g. live loop's
+        # fail-closed branch when no cached daily ATR exists) would set
+        # SL/TP at the entry price, causing instant stop-out / churn.
+        if atr <= 0:
+            return None
+
         # 2. Cooldown: bars elapsed
         bars_elapsed = bar_idx - last_trade_bar
         if bars_elapsed < self._cooldown_bars:

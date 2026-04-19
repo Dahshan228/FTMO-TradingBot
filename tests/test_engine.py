@@ -76,6 +76,21 @@ class TestEntrySignals:
         actions = _bar(engine, 0, signal=0.1)
         assert actions == []
 
+    def test_no_entry_when_atr_is_zero(self):
+        """ATR=0 means stops collapse to entry price (instant exit on next tick).
+        The live loop's _daily_atr fail-closed branch returns 0 when no cached
+        ATR exists, so the engine MUST refuse entries on ATR<=0."""
+        engine = _make_engine()
+        actions = _bar(engine, 0, signal=0.6, atr=0.0)
+        assert actions == []
+        assert engine.position is None
+
+    def test_no_entry_when_atr_is_negative(self):
+        engine = _make_engine()
+        actions = _bar(engine, 0, signal=0.6, atr=-0.5)
+        assert actions == []
+        assert engine.position is None
+
 
 # ===========================================================================
 # TestCooldown
