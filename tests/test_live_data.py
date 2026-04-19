@@ -134,8 +134,8 @@ class TestMultiTickerFetcher:
 
         assert result == {}, "Stale primary cache must fail closed"
 
-    def test_primary_failure_with_fresh_cache_is_reused(self):
-        """Same-day SPY cache IS reusable: morning fetch ok, afternoon retry failed."""
+    def test_primary_failure_never_reuses_cache(self):
+        """Primary fails closed even with a 1-day-old cache — no stale SPY ever."""
         tickers = ["SPY", "^VIX"]
         fail_spy = {"flag": False}
 
@@ -151,7 +151,7 @@ class TestMultiTickerFetcher:
             fail_spy["flag"] = True
             result = fetcher.fetch()
 
-        assert "SPY" in result and not result["SPY"].empty
+        assert result == {}, "Primary ticker must fail closed on any fetch failure"
 
     def test_cache_expires_after_max_staleness(self):
         """A cached copy too old to reuse triggers fail-closed on the next outage."""

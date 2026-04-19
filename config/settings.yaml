@@ -24,6 +24,12 @@ model:
   type: lightgbm
   path: models/fold_7.lgb
   signal_threshold: 0.3
+  # ATR-scaled flat-zone at entry: widens the effective signal threshold in
+  # high-vol regimes so the execution gate mirrors the training label's
+  # adaptive flat zone (labels.py). When current ATR% > ref, required signal
+  # magnitude scales up proportionally. Set the ref to the long-run median
+  # daily ATR/close for SPY (~1%). Null or 0 disables the guard.
+  flat_zone_atr_ref_pct: 0.01
   flat_zone_bps: 10
   lookback_bars: 100
   lookahead_bars: 4
@@ -62,6 +68,10 @@ risk:
   circuit_breaker_window_min: 60
   kill_switch_pct: 0.06
   daily_loss_limit_pct: 0.03
+  # When a halt trips on mark-to-market (kill switch or daily-loss), also
+  # submit a market close so gap risk can't push drawdown past the configured
+  # cap before a stop fires. False: leave the position running; stops still fire.
+  flatten_on_halt: true
 
 alerts:
   on_trade: true

@@ -113,3 +113,24 @@ class TestLastTradeTimePersistence:
         mgr = StateManager(db)
         loaded = mgr.load_last_trade_time()
         assert loaded is None
+
+
+class TestHaltFlagPersistence:
+    def test_round_trip_all_flags(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        mgr.save_halt_flags(paused=True, killed=True, fetch_circuit_tripped=True)
+        assert mgr.load_halt_flags() == (True, True, True)
+
+    def test_defaults_when_missing(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        assert mgr.load_halt_flags() == (False, False, False)
+
+    def test_mixed_flags_persist_independently(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        mgr.save_halt_flags(paused=True, killed=False, fetch_circuit_tripped=True)
+        assert mgr.load_halt_flags() == (True, False, True)
+        mgr.save_halt_flags(paused=False, killed=False, fetch_circuit_tripped=False)
+        assert mgr.load_halt_flags() == (False, False, False)

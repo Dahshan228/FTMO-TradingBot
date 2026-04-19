@@ -658,6 +658,9 @@ class TestFillAwareCommit:
     def test_mtm_kill_switch_blocks_new_entries(self):
         """A simulated MTM drawdown past the kill-switch limit halts trading."""
         config = _make_config()
+        # Disable flatten-on-halt for this assertion — we only care that the
+        # flags flip, not the close-out path (covered in flatten tests below).
+        config["risk"]["flatten_on_halt"] = False
         loop = self._make_loop(config, MockAdapter(equity=100_000))
         loop._notifier.send_error = MagicMock()
 
@@ -669,6 +672,80 @@ class TestFillAwareCommit:
         assert loop._killed is True
         assert loop._paused is True
         assert loop._notifier.send_error.called
+
+    def test_mtm_kill_switch_flattens_when_enabled(self):
+        """flatten_on_halt=True: a kill-switch trip closes the open position."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        config["risk"]["flatten_on_halt"] = True
+        adapter = MockAdapter(equity=100_000, fill_price=460.0)
+        adapter._positions["SPY"] = __import__(
+            "src.broker.adapter", fromlist=["BrokerPosition"]
+        ).BrokerPosition(
+            symbol="SPY", qty=20, side="long",
+            avg_entry_price=475.0, current_price=460.0, unrealized_pnl=-300.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+        loop._engine.position = Position(
+            side="long", entry_price=475.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=475.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+        loop._engine._risk_manager.update_unrealized(-0.07)
+
+        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+
+        assert halted is True
+        assert loop._killed is True
+        # A sell order was submitted to close the long.
+        assert any(o.side == "sell" for o in adapter.order_history)
+        # Engine state cleared after the flatten.
+        assert loop._engine.position is None
+
+    def test_mtm_daily_loss_halts_without_flatten_when_disabled(self):
+        """flatten_on_halt=False: halt still fires but broker is untouched."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        config["risk"]["flatten_on_halt"] = False
+        adapter = MockAdapter(equity=100_000, fill_price=460.0)
+        adapter._positions["SPY"] = __import__(
+            "src.broker.adapter", fromlist=["BrokerPosition"]
+        ).BrokerPosition(
+            symbol="SPY", qty=20, side="long",
+            avg_entry_price=475.0, current_price=460.0, unrealized_pnl=-300.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+        loop._engine.position = Position(
+            side="long", entry_price=475.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=475.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+        # Daily loss but not kill: unrealized between daily_loss (3%) and kill (6%).
+        loop._engine._risk_manager.update_unrealized(-0.04)
+
+        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+
+        assert halted is True
+        assert loop._paused is True
+        # No close submitted — the existing stop/trailing logic is left in place.
+        assert len(adapter.order_history) == 0
+        assert loop._engine.position is not None
 
     def test_reconcile_before_entry_blocks_orphan(self):
         """Broker has a position engine doesn't know about → entry aborted."""

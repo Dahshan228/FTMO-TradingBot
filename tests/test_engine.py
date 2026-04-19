@@ -92,6 +92,49 @@ class TestEntrySignals:
         assert engine.position is None
 
 
+class TestAtrScaledFlatZone:
+    """Effective signal threshold widens when current vol exceeds the ref.
+
+    Mirrors the ATR-scaled flat zone from label generation — without this,
+    the execution gate uses a fixed threshold while training labels treat
+    the FLAT zone as vol-adaptive. In high-vol regimes a signal above the
+    static threshold may still land inside the model's dynamic dead zone.
+    """
+
+    def test_high_vol_requires_stronger_signal(self):
+        engine = _make_engine(**{"model.flat_zone_atr_ref_pct": 0.01})
+        # atr/close = 4/100 = 0.04 — 4x the reference.
+        # Effective threshold = 0.3 * 4 = 1.2; signal 0.6 should not enter.
+        actions = _bar(engine, 0, signal=0.6, atr=4.0, close=100.0,
+                       high=104.0, low=96.0)
+        assert actions == []
+        assert engine.position is None
+
+    def test_high_vol_still_allows_very_strong_signal(self):
+        engine = _make_engine(**{"model.flat_zone_atr_ref_pct": 0.01})
+        # atr/close = 2/100 = 0.02 — 2x the reference, threshold widens to 0.6.
+        # signal 0.9 > 0.6 should enter.
+        actions = _bar(engine, 0, signal=0.9, atr=2.0, close=100.0,
+                       high=102.0, low=98.0)
+        assert len(actions) == 1 and actions[0].action == "buy"
+
+    def test_low_vol_does_not_loosen_threshold(self):
+        """Scale is floored at 1.0 — low-vol regimes use the base threshold."""
+        engine = _make_engine(**{"model.flat_zone_atr_ref_pct": 0.02})
+        # atr/close = 0.5/100 = 0.005 — 0.25x ref; scale floored at 1.0.
+        # signal 0.2 < base threshold 0.3 → no entry (no loosening).
+        actions = _bar(engine, 0, signal=0.2, atr=0.5, close=100.0,
+                       high=100.5, low=99.5)
+        assert actions == []
+
+    def test_null_ref_disables_scaling(self):
+        engine = _make_engine(**{"model.flat_zone_atr_ref_pct": None})
+        # High-vol regime but scaling disabled — base threshold applies.
+        actions = _bar(engine, 0, signal=0.6, atr=4.0, close=100.0,
+                       high=104.0, low=96.0)
+        assert len(actions) == 1 and actions[0].action == "buy"
+
+
 # ===========================================================================
 # TestCooldown
 # ===========================================================================

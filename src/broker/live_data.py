@@ -12,9 +12,9 @@ Cached per trading day — the model features are daily, so refetching on every
 Per-ticker fallback: if one non-primary ticker fails (e.g. a flaky VIX feed)
 we reuse its last good copy up to ``max_staleness_days`` rather than zeroing
 the whole feature set for the day. The primary ticker (first in ``tickers``,
-typically SPY) is the only one that can force a ``{}`` result — a stale price
-on SPY makes the signal untrustworthy, while T-1 VIX is close enough to keep
-the bot operating during a minor upstream outage.
+typically SPY) never reuses stale cache — a fresh primary fetch either lands
+or we fail the whole pull. Stale SPY bars drive stale signal/ATR, and the
+whole point of this layer is to refuse to trade on bad primary data.
 """
 
 from dataclasses import dataclass, field
@@ -68,18 +68,18 @@ class MultiTickerFetcher:
 
             if df is None or getattr(df, "empty", True):
                 cached, cached_age = self._cached_copy(ticker, today)
+                if ticker == primary:
+                    logger.error(
+                        f"Primary ticker {ticker} fetch failed (cached age={cached_age}d) — "
+                        f"failing closed; primary never reuses stale cache."
+                    )
+                    return {}
                 if cached is not None and cached_age <= self.max_staleness_days:
                     logger.warning(
                         f"Reusing cached {ticker} (age={cached_age}d) — fetch returned empty"
                     )
                     bars[ticker] = cached
                     continue
-                if ticker == primary:
-                    logger.error(
-                        f"Primary ticker {ticker} fetch failed and no usable cache "
-                        f"(age={cached_age}d). Returning empty to fail closed."
-                    )
-                    return {}
                 logger.error(
                     f"Ticker {ticker} fetch failed and cache too stale "
                     f"(age={cached_age}d > {self.max_staleness_days}d) — returning empty"

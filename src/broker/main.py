@@ -246,6 +246,31 @@ def main() -> None:
         engine._risk_manager._circuit_breaker_until = cb_until
         logger.info(f"Restored circuit breaker cooldown until: {cb_until}")
 
+    restored_paused, restored_killed, restored_fetch_circuit = (
+        state_manager.load_halt_flags()
+    )
+    # A daily-loss pause belongs to the day it was set; clear it once the
+    # trading date has rolled over. Kill switch and fetch-circuit are not
+    # daily — they persist across restarts until an operator acts.
+    if restored_paused and not restored_killed and not restored_fetch_circuit and stale_daily:
+        logger.info("Clearing stale daily-loss pause on new trading day")
+        restored_paused = False
+        state_manager.save_halt_flags(
+            paused=False, killed=False, fetch_circuit_tripped=False
+        )
+    if restored_killed:
+        logger.warning(
+            "Restored kill-switch state from prior session — loop will start "
+            "halted. Clear via dashboard and restart to resume trading."
+        )
+    if restored_fetch_circuit:
+        logger.warning(
+            "Restored fetch-circuit state from prior session — loop will start "
+            "paused. Resume via dashboard once upstream data is verified healthy."
+        )
+    elif restored_paused:
+        logger.info("Restored pause state from prior session — loop will start paused.")
+
     initial_bar_count = state_manager.load_bar_count()
     if saved_pos is not None:
         # Keep bar counter monotonic with the restored position so time-stop
@@ -358,6 +383,9 @@ def main() -> None:
         order_stream=order_stream,
         order_event_store=order_event_store,
         initial_bar_count=initial_bar_count,
+        initial_paused=restored_paused,
+        initial_killed=restored_killed,
+        initial_fetch_circuit_tripped=restored_fetch_circuit,
     )
 
     loop.start()

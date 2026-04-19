@@ -64,6 +64,9 @@ class LiveTradingLoop:
         order_stream: OrderStream | None = None,
         order_event_store: OrderEventStore | None = None,
         initial_bar_count: int = 0,
+        initial_paused: bool = False,
+        initial_killed: bool = False,
+        initial_fetch_circuit_tripped: bool = False,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -80,8 +83,8 @@ class LiveTradingLoop:
         self._running = False
         self._bar_count = initial_bar_count
         self._last_signal_score: float = 0.0
-        self._paused = False
-        self._killed = False
+        self._paused = initial_paused
+        self._killed = initial_killed
         self._stop_requested = False
 
         live_cfg = config["live"]
@@ -99,6 +102,10 @@ class LiveTradingLoop:
         # Market regimes shift; a week-old ATR would leave stops and sizing
         # anchored to stale volatility. 0 = disable staleness check.
         self._atr_max_staleness_days = int(live_cfg.get("atr_max_staleness_days", 1))
+        # Flatten the open position when MTM trips a kill / daily-loss halt.
+        # Without this, the underwater position keeps running until a stop
+        # catches — a gap down can push drawdown well past the configured cap.
+        self._flatten_on_halt = bool(config.get("risk", {}).get("flatten_on_halt", True))
 
         self._model_path = model_path
         self._model = None
@@ -126,7 +133,7 @@ class LiveTradingLoop:
         # fetch failures so we do not operate half-degraded indefinitely.
         self._fetch_failure_count: int = 0
         self._fetch_circuit_threshold: int = int(live_cfg.get("fetch_circuit_threshold", 3))
-        self._fetch_circuit_tripped: bool = False
+        self._fetch_circuit_tripped: bool = initial_fetch_circuit_tripped
         # Dedup at tick granularity, not day. Two callers (signal + ATR) on the
         # same tick share _bar_count and must increment once. A previous
         # date-based key meant intraday outages never accumulated past 1.
@@ -162,31 +169,36 @@ class LiveTradingLoop:
         self._running = True
         streaming = self._bar_stream is not None
 
+        # APScheduler defaults to the host TZ; on a non-ET host that means the
+        # daily_reset fires mid-session and the weekly calendar job drifts.
+        # Every CronTrigger here is anchored to the configured trading TZ.
         if streaming:
-            scheduler = BackgroundScheduler()
+            scheduler = BackgroundScheduler(timezone=self._tz)
         else:
-            scheduler = BlockingScheduler()
+            scheduler = BlockingScheduler(timezone=self._tz)
             scheduler.add_job(
                 self.on_bar_tick,
-                CronTrigger(minute="0,15,30,45", day_of_week="mon-fri"),
+                CronTrigger(minute="0,15,30,45", day_of_week="mon-fri", timezone=self._tz),
                 id="bar_tick",
             )
 
         open_h, open_m = self._market_open.split(":")
         scheduler.add_job(
             self._daily_reset,
-            CronTrigger(hour=int(open_h), minute=int(open_m), day_of_week="mon-fri"),
+            CronTrigger(
+                hour=int(open_h), minute=int(open_m), day_of_week="mon-fri", timezone=self._tz
+            ),
             id="daily_reset",
         )
         scheduler.add_job(
             self._send_daily_summary,
-            CronTrigger(hour=16, minute=15, day_of_week="mon-fri"),
+            CronTrigger(hour=16, minute=15, day_of_week="mon-fri", timezone=self._tz),
             id="daily_summary",
         )
         if self._calendar_updater is not None:
             scheduler.add_job(
                 self._refresh_calendar,
-                CronTrigger(day_of_week="sun", hour=18, minute=0),
+                CronTrigger(day_of_week="sun", hour=18, minute=0, timezone=self._tz),
                 id="weekly_calendar_refresh",
             )
         if self._control_bus is not None:
@@ -592,9 +604,12 @@ class LiveTradingLoop:
 
         Pause persists until an operator manually resumes via the dashboard —
         auto-resume on the next good fetch would hide intermittent issues.
+        Flags are written to SQLite so a restart mid-outage rehydrates them
+        instead of silently resuming trading on whatever the fetcher serves.
         """
         self._fetch_circuit_tripped = True
         self._paused = True
+        self._save_halt_flags()
         logger.error(
             f"Fetch circuit breaker tripped after "
             f"{self._fetch_failure_count} consecutive failures — loop paused."
@@ -973,8 +988,9 @@ class LiveTradingLoop:
         """Trip kill switch / daily halt if current MTM has already breached.
 
         Returns True if a halt condition was triggered (caller should not
-        submit new entries this tick). Existing stops still fire via the
-        normal exit path — this only blocks fresh exposure.
+        submit new entries this tick). If ``flatten_on_halt`` is set (default),
+        we also submit a market close so gap risk cannot push drawdown past
+        the configured cap before a stop would fire.
         """
         rm = self._engine._risk_manager
         allowed, reason = rm.can_trade(now)
@@ -987,12 +1003,14 @@ class LiveTradingLoop:
             )
             self._killed = True
             self._paused = True
+            self._save_halt_flags()
+            flattened = self._flatten_on_halt_now(now, halt_reason="mtm_kill_switch")
+            msg = (
+                "KILL SWITCH tripped on mark-to-market drawdown — trading halted"
+                + (" and position flattened." if flattened else ". Position still armed with stops.")
+            )
             try:
-                self._notifier.send_error(
-                    "KILL SWITCH tripped on mark-to-market drawdown — "
-                    "trading halted. Position still armed with stops.",
-                    context="mtm_kill_switch",
-                )
+                self._notifier.send_error(msg, context="mtm_kill_switch")
             except Exception:
                 logger.exception("Notifier failed on MTM kill switch")
         elif reason == "daily_loss" and not self._paused:
@@ -1001,14 +1019,67 @@ class LiveTradingLoop:
                 f"{rm._daily_pnl + rm._unrealized_pnl:+.4f}"
             )
             self._paused = True
+            self._save_halt_flags()
+            flattened = self._flatten_on_halt_now(now, halt_reason="mtm_daily_loss")
+            msg = (
+                "Daily loss limit tripped on mark-to-market drawdown — "
+                + ("position flattened and new entries halted for the day."
+                   if flattened
+                   else "new entries halted for the day.")
+            )
             try:
-                self._notifier.send_error(
-                    "Daily loss limit tripped on mark-to-market drawdown — "
-                    "new entries halted for the day.",
-                    context="mtm_daily_loss",
-                )
+                self._notifier.send_error(msg, context="mtm_daily_loss")
             except Exception:
                 logger.exception("Notifier failed on MTM daily-loss")
+        return True
+
+    def _flatten_on_halt_now(self, now: datetime, *, halt_reason: str) -> bool:
+        """Close any open position immediately when an MTM halt trips.
+
+        Returns True if a close was submitted and filled. When
+        ``flatten_on_halt`` is disabled, returns False without touching the
+        broker — the existing stop/trailing stop logic is left to handle the
+        exit. Errors are logged and swallowed: the halt is already active
+        regardless, and the next tick's reconcile will catch any drift.
+        """
+        if not self._flatten_on_halt:
+            return False
+        if self._engine.position is None:
+            return False
+        try:
+            pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            logger.error(f"flatten-on-halt: broker.get_position failed: {exc}")
+            return False
+        if pos is None:
+            self._engine.position = None
+            self._state.save_position(None)
+            return False
+        close_side = "sell" if pos.side == "long" else "buy"
+        try:
+            order = self._broker.submit_order(
+                side=close_side, qty=pos.qty, symbol=self._symbol
+            )
+        except Exception as exc:
+            logger.exception(f"flatten-on-halt: submit_order failed: {exc}")
+            return False
+        final = self._wait_for_fill(order)
+        if final.status != "filled":
+            logger.error(
+                f"flatten-on-halt close did not fill ({final.status}, "
+                f"{final.filled_qty}/{pos.qty}) — position may remain open"
+            )
+            return False
+        fill_price = (
+            final.filled_avg_price if final.filled_avg_price else pos.avg_entry_price
+        )
+        self._engine._close_position(self._bar_count, now, fill_price, halt_reason)
+        self._state.save_position(None)
+        self._persist_risk_state()
+        logger.warning(
+            f"flatten-on-halt: closed {pos.qty} {self._symbol} @ {fill_price:.2f} "
+            f"(reason={halt_reason})"
+        )
         return True
 
     def _reconcile_before_entry(self) -> bool:
@@ -1322,8 +1393,20 @@ class LiveTradingLoop:
             self._state.set_state("paused", "1" if self._paused else "0")
             self._state.set_state("model_path", self._model_path or "")
             self._state.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
+            self._save_halt_flags()
         except Exception:
             logger.exception("heartbeat write failed")
+
+    def _save_halt_flags(self) -> None:
+        """Persist the durable halt flags so a restart rehydrates them."""
+        try:
+            self._state.save_halt_flags(
+                paused=self._paused,
+                killed=self._killed,
+                fetch_circuit_tripped=self._fetch_circuit_tripped,
+            )
+        except Exception:
+            logger.exception("save_halt_flags failed")
 
     def _poll_control(self) -> None:
         """Claim and dispatch any pending control commands."""
@@ -1362,6 +1445,7 @@ class LiveTradingLoop:
 
     def _cmd_pause(self, cmd: Command) -> str:
         self._paused = True
+        self._save_halt_flags()
         return "paused"
 
     def _cmd_resume(self, cmd: Command) -> str:
@@ -1371,11 +1455,13 @@ class LiveTradingLoop:
         # Clear the data-outage flag on manual resume so downstream code does
         # not see a stuck flag after the operator has verified upstream health.
         self._fetch_circuit_tripped = False
+        self._save_halt_flags()
         return "resumed"
 
     def _cmd_kill_switch(self, cmd: Command) -> str:
         self._paused = True
         self._killed = True
+        self._save_halt_flags()
         try:
             pos = self._broker.get_position(self._symbol)
         except BrokerAPIError as exc:

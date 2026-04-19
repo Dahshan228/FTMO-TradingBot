@@ -86,6 +86,13 @@ class ExecutionEngine:
         self._time_stop_bars = exec_cfg.get("time_stop_bars", 20)
 
         self._signal_threshold = model_cfg["signal_threshold"]
+        # Mirror the training flat-zone's ATR scaling at execution: higher
+        # realized vol widens the effective threshold so entries require
+        # proportionally stronger signal conviction. Null / 0 disables.
+        ref = model_cfg.get("flat_zone_atr_ref_pct")
+        self._flat_zone_atr_ref_pct: float | None = (
+            float(ref) if ref is not None and float(ref) > 0 else None
+        )
 
         self._risk_manager = RiskManager(
             circuit_breaker_count=risk_cfg["circuit_breaker_count"],
@@ -240,14 +247,18 @@ class ExecutionEngine:
         last_trade_bar: int,
         last_trade_time: Optional[datetime],
     ) -> Optional[TradeProposal]:
-        # 1. Signal threshold
-        if abs(signal) <= self._signal_threshold:
+        # ATR guard first: stops are derived from ATR; ATR<=0 (e.g. live
+        # loop's fail-closed branch when no cached daily ATR exists) would
+        # set SL/TP at the entry price, causing instant stop-out / churn.
+        # Also required for the ATR-scaled threshold below.
+        if atr <= 0:
             return None
 
-        # ATR guard: stops are derived from ATR; ATR<=0 (e.g. live loop's
-        # fail-closed branch when no cached daily ATR exists) would set
-        # SL/TP at the entry price, causing instant stop-out / churn.
-        if atr <= 0:
+        # 1. Signal threshold — ATR-scaled to mirror the training flat zone.
+        #    When realized vol exceeds the reference, same signal magnitude
+        #    represents a smaller relative move, so we require more.
+        effective_threshold = self._effective_signal_threshold(close, atr)
+        if abs(signal) <= effective_threshold:
             return None
 
         # 2. Cooldown: bars elapsed
@@ -308,6 +319,22 @@ class ExecutionEngine:
             kind=f"enter_{side}",
             new_position=new_position,
         )
+
+    def _effective_signal_threshold(self, close: float, atr: float) -> float:
+        """Return signal_threshold scaled up by current vol / reference.
+
+        Mirrors the ATR-scaled flat zone used in label generation: in high-vol
+        regimes the dead zone widens, so at execution we demand proportionally
+        more signal confidence before committing. Scale is floored at 1.0 —
+        low-vol regimes do not loosen the threshold, keeping the overall
+        trading cadence conservative.
+        """
+        base = self._signal_threshold
+        if self._flat_zone_atr_ref_pct is None or close <= 0 or atr <= 0:
+            return base
+        atr_pct = atr / close
+        scale = max(1.0, atr_pct / self._flat_zone_atr_ref_pct)
+        return base * scale
 
     def _make_full_close_proposal(
         self,
