@@ -139,24 +139,36 @@ class StateManager:
         paused: bool,
         killed: bool,
         fetch_circuit_tripped: bool,
+        manual_pause: bool = False,
     ) -> None:
-        """Persist the three binary halt flags driven by the live loop.
+        """Persist the binary halt flags driven by the live loop.
 
         Without this, a restart during a data outage clears the in-memory
         pause flag and the loop starts trading again on whatever the fetcher
         serves — possibly zeroed signals/ATR. Rehydrating the flags on
         startup keeps a halt durable until an operator explicitly resumes.
+
+        ``manual_pause`` is a sub-flag of ``paused``: it records that the pause
+        came from a dashboard/operator command, not from a daily-loss trip.
+        Without it, the daily reset can't tell the difference and either leaves
+        manual pauses stuck forever or clears them unintentionally.
         """
         self._db.set_state("halt_paused", "1" if paused else "0")
         self._db.set_state("halt_killed", "1" if killed else "0")
         self._db.set_state("halt_fetch_circuit", "1" if fetch_circuit_tripped else "0")
+        self._db.set_state("halt_manual_pause", "1" if manual_pause else "0")
 
-    def load_halt_flags(self) -> tuple[bool, bool, bool]:
-        """Load (paused, killed, fetch_circuit_tripped). Missing keys → False."""
+    def load_halt_flags(self) -> tuple[bool, bool, bool, bool]:
+        """Load (paused, killed, fetch_circuit_tripped, manual_pause). Missing → False."""
         def _get(key: str) -> bool:
             raw = self._db.get_state(key)
             return raw == "1"
-        return _get("halt_paused"), _get("halt_killed"), _get("halt_fetch_circuit")
+        return (
+            _get("halt_paused"),
+            _get("halt_killed"),
+            _get("halt_fetch_circuit"),
+            _get("halt_manual_pause"),
+        )
 
     def save_circuit_breaker(self, stop_loss_times: list[datetime],
                              cooldown_until: datetime | None) -> None:

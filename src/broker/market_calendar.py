@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """NYSE trading calendar — full-day holidays and half-day early closes.
 
-Static table. Covers 2024-2027 — extend as needed. Preferring a small vetted
+Static table. Covers 2024-2030 — extend as needed. Preferring a small vetted
 table over `pandas_market_calendars` keeps the dependency surface tight and
 the schedule reproducible from source.
 
@@ -57,6 +57,38 @@ NYSE_HOLIDAYS: frozenset[date] = frozenset({
     date(2027, 9, 6),
     date(2027, 11, 25),
     date(2027, 12, 24), # observed (Dec 25 is Sat)
+    # 2028 — Jan 1 is Sat; NYSE does not observe (no Friday replacement)
+    date(2028, 1, 17),  # MLK
+    date(2028, 2, 21),  # Presidents
+    date(2028, 4, 14),  # Good Friday
+    date(2028, 5, 29),  # Memorial
+    date(2028, 6, 19),  # Juneteenth
+    date(2028, 7, 4),   # Independence
+    date(2028, 9, 4),   # Labor
+    date(2028, 11, 23), # Thanksgiving
+    date(2028, 12, 25), # Christmas
+    # 2029
+    date(2029, 1, 1),
+    date(2029, 1, 15),
+    date(2029, 2, 19),
+    date(2029, 3, 30),  # Good Friday
+    date(2029, 5, 28),
+    date(2029, 6, 19),
+    date(2029, 7, 4),
+    date(2029, 9, 3),
+    date(2029, 11, 22),
+    date(2029, 12, 25),
+    # 2030
+    date(2030, 1, 1),
+    date(2030, 1, 21),
+    date(2030, 2, 18),
+    date(2030, 4, 19),  # Good Friday
+    date(2030, 5, 27),
+    date(2030, 6, 19),
+    date(2030, 7, 4),
+    date(2030, 9, 2),
+    date(2030, 11, 28),
+    date(2030, 12, 25),
 })
 
 # Early closes — 13:00 ET (half-day sessions).
@@ -76,6 +108,17 @@ NYSE_EARLY_CLOSE_DAYS: frozenset[date] = frozenset({
     date(2027, 7, 2),   # Day before Jul 5 observed (Jul 2 is Fri)
     date(2027, 11, 26),
     date(2027, 12, 23),
+    # 2028 — Dec 24 is Sun so no Christmas Eve half-day
+    date(2028, 7, 3),
+    date(2028, 11, 24),
+    # 2029
+    date(2029, 7, 3),
+    date(2029, 11, 23),
+    date(2029, 12, 24),
+    # 2030
+    date(2030, 7, 3),
+    date(2030, 11, 29),
+    date(2030, 12, 24),
 })
 
 EARLY_CLOSE_TIME = "13:00"

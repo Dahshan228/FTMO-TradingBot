@@ -246,17 +246,31 @@ def main() -> None:
         engine._risk_manager._circuit_breaker_until = cb_until
         logger.info(f"Restored circuit breaker cooldown until: {cb_until}")
 
-    restored_paused, restored_killed, restored_fetch_circuit = (
-        state_manager.load_halt_flags()
-    )
+    (
+        restored_paused,
+        restored_killed,
+        restored_fetch_circuit,
+        restored_manual_pause,
+    ) = state_manager.load_halt_flags()
     # A daily-loss pause belongs to the day it was set; clear it once the
-    # trading date has rolled over. Kill switch and fetch-circuit are not
-    # daily — they persist across restarts until an operator acts.
-    if restored_paused and not restored_killed and not restored_fetch_circuit and stale_daily:
+    # trading date has rolled over. Kill switch, fetch-circuit, and manual
+    # pauses are not daily — they persist across restarts until an operator
+    # acts. Without the manual_pause guard, an operator-issued pause from
+    # yesterday would be wiped by this branch and the bot would auto-resume.
+    if (
+        restored_paused
+        and not restored_killed
+        and not restored_fetch_circuit
+        and not restored_manual_pause
+        and stale_daily
+    ):
         logger.info("Clearing stale daily-loss pause on new trading day")
         restored_paused = False
         state_manager.save_halt_flags(
-            paused=False, killed=False, fetch_circuit_tripped=False
+            paused=False,
+            killed=False,
+            fetch_circuit_tripped=False,
+            manual_pause=False,
         )
     if restored_killed:
         logger.warning(
@@ -267,6 +281,11 @@ def main() -> None:
         logger.warning(
             "Restored fetch-circuit state from prior session — loop will start "
             "paused. Resume via dashboard once upstream data is verified healthy."
+        )
+    elif restored_manual_pause:
+        logger.info(
+            "Restored manual pause from prior session — loop will start paused "
+            "until operator resumes."
         )
     elif restored_paused:
         logger.info("Restored pause state from prior session — loop will start paused.")
@@ -386,6 +405,7 @@ def main() -> None:
         initial_paused=restored_paused,
         initial_killed=restored_killed,
         initial_fetch_circuit_tripped=restored_fetch_circuit,
+        initial_manual_pause=restored_manual_pause,
     )
 
     loop.start()

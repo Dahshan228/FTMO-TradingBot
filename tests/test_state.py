@@ -119,18 +119,30 @@ class TestHaltFlagPersistence:
     def test_round_trip_all_flags(self):
         db = _make_db()
         mgr = StateManager(db)
-        mgr.save_halt_flags(paused=True, killed=True, fetch_circuit_tripped=True)
-        assert mgr.load_halt_flags() == (True, True, True)
+        mgr.save_halt_flags(
+            paused=True, killed=True, fetch_circuit_tripped=True, manual_pause=True,
+        )
+        assert mgr.load_halt_flags() == (True, True, True, True)
 
     def test_defaults_when_missing(self):
         db = _make_db()
         mgr = StateManager(db)
-        assert mgr.load_halt_flags() == (False, False, False)
+        assert mgr.load_halt_flags() == (False, False, False, False)
 
     def test_mixed_flags_persist_independently(self):
         db = _make_db()
         mgr = StateManager(db)
         mgr.save_halt_flags(paused=True, killed=False, fetch_circuit_tripped=True)
-        assert mgr.load_halt_flags() == (True, False, True)
+        assert mgr.load_halt_flags() == (True, False, True, False)
         mgr.save_halt_flags(paused=False, killed=False, fetch_circuit_tripped=False)
-        assert mgr.load_halt_flags() == (False, False, False)
+        assert mgr.load_halt_flags() == (False, False, False, False)
+
+    def test_manual_pause_flag_persists(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        mgr.save_halt_flags(
+            paused=True, killed=False, fetch_circuit_tripped=False, manual_pause=True,
+        )
+        paused, killed, fetch, manual = mgr.load_halt_flags()
+        assert paused and manual
+        assert not killed and not fetch

@@ -76,6 +76,7 @@ class LiveTradingLoop:
         initial_paused: bool = False,
         initial_killed: bool = False,
         initial_fetch_circuit_tripped: bool = False,
+        initial_manual_pause: bool = False,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -94,6 +95,7 @@ class LiveTradingLoop:
         self._last_signal_score: float = 0.0
         self._paused = initial_paused
         self._killed = initial_killed
+        self._manual_pause = initial_manual_pause
         self._stop_requested = False
 
         live_cfg = config["live"]
@@ -822,7 +824,17 @@ class LiveTradingLoop:
                         # Residual shares landed on the broker before cancel/reject.
                         # Flatten them so engine and broker stay in sync — otherwise
                         # the orphan sits unwatched (no stops, no MTM, no kill switch).
-                        self._flatten_entry_partial(action.action, int(final.filled_qty))
+                        partial_fill_price = (
+                            float(final.filled_avg_price)
+                            if final.filled_avg_price
+                            else float(current_price)
+                        )
+                        self._flatten_entry_partial(
+                            action.action,
+                            int(final.filled_qty),
+                            entry_price=partial_fill_price,
+                            equity=float(equity),
+                        )
                     if final.status in ("rejected", "canceled", "expired"):
                         self._notifier.send_error(
                             f"Order {final.status}: {action.action} {qty} {self._symbol}",
@@ -1214,6 +1226,11 @@ class LiveTradingLoop:
         Returns True on a clean full fill, False otherwise. Non-fills are
         escalated via the caller's alert path; we do not retry here — the
         next tick's reconcile will re-attempt or downgrade to a manual flag.
+
+        On a clean flatten we also book the realised PnL (broker avg entry vs.
+        counter fill) through the risk manager and trade log — otherwise an
+        orphan that cost us real capital never shows up in daily-loss or
+        kill-switch accounting.
         """
         close_side = "sell" if broker_pos.side == "long" else "buy"
         try:
@@ -1230,6 +1247,25 @@ class LiveTradingLoop:
                 f"{final.filled_qty}/{broker_pos.qty})"
             )
             return False
+        exit_price = (
+            float(final.filled_avg_price)
+            if final.filled_avg_price
+            else float(broker_pos.current_price)
+        )
+        try:
+            equity = float(self._broker.get_account().equity)
+        except Exception:
+            logger.exception("auto_flatten_orphan: get_account failed — skipping PnL accounting")
+            equity = None
+        if equity is not None:
+            self._record_phantom_exit(
+                side=broker_pos.side,
+                qty=int(final.filled_qty or broker_pos.qty),
+                entry_price=float(broker_pos.avg_entry_price),
+                exit_price=exit_price,
+                equity=equity,
+                reason="orphan_flatten",
+            )
         return True
 
     def _wait_for_fill(self, order: Order) -> Order:
@@ -1281,7 +1317,14 @@ class LiveTradingLoop:
                 break
         return current
 
-    def _flatten_entry_partial(self, entry_side: str, filled_qty: int) -> None:
+    def _flatten_entry_partial(
+        self,
+        entry_side: str,
+        filled_qty: int,
+        *,
+        entry_price: float,
+        equity: float,
+    ) -> None:
         """Flatten a residual position left behind by a partially filled entry.
 
         Why: an entry that times out / cancels with filled_qty > 0 leaves shares
@@ -1289,6 +1332,14 @@ class LiveTradingLoop:
         kill-switch coverage. We submit a counter-order to flatten them so the
         engine-flat invariant holds. If the counter-order itself can't fully
         fill, we escalate loudly: operator must intervene.
+
+        The round-trip (partial entry → counter exit) typically realises a
+        small loss from slippage/commissions. Without flowing that loss back
+        through the risk manager and trade log, repeated partial-fill churn
+        would bleed capital while staying invisible to daily-loss and kill
+        switch guardrails. ``entry_price`` is the partial fill's avg fill and
+        ``equity`` is the account equity at entry time — we use both to book
+        a phantom exit sized as the partial's notional fraction of equity.
         """
         counter_side = "sell" if entry_side == "buy" else "buy"
         logger.warning(
@@ -1315,6 +1366,20 @@ class LiveTradingLoop:
                 "Manual reconcile required.",
                 context="partial_fill_stuck",
             )
+            return
+        exit_price = (
+            float(counter_final.filled_avg_price)
+            if counter_final.filled_avg_price
+            else float(entry_price)
+        )
+        self._record_phantom_exit(
+            side="long" if entry_side == "buy" else "short",
+            qty=int(counter_final.filled_qty or filled_qty),
+            entry_price=float(entry_price),
+            exit_price=exit_price,
+            equity=float(equity),
+            reason="partial_fill_flatten",
+        )
 
     def _handle_close_partial_fill(
         self,
@@ -1551,10 +1616,90 @@ class LiveTradingLoop:
         self._state.save_circuit_breaker(rm._stop_loss_times, rm._circuit_breaker_until)
         self._state.save_bar_count(self._bar_count)
 
+    def _record_phantom_exit(
+        self,
+        *,
+        side: str,
+        qty: int,
+        entry_price: float,
+        exit_price: float,
+        equity: float,
+        reason: str,
+    ) -> None:
+        """Book the PnL of an orphan/partial-fill round-trip through risk state.
+
+        These flattens never committed a position in the engine, so the normal
+        close path (``engine.commit`` → ``risk_manager.record_exit``) never
+        runs. Without this helper, repeated partial-fill or orphan churn bleeds
+        real capital that the daily-loss and kill-switch guardrails can't see.
+        We mirror the engine's account-weighted PnL formula: raw return
+        scaled by notional-as-fraction-of-equity. The exit reason is kept
+        distinct from ``stop_loss`` so the circuit breaker does not fire on
+        broker-side anomalies we did not strategically take.
+        """
+        if qty <= 0 or entry_price <= 0 or equity <= 0:
+            logger.warning(
+                f"phantom exit skipped: qty={qty} entry={entry_price} equity={equity}"
+            )
+            return
+        if side == "long":
+            raw_pnl = (exit_price - entry_price) / entry_price
+        else:
+            raw_pnl = (entry_price - exit_price) / entry_price
+        notional = qty * entry_price
+        size_frac = notional / equity
+        account_pnl = raw_pnl * size_frac
+        now = self._now()
+        rm = self._engine._risk_manager
+        rm.record_exit(account_pnl, reason, now)
+        self._engine.trade_log.append({
+            "side": side,
+            "entry_bar": self._bar_count,
+            "exit_bar": self._bar_count,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "entry_time": now,
+            "exit_time": now,
+            "pnl": raw_pnl,
+            "size": size_frac,
+            "exit_reason": reason,
+        })
+        self._persist_risk_state()
+        logger.warning(
+            f"Phantom exit booked ({reason}): {side} {qty} @ entry={entry_price:.2f} "
+            f"exit={exit_price:.2f} raw_pnl={raw_pnl:+.4f} "
+            f"account_pnl={account_pnl:+.4f}"
+        )
+        if account_pnl < 0:
+            try:
+                self._notifier.send_error(
+                    f"Phantom exit realised {account_pnl:+.4f} "
+                    f"({reason}, qty={qty}, entry={entry_price:.2f}, exit={exit_price:.2f}). "
+                    "Counted toward daily-loss / kill-switch guardrails.",
+                    context=reason,
+                )
+            except Exception:
+                logger.exception("Notifier failed on phantom exit")
+
     def _daily_reset(self) -> None:
-        """Reset daily state at market open (bar count kept monotonic for time-stop)."""
+        """Reset daily state at market open (bar count kept monotonic for time-stop).
+
+        A pause set by yesterday's daily-loss trip belongs to yesterday; clear it
+        now so the bot resumes trading on a fresh day. The kill switch and the
+        fetch-circuit pause are NOT daily — they persist until an operator acts.
+        A manual pause is also left alone (the operator explicitly asked for it).
+        """
         logger.info("Daily reset")
         self._engine._risk_manager.reset_daily()
+        if (
+            self._paused
+            and not self._killed
+            and not self._fetch_circuit_tripped
+            and not self._manual_pause
+        ):
+            logger.info("Clearing daily-loss pause at daily reset")
+            self._paused = False
+            self._save_halt_flags()
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00."""
@@ -1631,6 +1776,7 @@ class LiveTradingLoop:
                 paused=self._paused,
                 killed=self._killed,
                 fetch_circuit_tripped=self._fetch_circuit_tripped,
+                manual_pause=self._manual_pause,
             )
         except Exception:
             logger.exception("save_halt_flags failed")
@@ -1672,6 +1818,7 @@ class LiveTradingLoop:
 
     def _cmd_pause(self, cmd: Command) -> str:
         self._paused = True
+        self._manual_pause = True
         self._save_halt_flags()
         return "paused"
 
@@ -1679,6 +1826,7 @@ class LiveTradingLoop:
         if self._killed:
             raise RuntimeError("kill switch is active — restart the loop to resume trading")
         self._paused = False
+        self._manual_pause = False
         # Clear the data-outage flag on manual resume so downstream code does
         # not see a stuck flag after the operator has verified upstream health.
         self._fetch_circuit_tripped = False

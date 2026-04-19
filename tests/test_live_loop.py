@@ -152,6 +152,35 @@ class TestMarketCalendarHelpers:
         assert is_trading_day(date_t(2026, 12, 25)) is False  # Christmas
         assert is_trading_day(date_t(2026, 4, 15)) is True
 
+    def test_calendar_covers_2028_through_2030(self):
+        """Guard against the 2028+ cliff where NYSE holidays were previously open."""
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import effective_close, is_trading_day
+
+        # 2028: Jan 1 is Sat (not observed). MLK on Mon Jan 17.
+        assert is_trading_day(date_t(2028, 1, 17)) is False  # MLK
+        assert is_trading_day(date_t(2028, 7, 4)) is False   # Independence
+        assert is_trading_day(date_t(2028, 11, 23)) is False  # Thanksgiving
+        assert is_trading_day(date_t(2028, 12, 25)) is False  # Christmas
+        # 2029
+        assert is_trading_day(date_t(2029, 1, 1)) is False
+        assert is_trading_day(date_t(2029, 3, 30)) is False   # Good Friday
+        assert is_trading_day(date_t(2029, 11, 22)) is False  # Thanksgiving
+        # 2030
+        assert is_trading_day(date_t(2030, 1, 1)) is False
+        assert is_trading_day(date_t(2030, 7, 4)) is False    # Independence
+        assert is_trading_day(date_t(2030, 12, 25)) is False  # Christmas
+
+        # Early-close half-days resolve to 13:00.
+        assert effective_close(date_t(2028, 7, 3), "16:00") == "13:00"
+        assert effective_close(date_t(2029, 11, 23), "16:00") == "13:00"
+        assert effective_close(date_t(2030, 12, 24), "16:00") == "13:00"
+
+        # Regular weekdays still pass as trading days.
+        assert is_trading_day(date_t(2028, 4, 18)) is True
+        assert is_trading_day(date_t(2030, 6, 3)) is True
+
 
 class TestLiveTradingLoopActions:
     def test_converts_trade_action_to_order(self):
@@ -2171,3 +2200,214 @@ class TestForceClosePhantomPosition:
         notifier.send_error.assert_called_once()
         msg = notifier.send_error.call_args.args[0].lower()
         assert "phantom" in msg or "manual" in msg or "reconcile" in msg
+
+
+class TestDailyResetClearsDailyLossPause:
+    """MTM daily-loss halts must auto-clear at daily reset — otherwise the bot
+    stays permanently paused the next day unless an operator intervenes."""
+
+    def _make_loop(self, config, adapter=None, **kwargs):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter or MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            **kwargs,
+        )
+
+    def test_daily_loss_pause_clears_on_daily_reset(self):
+        """Pause that came from a daily-loss MTM trip must be wiped on new day."""
+        loop = self._make_loop(_make_config())
+        loop._paused = True  # Simulate a daily-loss pause from yesterday.
+        loop._manual_pause = False
+        loop._killed = False
+        loop._fetch_circuit_tripped = False
+
+        loop._daily_reset()
+
+        assert loop._paused is False
+
+    def test_manual_pause_survives_daily_reset(self):
+        """Operator-issued pauses persist — only daily-loss pauses auto-clear."""
+        loop = self._make_loop(_make_config())
+        loop._paused = True
+        loop._manual_pause = True
+        loop._killed = False
+        loop._fetch_circuit_tripped = False
+
+        loop._daily_reset()
+
+        assert loop._paused is True
+        assert loop._manual_pause is True
+
+    def test_fetch_circuit_pause_survives_daily_reset(self):
+        """Data-outage pauses require manual resume regardless of day rollover."""
+        loop = self._make_loop(_make_config())
+        loop._paused = True
+        loop._manual_pause = False
+        loop._killed = False
+        loop._fetch_circuit_tripped = True
+
+        loop._daily_reset()
+
+        assert loop._paused is True
+        assert loop._fetch_circuit_tripped is True
+
+    def test_kill_switch_blocks_pause_clear(self):
+        """Kill switch is permanent — daily reset cannot rehydrate trading."""
+        loop = self._make_loop(_make_config())
+        loop._paused = True
+        loop._killed = True
+        loop._manual_pause = False
+        loop._fetch_circuit_tripped = False
+
+        loop._daily_reset()
+
+        assert loop._paused is True
+        assert loop._killed is True
+
+    def test_cmd_pause_marks_manual(self):
+        """_cmd_pause must flag the pause as manual so it survives daily reset."""
+        from src.broker.control_bus import Command
+
+        loop = self._make_loop(_make_config())
+        cmd = Command(
+            id=1, command="pause", args={}, status="pending",
+            created_at=datetime.now(), created_by="test",
+        )
+        loop._cmd_pause(cmd)
+
+        assert loop._paused is True
+        assert loop._manual_pause is True
+
+    def test_cmd_resume_clears_manual_flag(self):
+        """After resume, a subsequent daily-loss pause should NOT be confused
+        for a lingering manual pause."""
+        from src.broker.control_bus import Command
+
+        loop = self._make_loop(_make_config())
+        loop._paused = True
+        loop._manual_pause = True
+        cmd = Command(
+            id=1, command="resume", args={}, status="pending",
+            created_at=datetime.now(), created_by="test",
+        )
+        loop._cmd_resume(cmd)
+
+        assert loop._paused is False
+        assert loop._manual_pause is False
+
+
+class TestPhantomExitAccounting:
+    """Orphan and partial-fill flattens realise real slippage on the broker.
+    That PnL must flow through the risk manager — otherwise repeated churn
+    never shows up in daily-loss or kill-switch accounting."""
+
+    def _make_loop(self, config, adapter):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_record_phantom_exit_long_loss_updates_risk_manager(self):
+        loop = self._make_loop(_make_config(), MockAdapter(equity=100_000))
+
+        loop._record_phantom_exit(
+            side="long", qty=10,
+            entry_price=470.0, exit_price=469.0,
+            equity=100_000.0, reason="partial_fill_flatten",
+        )
+
+        rm = loop._engine._risk_manager
+        # raw = (469 - 470)/470 = -0.002127...
+        # size_frac = 10*470/100_000 = 0.047
+        # account_pnl = -0.002127 * 0.047 ≈ -0.0001
+        assert rm._daily_pnl < 0
+        assert rm._cumulative_pnl < 0
+        assert rm._daily_pnl == pytest.approx((-1.0 / 470.0) * (4700.0 / 100_000.0), rel=1e-6)
+        # Trade log gets a visible entry.
+        assert len(loop._engine.trade_log) == 1
+        assert loop._engine.trade_log[0]["exit_reason"] == "partial_fill_flatten"
+
+    def test_record_phantom_exit_short_profit_updates_risk_manager(self):
+        loop = self._make_loop(_make_config(), MockAdapter(equity=100_000))
+
+        loop._record_phantom_exit(
+            side="short", qty=5,
+            entry_price=470.0, exit_price=469.0,
+            equity=100_000.0, reason="orphan_flatten",
+        )
+
+        rm = loop._engine._risk_manager
+        # Short from 470 to 469 → profit.
+        assert rm._daily_pnl > 0
+
+    def test_record_phantom_exit_not_stop_loss_no_circuit_breaker(self):
+        """A phantom exit must not increment the circuit-breaker stop-loss list;
+        it is a broker anomaly, not a strategic stop."""
+        loop = self._make_loop(_make_config(), MockAdapter(equity=100_000))
+
+        for _ in range(5):
+            loop._record_phantom_exit(
+                side="long", qty=10,
+                entry_price=470.0, exit_price=460.0,
+                equity=100_000.0, reason="orphan_flatten",
+            )
+
+        assert loop._engine._risk_manager._stop_loss_times == []
+
+    def test_orphan_flatten_books_pnl(self):
+        """Broker has an orphan long that closes under water — risk manager sees it."""
+        from src.broker.adapter import BrokerPosition
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=469.0)
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=470.0, current_price=469.0, unrealized_pnl=-10.0,
+        )
+        loop = self._make_loop(config, adapter)
+
+        ok = loop._auto_flatten_orphan(adapter._positions["SPY"])
+
+        assert ok is True
+        rm = loop._engine._risk_manager
+        # Long 470 → 469, 10 shares, $100k equity → small negative account pnl.
+        assert rm._daily_pnl < 0
+        assert len(loop._engine.trade_log) == 1
+        assert loop._engine.trade_log[0]["exit_reason"] == "orphan_flatten"
+
+    def test_partial_fill_flatten_books_pnl(self):
+        """Partial entry + counter-order flatten → real slippage reaches the RM."""
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.01
+        adapter = _PartialFillAdapter(
+            equity=100_000, fill_price=470.0, partial_fill_qty=5,
+        )
+        loop = self._make_loop(config, adapter)
+        # Partial entry at 470; MockAdapter fills counter at 470 too → zero PnL,
+        # but we still want the path to execute cleanly and record a trade entry.
+        from src.execution.engine import TradeAction
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        loop._execute_action(action, 470.0)
+
+        assert len(loop._engine.trade_log) == 1
+        tlog = loop._engine.trade_log[0]
+        assert tlog["exit_reason"] == "partial_fill_flatten"
+        assert tlog["size"] == pytest.approx(5 * 470.0 / 100_000.0)
