@@ -93,7 +93,12 @@ class LiveTradingLoop:
         self._tz = ZoneInfo(live_cfg.get("timezone", "US/Eastern"))
         self._fill_timeout_s = float(live_cfg.get("order_fill_timeout_s", 5.0))
         self._fill_poll_s = float(live_cfg.get("order_poll_interval_s", 0.5))
+        self._cancel_grace_s = float(live_cfg.get("order_cancel_grace_s", 2.0))
         self._max_notional_pct = float(live_cfg.get("max_notional_pct", 0.10))
+        # Daily ATR from >1 trading day ago gets discarded rather than reused.
+        # Market regimes shift; a week-old ATR would leave stops and sizing
+        # anchored to stale volatility. 0 = disable staleness check.
+        self._atr_max_staleness_days = int(live_cfg.get("atr_max_staleness_days", 1))
 
         self._model_path = model_path
         self._model = None
@@ -111,7 +116,11 @@ class LiveTradingLoop:
         self._atr_cache_date: date | None = None
         # Persists across trading days so a transient data outage falls back
         # to the last known good daily ATR rather than tightening stops.
+        # The date is the session the ATR was computed *for* (today when the
+        # fetch succeeded), so a fallback on day T can reuse a value cached on
+        # day T-1 but not one from a week ago.
         self._last_valid_daily_atr: float | None = None
+        self._last_valid_daily_atr_date: date | None = None
         self._atr_fallback_alerted_on: date | None = None
         # Data-outage circuit breaker: pause the loop after N consecutive
         # fetch failures so we do not operate half-degraded indefinitely.
@@ -277,6 +286,11 @@ class LiveTradingLoop:
             self._last_signal_score = signal_score
             atr = self._daily_atr(bars_fallback=bars)
 
+            # Mark-to-market before decide() so can_trade() inside the engine
+            # sees current unrealized drawdown on an open position.
+            self._update_unrealized_pnl(bar.close)
+            mtm_halted = self._check_mtm_kill_switch(now)
+
             news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
                 news_blocked, event_name = self._news_gate.should_block(now)
@@ -298,6 +312,9 @@ class LiveTradingLoop:
             for p in proposals:
                 if news_blocked and p.action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
+                    continue
+                if mtm_halted and p.action.action in ("buy", "sell"):
+                    logger.info(f"MTM halt suppressed entry: {p.action.action}")
                     continue
                 fill_price = self._execute_action(p.action, bar.close)
                 if fill_price is not None:
@@ -353,6 +370,9 @@ class LiveTradingLoop:
             self._last_signal_score = signal_score
             atr = self._daily_atr(bars_fallback=bars)
 
+            self._update_unrealized_pnl(close_price)
+            mtm_halted = self._check_mtm_kill_switch(now)
+
             news_blocked = False
             if self._config.get("news", {}).get("enabled", False):
                 news_blocked, event_name = self._news_gate.should_block(now)
@@ -374,6 +394,9 @@ class LiveTradingLoop:
             for p in proposals:
                 if news_blocked and p.action.action in ("buy", "sell"):
                     logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
+                    continue
+                if mtm_halted and p.action.action in ("buy", "sell"):
+                    logger.info(f"MTM halt suppressed entry: {p.action.action}")
                     continue
                 fill_price = self._execute_action(p.action, close_price)
                 if fill_price is not None:
@@ -554,6 +577,11 @@ class LiveTradingLoop:
             logger.info(
                 f"Multi-ticker fetch recovered after {self._fetch_failure_count} failures"
             )
+        # Clear the circuit flag on a good fetch. Without this, a stuck flag
+        # would gate any future logic that reads it even after data is healthy.
+        # The operator still has to un-pause via the dashboard (pause is a
+        # separate bit), so auto-clearing the flag does not auto-resume trading.
+        self._fetch_circuit_tripped = False
         self._fetch_failure_count = 0
         self._fetch_last_failure_tick = None
         self._fetch_last_error = None
@@ -645,13 +673,28 @@ class LiveTradingLoop:
             fetch_error = "multi-ticker fetch returned no data"
 
         def _fail_closed(reason: str) -> float:
-            if self._last_valid_daily_atr is not None:
+            if (
+                self._last_valid_daily_atr is not None
+                and self._last_valid_daily_atr_date is not None
+            ):
+                age_days = (today - self._last_valid_daily_atr_date).days
+                if self._atr_max_staleness_days <= 0 or age_days <= self._atr_max_staleness_days:
+                    logger.error(
+                        f"Daily ATR fail-closed: {reason}. Using last known good "
+                        f"ATR={self._last_valid_daily_atr:.4f} (age={age_days}d)"
+                    )
+                    self._alert_atr_fallback(reason, self._last_valid_daily_atr)
+                    return self._last_valid_daily_atr
                 logger.error(
-                    f"Daily ATR fail-closed: {reason}. Using last known good "
-                    f"ATR={self._last_valid_daily_atr:.4f}"
+                    f"Daily ATR fail-closed: {reason}. Cached ATR age={age_days}d "
+                    f"exceeds max {self._atr_max_staleness_days}d — returning 0.0 "
+                    f"(entries will be blocked)."
                 )
-                self._alert_atr_fallback(reason, self._last_valid_daily_atr)
-                return self._last_valid_daily_atr
+                self._alert_atr_fallback(
+                    f"{reason} (cache stale: {age_days}d > {self._atr_max_staleness_days}d)",
+                    0.0,
+                )
+                return 0.0
             logger.error(
                 f"Daily ATR fail-closed: {reason}. No prior ATR cached — "
                 f"returning 0.0 (entries will be blocked)."
@@ -687,6 +730,7 @@ class LiveTradingLoop:
         self._atr_cache_value = atr_val
         self._atr_cache_date = today
         self._last_valid_daily_atr = atr_val
+        self._last_valid_daily_atr_date = today
         return atr_val
 
     def _alert_atr_fallback(self, reason: str, used_atr: float) -> None:
@@ -721,6 +765,8 @@ class LiveTradingLoop:
             if action.action in ("buy", "sell"):
                 if self._paused or self._killed:
                     logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
+                    return None
+                if not self._reconcile_before_entry():
                     return None
                 qty = self._size_to_shares(action.size, equity, current_price, buying_power)
                 if qty <= 0:
@@ -903,12 +949,131 @@ class LiveTradingLoop:
             p.raw_pnl = raw_pnl
             p.action.price = fill_price
 
+    def _update_unrealized_pnl(self, current_price: float) -> None:
+        """Push current unrealized P&L into the risk manager for MTM gating.
+
+        Without this the kill-switch and daily-loss limits only trip on
+        realized exits — a deep intraday drawdown on an open position could
+        breach the loss ceiling before a stop fires. The fraction is
+        account-weighted ``raw_pnl * position.size`` so it combines linearly
+        with the realized tallies the risk manager already tracks.
+        """
+        rm = self._engine._risk_manager
+        pos = self._engine.position
+        if pos is None or pos.entry_price <= 0:
+            rm.update_unrealized(0.0)
+            return
+        if pos.side == "long":
+            raw_pnl = (current_price - pos.entry_price) / pos.entry_price
+        else:
+            raw_pnl = (pos.entry_price - current_price) / pos.entry_price
+        rm.update_unrealized(raw_pnl * pos.size)
+
+    def _check_mtm_kill_switch(self, now: datetime) -> bool:
+        """Trip kill switch / daily halt if current MTM has already breached.
+
+        Returns True if a halt condition was triggered (caller should not
+        submit new entries this tick). Existing stops still fire via the
+        normal exit path — this only blocks fresh exposure.
+        """
+        rm = self._engine._risk_manager
+        allowed, reason = rm.can_trade(now)
+        if allowed:
+            return False
+        if reason == "kill_switch" and not self._killed:
+            logger.error(
+                f"Kill switch tripped on MTM: cumulative+unrealized "
+                f"{rm._cumulative_pnl + rm._unrealized_pnl:+.4f}"
+            )
+            self._killed = True
+            self._paused = True
+            try:
+                self._notifier.send_error(
+                    "KILL SWITCH tripped on mark-to-market drawdown — "
+                    "trading halted. Position still armed with stops.",
+                    context="mtm_kill_switch",
+                )
+            except Exception:
+                logger.exception("Notifier failed on MTM kill switch")
+        elif reason == "daily_loss" and not self._paused:
+            logger.error(
+                f"Daily loss limit tripped on MTM: daily+unrealized "
+                f"{rm._daily_pnl + rm._unrealized_pnl:+.4f}"
+            )
+            self._paused = True
+            try:
+                self._notifier.send_error(
+                    "Daily loss limit tripped on mark-to-market drawdown — "
+                    "new entries halted for the day.",
+                    context="mtm_daily_loss",
+                )
+            except Exception:
+                logger.exception("Notifier failed on MTM daily-loss")
+        return True
+
+    def _reconcile_before_entry(self) -> bool:
+        """Verify broker-engine position parity before placing a new entry.
+
+        The timeout path cancels pending orders, but a race remains: Alpaca
+        could fill just before the cancel request lands. If engine believes
+        it's flat while the broker holds shares, a fresh Kelly entry would
+        stack exposure on top of the orphan. Abort the entry and alert so an
+        operator can reconcile manually.
+
+        Returns True when it is safe to submit the entry, False otherwise.
+        """
+        try:
+            broker_pos = self._broker.get_position(self._symbol)
+        except BrokerAPIError as exc:
+            logger.error(f"Pre-entry get_position failed: {exc} — skipping entry")
+            self._notifier.send_error(
+                f"Pre-entry reconcile failed ({exc}) — entry skipped",
+                context="reconcile_entry",
+            )
+            return False
+
+        engine_pos = self._engine.position
+        if broker_pos is None:
+            return True
+
+        if engine_pos is None:
+            logger.error(
+                f"Orphan broker position detected: {broker_pos.side} {broker_pos.qty} "
+                f"{self._symbol} — engine is flat. Skipping entry."
+            )
+            self._notifier.send_error(
+                f"Orphan broker position ({broker_pos.side} {broker_pos.qty} "
+                f"{self._symbol}) — entry skipped; run reconcile",
+                context="orphan_position",
+            )
+            return False
+
+        if broker_pos.side != engine_pos.side:
+            logger.error(
+                f"Side mismatch: broker={broker_pos.side} engine={engine_pos.side} "
+                f"— skipping entry"
+            )
+            self._notifier.send_error(
+                f"Broker/engine side mismatch (broker={broker_pos.side}, "
+                f"engine={engine_pos.side}) — entry skipped; reconcile required",
+                context="side_mismatch",
+            )
+            return False
+
+        return True
+
     def _wait_for_fill(self, order: Order) -> Order:
         """Poll broker until the order reaches a terminal state or timeout.
 
         Terminal = filled, rejected, canceled, expired. Anything else
         (``new``, ``accepted``, ``partially_filled``, ``pending_new``) keeps
         us waiting up to ``order_fill_timeout_s``.
+
+        On timeout, we actively cancel the order and poll briefly for a
+        terminal status. Without the cancel, Alpaca could still fill a pending
+        order after we've returned control — the engine would then believe it
+        is flat while the broker carries shares, and the next Kelly entry
+        would stack exposure on top of an orphan fill.
         """
         terminal = {"filled", "rejected", "canceled", "expired"}
         if order.status in terminal:
@@ -922,6 +1087,27 @@ class LiveTradingLoop:
                 current = self._broker.get_order(current.id)
             except Exception as e:
                 logger.warning(f"get_order({current.id}) failed: {e}")
+                return current
+
+        if current.status in terminal:
+            return current
+
+        logger.warning(
+            f"Order {current.id} still {current.status} after {self._fill_timeout_s}s — "
+            f"attempting cancel to prevent orphan fill"
+        )
+        try:
+            self._broker.cancel_order(current.id)
+        except Exception as e:
+            logger.warning(f"cancel_order({current.id}) failed: {e}")
+
+        cancel_deadline = time.monotonic() + self._cancel_grace_s
+        while current.status not in terminal and time.monotonic() < cancel_deadline:
+            time.sleep(self._fill_poll_s)
+            try:
+                current = self._broker.get_order(current.id)
+            except Exception as e:
+                logger.warning(f"post-cancel get_order({current.id}) failed: {e}")
                 break
         return current
 
@@ -1182,6 +1368,9 @@ class LiveTradingLoop:
         if self._killed:
             raise RuntimeError("kill switch is active — restart the loop to resume trading")
         self._paused = False
+        # Clear the data-outage flag on manual resume so downstream code does
+        # not see a stuck flag after the operator has verified upstream health.
+        self._fetch_circuit_tripped = False
         return "resumed"
 
     def _cmd_kill_switch(self, cmd: Command) -> str:

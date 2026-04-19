@@ -6,12 +6,16 @@ from datetime import datetime, timedelta
 class RiskManager:
     """Stateful risk manager enforcing three independent trading halts:
 
-    - Kill switch: cumulative P&L loss >= kill_switch_pct → halt permanently
-      (only cleared by re-instantiation, NOT by reset_daily).
-    - Daily loss limit: daily P&L loss >= daily_loss_limit_pct → halt until
-      reset_daily() is called.
+    - Kill switch: (realized + unrealized) cumulative loss >= kill_switch_pct
+      → halt permanently (only cleared by re-instantiation).
+    - Daily loss limit: (realized + unrealized) daily loss >= daily_loss_limit_pct
+      → halt until reset_daily() is called.
     - Circuit breaker: N stop-loss exits within a rolling window → block for
       2 hours. Cleared by reset_daily() or after the cooldown expires.
+
+    Unrealized P&L is tracked via ``update_unrealized(pnl_fraction)`` — the live
+    loop calls this each bar so an intraday drawdown on an open position trips
+    the limits before the stop fires. Realized P&L comes from ``record_exit``.
     """
 
     _CB_COOLDOWN_HOURS = 2
@@ -31,6 +35,7 @@ class RiskManager:
         self._stop_loss_times: list[datetime] = []
         self._cumulative_pnl: float = 0.0
         self._daily_pnl: float = 0.0
+        self._unrealized_pnl: float = 0.0
         self._circuit_breaker_until: datetime | None = None
 
     # ------------------------------------------------------------------
@@ -43,14 +48,16 @@ class RiskManager:
         reason is "" when trading is allowed, otherwise one of:
         "kill_switch", "daily_loss", "circuit_breaker".
 
-        Check order: kill_switch → daily_loss_limit → circuit_breaker.
+        Check order: kill_switch → daily_loss_limit → circuit_breaker. Both
+        kill-switch and daily-loss include ``_unrealized_pnl`` so intraday
+        drawdown on an open position trips limits before the stop fires.
         """
         # 1. Kill switch — permanent until re-instantiation
-        if self._cumulative_pnl <= -abs(self._kill_switch_pct):
+        if (self._cumulative_pnl + self._unrealized_pnl) <= -abs(self._kill_switch_pct):
             return False, "kill_switch"
 
         # 2. Daily loss limit
-        if self._daily_pnl <= -abs(self._daily_loss_limit_pct):
+        if (self._daily_pnl + self._unrealized_pnl) <= -abs(self._daily_loss_limit_pct):
             return False, "daily_loss"
 
         # 3. Circuit breaker
@@ -63,18 +70,32 @@ class RiskManager:
         """Update internal state after a trade exit.
 
         Only "stop_loss" exit_reason counts toward the circuit breaker.
+        Unrealized P&L is cleared — the position that produced it is gone,
+        and the live loop resets it to 0 anyway once engine.position is None.
         """
         self._cumulative_pnl += pnl
         self._daily_pnl += pnl
+        self._unrealized_pnl = 0.0
 
         if exit_reason == "stop_loss":
             self._stop_loss_times.append(exit_time)
+
+    def update_unrealized(self, pnl_fraction: float) -> None:
+        """Set current unrealized P&L as account-weighted fraction.
+
+        Called each bar by the live loop with
+        ``raw_pnl * position_size`` so the kill-switch and daily-loss checks
+        see the intraday drawdown of any open position. Reset to 0 when the
+        position is flat.
+        """
+        self._unrealized_pnl = pnl_fraction
 
     def reset_daily(self) -> None:
         """Reset daily state.
 
         Resets: daily P&L, stop-loss timestamps, circuit breaker cooldown.
-        Does NOT reset cumulative P&L (kill switch is unaffected).
+        Does NOT reset cumulative P&L (kill switch is unaffected) or
+        unrealized P&L (driven by position state, cleared separately).
         """
         self._daily_pnl = 0.0
         self._stop_loss_times = []

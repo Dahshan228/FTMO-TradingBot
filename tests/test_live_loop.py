@@ -445,6 +445,56 @@ class TestDailyATR:
 
         assert loop._daily_atr() == pytest.approx(10.0, rel=1e-3)
 
+    def test_fallback_expires_after_max_staleness(self):
+        """Last known good ATR older than atr_max_staleness_days is dropped."""
+        config = _make_config()
+        good_daily = self._make_daily()
+
+        class FlakyFetcher:
+            def __init__(self):
+                self.fail = False
+
+            def fetch(self):
+                return {} if self.fail else {"SPY": good_daily}
+
+        fetcher = FlakyFetcher()
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=fetcher)
+
+        first = loop._daily_atr()
+        assert first == pytest.approx(10.0, rel=1e-3)
+        # Force the cached date back by 5 trading days (> default max=1).
+        loop._last_valid_daily_atr_date = loop._now().date() - timedelta(days=5)
+        loop._atr_cache_date = None
+        loop._atr_cache_value = None
+        fetcher.fail = True
+
+        stale = loop._daily_atr()
+        assert stale == 0.0, "Stale ATR must be dropped to block entries"
+
+    def test_fallback_allowed_within_max_staleness(self):
+        """Cached ATR from yesterday is still usable (default max=1)."""
+        config = _make_config()
+        good_daily = self._make_daily()
+
+        class FlakyFetcher:
+            def __init__(self):
+                self.fail = False
+
+            def fetch(self):
+                return {} if self.fail else {"SPY": good_daily}
+
+        fetcher = FlakyFetcher()
+        loop = self._make_loop(config, MockAdapter(equity=100_000), fetcher=fetcher)
+
+        loop._daily_atr()
+        # Exactly one day stale — within the default limit.
+        loop._last_valid_daily_atr_date = loop._now().date() - timedelta(days=1)
+        loop._atr_cache_date = None
+        loop._atr_cache_value = None
+        fetcher.fail = True
+
+        assert loop._daily_atr() == pytest.approx(10.0, rel=1e-3)
+
     def test_alerts_on_atr_fallback(self):
         """Fail-closed path must fire a Discord alert so operators notice."""
         config = _make_config()
@@ -554,6 +604,97 @@ class TestFillAwareCommit:
         action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.00)
         result = loop._execute_action(action, 470.00)
         assert result == pytest.approx(470.15)
+
+    def test_timeout_cancels_pending_order(self):
+        """Timed-out orders must be actively canceled to prevent orphan fills."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["live"]["order_poll_interval_s"] = 0.01
+        config["live"]["order_fill_timeout_s"] = 0.05
+        config["live"]["order_cancel_grace_s"] = 0.05
+        adapter = MockAdapter(
+            equity=100_000,
+            fill_price=470.0,
+            submit_status="accepted",
+            fill_on_get=False,
+        )
+        loop = self._make_loop(config, adapter)
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        assert loop._execute_action(action, 470.0) is None
+        assert len(adapter.order_history) == 1
+        assert adapter.order_history[0].status == "canceled"
+
+    def test_update_unrealized_pnl_reflects_open_position(self):
+        """MTM of an open long position: (price - entry) / entry * size."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        config = _make_config()
+        loop = self._make_loop(config, MockAdapter(equity=100_000))
+        loop._engine.position = Position(
+            side="long", entry_price=400.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=400.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+        loop._update_unrealized_pnl(380.0)
+        # raw_pnl = -5%, size = 0.10 → -0.5%
+        assert loop._engine._risk_manager._unrealized_pnl == pytest.approx(-0.005)
+
+    def test_update_unrealized_pnl_is_zero_when_flat(self):
+        config = _make_config()
+        loop = self._make_loop(config, MockAdapter(equity=100_000))
+        loop._engine.position = None
+        loop._engine._risk_manager._unrealized_pnl = -0.04  # stale value
+        loop._update_unrealized_pnl(480.0)
+        assert loop._engine._risk_manager._unrealized_pnl == 0.0
+
+    def test_mtm_kill_switch_blocks_new_entries(self):
+        """A simulated MTM drawdown past the kill-switch limit halts trading."""
+        config = _make_config()
+        loop = self._make_loop(config, MockAdapter(equity=100_000))
+        loop._notifier.send_error = MagicMock()
+
+        # Simulate deep unrealized drawdown past the 6% kill switch.
+        loop._engine._risk_manager.update_unrealized(-0.07)
+        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+
+        assert halted is True
+        assert loop._killed is True
+        assert loop._paused is True
+        assert loop._notifier.send_error.called
+
+    def test_reconcile_before_entry_blocks_orphan(self):
+        """Broker has a position engine doesn't know about → entry aborted."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        # Seed broker with a position that the engine is unaware of — mirrors
+        # the post-timeout race where Alpaca filled our "canceled" order.
+        adapter._positions["SPY"] = __import__(
+            "src.broker.adapter", fromlist=["BrokerPosition"]
+        ).BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=468.0, current_price=470.0, unrealized_pnl=20.0,
+        )
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+
+        action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+        result = loop._execute_action(action, 470.0)
+        assert result is None
+        # No new order was submitted — only the pre-existing position remains.
+        assert len(adapter.order_history) == 0
+        assert loop._notifier.send_error.called
+        ctx = loop._notifier.send_error.call_args.kwargs.get("context", "")
+        assert "orphan" in ctx or "reconcile" in ctx
 
 
 class TestFetchCircuitBreaker:
@@ -668,6 +809,55 @@ class TestFetchCircuitBreaker:
         assert result != {}
         assert loop._fetch_failure_count == 0
         assert loop._fetch_last_failure_tick is None
+
+    def test_healthy_fetch_clears_tripped_flag(self):
+        """After tripping, a successful fetch must clear the tripped flag too."""
+        config = _make_config()
+        config["live"]["fetch_circuit_threshold"] = 2
+
+        class FlakyFetcher:
+            def __init__(self):
+                self.fail = True
+
+            def fetch(self):
+                return {} if self.fail else {"SPY": pd.DataFrame(
+                    {"timestamp": pd.bdate_range("2024-01-02", periods=30),
+                     "open": [400.0] * 30, "high": [405.0] * 30,
+                     "low": [395.0] * 30, "close": [400.0] * 30,
+                     "volume": [1_000_000] * 30}
+                )}
+
+        fetcher = FlakyFetcher()
+        loop = self._make_loop(config, fetcher)
+
+        for _ in range(2):
+            loop._bar_count += 1
+            loop._fetch_multi()
+        assert loop._fetch_circuit_tripped is True
+
+        fetcher.fail = False
+        loop._bar_count += 1
+        loop._fetch_multi()
+
+        assert loop._fetch_circuit_tripped is False
+
+    def test_resume_command_clears_tripped_flag(self):
+        """_cmd_resume clears pause AND the stale circuit flag so downstream gates
+        do not remain armed after the operator has verified data health."""
+        from src.broker.control_bus import Command
+
+        config = _make_config()
+        loop = self._make_loop(config, fetcher=None)
+        loop._fetch_circuit_tripped = True
+        loop._paused = True
+
+        result = loop._cmd_resume(Command(
+            id=0, command="resume", args={}, status="pending",
+            created_at=datetime(2026, 4, 18, 10, 0), created_by="test",
+        ))
+        assert result == "resumed"
+        assert loop._paused is False
+        assert loop._fetch_circuit_tripped is False
 
     def test_fetcher_exception_counts_as_failure(self):
         config = _make_config()
@@ -1074,8 +1264,10 @@ class TestStreamHandler:
         rm = MagicMock()
         rm._cumulative_pnl = 0.0
         rm._daily_pnl = 0.0
+        rm._unrealized_pnl = 0.0
         rm._stop_loss_times = []
         rm._circuit_breaker_until = None
+        rm.can_trade.return_value = (True, "")
         engine_mock._risk_manager = rm
         engine_mock.trade_log = []
 
@@ -1162,8 +1354,10 @@ class TestNewsGateAllowsExits:
         rm = MagicMock()
         rm._cumulative_pnl = 0.0
         rm._daily_pnl = 0.0
+        rm._unrealized_pnl = 0.0
         rm._stop_loss_times = []
         rm._circuit_breaker_until = None
+        rm.can_trade.return_value = (True, "")
         engine_mock._risk_manager = rm
         engine_mock.trade_log = []
         return engine_mock

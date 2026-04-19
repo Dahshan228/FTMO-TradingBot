@@ -67,7 +67,10 @@ class MockAdapter(BrokerAdapter):
         return order
 
     def cancel_order(self, order_id: str) -> None:
-        pass
+        for o in self.order_history:
+            if o.id == order_id and o.status not in ("filled", "rejected", "expired"):
+                o.status = "canceled"
+                return
 
     def get_order(self, order_id: str) -> Order:
         for o in self.order_history:

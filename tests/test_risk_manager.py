@@ -147,3 +147,47 @@ class TestCanTrade:
         allowed, reason = rm.can_trade(BASE_TIME)
         assert allowed is True
         assert reason == ""
+
+
+class TestUnrealizedPnL:
+    """MTM checks: intraday drawdown on an open position must trip limits
+    before the stop fires or the exit is recorded."""
+
+    def test_unrealized_drawdown_trips_daily_loss(self):
+        rm = make_manager(kill_switch_pct=0.10, daily_loss_limit_pct=0.03)
+        rm.update_unrealized(-0.04)
+        allowed, reason = rm.can_trade(BASE_TIME)
+        assert allowed is False
+        assert reason == "daily_loss"
+
+    def test_unrealized_drawdown_trips_kill_switch(self):
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.10)
+        rm.update_unrealized(-0.07)
+        allowed, reason = rm.can_trade(BASE_TIME)
+        assert allowed is False
+        assert reason == "kill_switch"
+
+    def test_combined_realized_and_unrealized(self):
+        """Realized + unrealized together exceed limit even if each is fine alone."""
+        rm = make_manager(kill_switch_pct=0.10, daily_loss_limit_pct=0.03)
+        rm.record_exit(-0.02, "stop_loss", BASE_TIME)
+        # record_exit clears unrealized — re-arm it after the realized hit
+        rm.update_unrealized(-0.02)
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is False
+        assert reason == "daily_loss"
+
+    def test_update_unrealized_reversible(self):
+        """Unrealized recovering back above the limit re-allows trading."""
+        rm = make_manager(kill_switch_pct=0.10, daily_loss_limit_pct=0.03)
+        rm.update_unrealized(-0.04)
+        assert rm.can_trade(BASE_TIME)[0] is False
+        rm.update_unrealized(-0.01)
+        assert rm.can_trade(BASE_TIME)[0] is True
+
+    def test_record_exit_clears_unrealized(self):
+        """Closing the position zeroes unrealized so it doesn't double-count."""
+        rm = make_manager()
+        rm.update_unrealized(-0.02)
+        rm.record_exit(-0.02, "stop_loss", BASE_TIME)
+        assert rm._unrealized_pnl == 0.0

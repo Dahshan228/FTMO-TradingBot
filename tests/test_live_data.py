@@ -87,7 +87,92 @@ class TestMultiTickerFetcher:
             fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30)
             bars = fetcher.fetch()
 
-        assert bars == {}, "partial failure should return empty dict so caller falls back"
+        assert bars == {}, "partial failure on first fetch (no cache) should fail closed"
+
+    def test_uses_cached_copy_on_non_primary_failure(self):
+        """Once cached, a non-primary ticker failure falls back to the last good copy."""
+        tickers = ["SPY", "^VIX"]
+        fail_vix = {"flag": False}
+
+        def _flaky(ticker, start, end=None):
+            if ticker == "^VIX" and fail_vix["flag"]:
+                raise RuntimeError("VIX feed blip")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30)
+            first = fetcher.fetch()
+            assert set(first.keys()) == set(tickers)
+            # Force cache expiry so the next call re-fetches — simulate a new trading day.
+            fetcher._cached_on = date.today() - timedelta(days=1)
+            fail_vix["flag"] = True
+            second = fetcher.fetch()
+
+        assert set(second.keys()) == set(tickers), (
+            "Non-primary failure should fall back to cached copy, not zero out signal"
+        )
+        assert not second["^VIX"].empty
+
+    def test_primary_failure_with_stale_cache_fails_closed(self):
+        """SPY cache older than max_staleness must not be reused on fetch failure."""
+        tickers = ["SPY", "^VIX"]
+        fail_spy = {"flag": False}
+
+        def _flaky(ticker, start, end=None):
+            if ticker == "SPY" and fail_spy["flag"]:
+                raise RuntimeError("SPY feed down")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30, max_staleness_days=1)
+            fetcher.fetch()
+            # Both SPY and the fetcher stamp aged past the staleness window.
+            fetcher._cache_dates["SPY"] = date.today() - timedelta(days=5)
+            fetcher._cached_on = date.today() - timedelta(days=1)
+            fail_spy["flag"] = True
+            result = fetcher.fetch()
+
+        assert result == {}, "Stale primary cache must fail closed"
+
+    def test_primary_failure_with_fresh_cache_is_reused(self):
+        """Same-day SPY cache IS reusable: morning fetch ok, afternoon retry failed."""
+        tickers = ["SPY", "^VIX"]
+        fail_spy = {"flag": False}
+
+        def _flaky(ticker, start, end=None):
+            if ticker == "SPY" and fail_spy["flag"]:
+                raise RuntimeError("transient SPY hiccup")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30)
+            fetcher.fetch()
+            fetcher._cached_on = date.today() - timedelta(days=1)
+            fail_spy["flag"] = True
+            result = fetcher.fetch()
+
+        assert "SPY" in result and not result["SPY"].empty
+
+    def test_cache_expires_after_max_staleness(self):
+        """A cached copy too old to reuse triggers fail-closed on the next outage."""
+        tickers = ["SPY", "^VIX"]
+        fail_vix = {"flag": False}
+
+        def _flaky(ticker, start, end=None):
+            if ticker == "^VIX" and fail_vix["flag"]:
+                raise RuntimeError("still down")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30, max_staleness_days=2)
+            fetcher.fetch()
+            # Age the VIX cache beyond the configured limit.
+            fetcher._cache_dates["^VIX"] = date.today() - timedelta(days=10)
+            fetcher._cached_on = date.today() - timedelta(days=1)
+            fail_vix["flag"] = True
+            result = fetcher.fetch()
+
+        assert result == {}, "Cache older than max_staleness_days must not be reused"
 
     def test_lookback_start_date_applied(self):
         """Fetcher should request roughly lookback_days of history."""
