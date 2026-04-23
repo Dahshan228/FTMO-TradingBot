@@ -315,11 +315,25 @@ def main() -> None:
     sizing_equity: float | None = None
     try:
         sizing_equity = float(broker.get_account().equity)
-    except Exception as exc:  # noqa: BLE001 — best-effort for qty check only
-        logger.warning(
-            f"Could not fetch account equity for qty reconciliation: {exc}. "
-            "Skipping qty check; side and price mismatch still halt."
-        )
+    except Exception as exc:  # noqa: BLE001 — we handle either outcome below.
+        # Unknown equity + a live position (either side) means we cannot
+        # verify qty matches the Kelly-sized expectation. Trading from that
+        # state risks applying Kelly fractions to a mis-sized position, so
+        # we halt rather than silently skip the check. Only the
+        # both-sides-flat case is safe to continue with no equity reading.
+        both_flat = saved_pos is None and broker_pos is None
+        if both_flat:
+            logger.warning(
+                f"Could not fetch account equity: {exc}. Both sides flat — "
+                "continuing with no qty reconciliation needed."
+            )
+        else:
+            logger.error(
+                f"Startup reconciliation failed: account equity fetch raised {exc} "
+                "while a position is open. Refusing to start — qty sizing cannot "
+                "be verified without equity. Resolve broker connectivity and retry."
+            )
+            sys.exit(1)
     reconcile_status, reconcile_message = reconcile_startup(
         saved_pos=saved_pos,
         broker_pos=broker_pos,

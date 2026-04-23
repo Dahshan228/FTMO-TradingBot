@@ -139,7 +139,20 @@ class LiveTradingLoop:
         # day T-1 but not one from a week ago.
         self._last_valid_daily_atr: float | None = None
         self._last_valid_daily_atr_date: date | None = None
-        self._atr_fallback_alerted_on: date | None = None
+        # Degraded-mode flags surfaced to the dashboard via heartbeat writes.
+        # Set when the relevant compute falls back, cleared on next successful
+        # result — the dashboard reads these to show amber badges so operators
+        # see a degraded session without tailing the log.
+        self._signal_fallback_active: bool = False
+        self._atr_fallback_active: bool = False
+        # Per-context alert throttle. Prevents a sustained upstream data outage
+        # from paging Discord on every tick — a single failure mode would
+        # otherwise produce 26+ identical alerts per session. Keyed by context
+        # string, stores the monotonic second-count of the last send.
+        self._alert_throttle: dict[str, float] = {}
+        self._alert_throttle_window_s = float(
+            live_cfg.get("alert_throttle_window_s", 900.0)  # 15 min default
+        )
         # Data-outage circuit breaker: pause the loop after N consecutive
         # fetch failures so we do not operate half-degraded indefinitely.
         self._fetch_failure_count: int = 0
@@ -533,6 +546,7 @@ class LiveTradingLoop:
             if not multi_bars:
                 detail = self._fetch_last_error or "multi-ticker fetch returned no data"
                 logger.error(f"MultiTickerFetcher returned no data — signal falling back to 0.0 ({detail})")
+                self._signal_fallback_active = True
                 self._alert_signal_fallback(detail)
                 return 0.0
 
@@ -542,6 +556,7 @@ class LiveTradingLoop:
             features_df = compute_features(multi_bars)
             if features_df.empty:
                 logger.error("Feature engine returned empty DataFrame — signal falling back to 0.0")
+                self._signal_fallback_active = True
                 self._alert_signal_fallback("feature engine returned empty DataFrame")
                 return 0.0
             cols = self._feature_cols or [c for c in features_df.columns if c != "timestamp"]
@@ -561,12 +576,14 @@ class LiveTradingLoop:
             score = predict_signal(self._model_path, latest[cols].iloc[0])
             self._signal_cache_score = score
             self._signal_cache_date = today
+            self._signal_fallback_active = False
             logger.info(f"Signal score: {score:+.3f}")
             if self._metrics is not None:
                 self._metrics.record_signal(self._now(), score)
             return score
         except Exception as e:
             logger.exception(f"Signal computation failed: {e}")
+            self._signal_fallback_active = True
             self._alert_signal_fallback(f"{type(e).__name__}: {e}")
             return 0.0
 
@@ -645,14 +662,31 @@ class LiveTradingLoop:
         except Exception:
             logger.exception("Notifier failed while reporting fetch circuit trip")
 
+    def _should_send_alert(self, context: str) -> bool:
+        """Rate-limiter for operational alerts.
+
+        A sustained upstream outage would otherwise fire on every tick (26 per
+        session) with the same context, drowning real signals. The first
+        failure in a context passes through; repeats within the throttle
+        window are suppressed. A successful recovery (caller clears the
+        failure state) resets the throttle next time it trips.
+        """
+        now_s = time.monotonic()
+        last = self._alert_throttle.get(context)
+        if last is not None and (now_s - last) < self._alert_throttle_window_s:
+            return False
+        self._alert_throttle[context] = now_s
+        return True
+
     def _alert_signal_fallback(self, detail: str) -> None:
         """Notify operators when signal computation falls back to 0.0.
 
         A silently-zeroed signal keeps the bot flat without operator awareness,
-        which means data/model issues can persist unseen. We alert through
-        Discord on every fallback path other than the benign 'no settled row
-        yet' case handled by the caller.
+        which means data/model issues can persist unseen. Throttled per
+        context so a multi-hour outage doesn't spam Discord on every tick.
         """
+        if not self._should_send_alert("compute_signal"):
+            return
         try:
             self._notifier.send_error(
                 f"Signal fell back to 0.0 — bot will not trade until resolved. {detail}",
@@ -709,6 +743,7 @@ class LiveTradingLoop:
             fetch_error = "multi-ticker fetch returned no data"
 
         def _fail_closed(reason: str) -> float:
+            self._atr_fallback_active = True
             if (
                 self._last_valid_daily_atr is not None
                 and self._last_valid_daily_atr_date is not None
@@ -767,17 +802,27 @@ class LiveTradingLoop:
         self._atr_cache_date = today
         self._last_valid_daily_atr = atr_val
         self._last_valid_daily_atr_date = today
+        self._atr_fallback_active = False
         return atr_val
 
     def _alert_atr_fallback(self, reason: str, used_atr: float) -> None:
-        """Alert once per trading day when daily ATR falls back."""
-        today = self._now().date()
-        if self._atr_fallback_alerted_on == today:
+        """Alert when daily ATR falls back, throttled per context.
+
+        Message includes cache age (when available) so operators see how stale
+        the fallback value is without grepping logs. A used_atr of 0.0 means
+        the fallback is blocking entries entirely — loud wording so it doesn't
+        read as a benign notice.
+        """
+        if not self._should_send_alert("daily_atr_fallback"):
             return
-        self._atr_fallback_alerted_on = today
+        age_days: int | None = None
+        if self._last_valid_daily_atr_date is not None:
+            age_days = (self._now().date() - self._last_valid_daily_atr_date).days
+        age_str = f" (cached age={age_days}d)" if age_days is not None else ""
+        severity = "BLOCKED" if used_atr <= 0 else "DEGRADED"
         try:
             self._notifier.send_error(
-                f"Daily ATR fail-closed: {reason}. Using ATR={used_atr:.4f}",
+                f"Daily ATR {severity}: {reason}. Using ATR={used_atr:.4f}{age_str}",
                 context="daily_atr_fallback",
             )
         except Exception:
@@ -1765,6 +1810,20 @@ class LiveTradingLoop:
             self._state.set_state("paused", "1" if self._paused else "0")
             self._state.set_state("model_path", self._model_path or "")
             self._state.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
+            self._state.set_state(
+                "fetch_circuit_tripped", "1" if self._fetch_circuit_tripped else "0"
+            )
+            self._state.set_state(
+                "signal_fallback_active", "1" if self._signal_fallback_active else "0"
+            )
+            self._state.set_state(
+                "atr_fallback_active", "1" if self._atr_fallback_active else "0"
+            )
+            if self._last_valid_daily_atr_date is not None:
+                age = (self._now().date() - self._last_valid_daily_atr_date).days
+                self._state.set_state("atr_staleness_age_days", str(age))
+            else:
+                self._state.set_state("atr_staleness_age_days", "")
             self._save_halt_flags()
         except Exception:
             logger.exception("heartbeat write failed")

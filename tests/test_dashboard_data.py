@@ -242,6 +242,42 @@ class TestLoopStatus:
         s = loop_status(db)
         assert s["is_alive"] is False
 
+    def test_degraded_flags_default_false(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", datetime.now().isoformat())
+        s = loop_status(db)
+        assert s["fetch_circuit_tripped"] is False
+        assert s["signal_fallback_active"] is False
+        assert s["atr_fallback_active"] is False
+        assert s["degraded"] is False
+        assert s["atr_staleness_age_days"] is None
+
+    def test_fetch_circuit_flag_surfaces(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", datetime.now().isoformat())
+        db.set_state("fetch_circuit_tripped", "1")
+        s = loop_status(db)
+        assert s["fetch_circuit_tripped"] is True
+        assert s["degraded"] is True
+
+    def test_atr_fallback_with_age(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", datetime.now().isoformat())
+        db.set_state("atr_fallback_active", "1")
+        db.set_state("atr_staleness_age_days", "2")
+        s = loop_status(db)
+        assert s["atr_fallback_active"] is True
+        assert s["atr_staleness_age_days"] == 2
+        assert s["degraded"] is True
+
+    def test_signal_fallback_flag_surfaces(self):
+        db = _make_db()
+        db.set_state("heartbeat_iso", datetime.now().isoformat())
+        db.set_state("signal_fallback_active", "1")
+        s = loop_status(db)
+        assert s["signal_fallback_active"] is True
+        assert s["degraded"] is True
+
 
 class TestRecentOrders:
     def test_empty_when_no_table(self):

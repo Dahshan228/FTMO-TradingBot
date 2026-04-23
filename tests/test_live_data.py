@@ -174,6 +174,73 @@ class TestMultiTickerFetcher:
 
         assert result == {}, "Cache older than max_staleness_days must not be reused"
 
+    def test_primary_retries_on_transient_failure(self):
+        """A transient SPY miss on the first attempt retries and recovers — an
+        upstream blip should not fail the whole pull and trip the circuit."""
+        tickers = ["SPY", "^VIX"]
+        attempts = {"SPY": 0}
+
+        def _flaky(ticker, start, end=None):
+            if ticker == "SPY":
+                attempts["SPY"] += 1
+                if attempts["SPY"] < 2:
+                    raise RuntimeError("transient SPY hiccup")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(
+                tickers=tickers, lookback_days=30, primary_retry_backoff_s=0.0
+            )
+            result = fetcher.fetch()
+
+        assert set(result.keys()) == set(tickers), "retry should have recovered SPY"
+        assert attempts["SPY"] == 2, "expected exactly one retry"
+
+    def test_primary_retry_exhausted_fails_closed(self):
+        """After primary_max_attempts failures, the whole pull fails closed."""
+        tickers = ["SPY", "^VIX"]
+        attempts = {"SPY": 0}
+
+        def _always_fail_spy(ticker, start, end=None):
+            if ticker == "SPY":
+                attempts["SPY"] += 1
+                raise RuntimeError("SPY persistently down")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_always_fail_spy):
+            fetcher = MultiTickerFetcher(
+                tickers=tickers,
+                lookback_days=30,
+                primary_max_attempts=3,
+                primary_retry_backoff_s=0.0,
+            )
+            result = fetcher.fetch()
+
+        assert result == {}, "persistent primary failure must fail closed"
+        assert attempts["SPY"] == 3, "should have attempted primary_max_attempts times"
+
+    def test_secondary_ticker_not_retried(self):
+        """Non-primary tickers fail on first empty so cache fallback kicks in fast."""
+        tickers = ["SPY", "^VIX"]
+        attempts = {"^VIX": 0}
+
+        def _count_vix(ticker, start, end=None):
+            if ticker == "^VIX":
+                attempts["^VIX"] += 1
+                raise RuntimeError("VIX down")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_count_vix):
+            fetcher = MultiTickerFetcher(
+                tickers=tickers,
+                lookback_days=30,
+                primary_max_attempts=3,
+                primary_retry_backoff_s=0.0,
+            )
+            fetcher.fetch()
+
+        assert attempts["^VIX"] == 1, "secondary must not use primary retry budget"
+
     def test_lookback_start_date_applied(self):
         """Fetcher should request roughly lookback_days of history."""
         tickers = ["SPY"]

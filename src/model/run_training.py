@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -44,6 +45,11 @@ def _clone_config_for_backtest(config: dict) -> dict:
       * ``cooldown_bars=8`` (2 hours live) → 8 trading days daily.
       * ``cooldown_minutes=120`` is sub-bar granularity and irrelevant on
         daily bars (gap between bars is already 1 day).
+
+    Cooldown uses ceil() rather than round() so any non-zero live cooldown
+    survives the cadence translation as at least 1 daily bar. Rounding a
+    sub-day cooldown to zero removed the lockout entirely in walk-forward,
+    which inflated trade count / Sharpe / Kelly inputs vs live behaviour.
     """
     import copy
 
@@ -57,11 +63,16 @@ def _clone_config_for_backtest(config: dict) -> dict:
     live_bars = int(exec_cfg.get("time_stop_bars", 104))
     exec_cfg["time_stop_bars"] = max(1, round(live_bars / max(1, live_bars_per_day)))
 
-    # cooldown_bars: allow 0 — a sub-day live cooldown maps to no daily-bar
-    # lockout (the natural inter-bar gap exceeds it anyway).
+    # cooldown_bars: ceil so any non-zero live cooldown keeps a ≥1-day
+    # post-exit lockout. Zero stays zero.
     if "cooldown_bars" in exec_cfg:
         live_cooldown = int(exec_cfg["cooldown_bars"])
-        exec_cfg["cooldown_bars"] = round(live_cooldown / max(1, live_bars_per_day))
+        if live_cooldown <= 0:
+            exec_cfg["cooldown_bars"] = 0
+        else:
+            exec_cfg["cooldown_bars"] = max(
+                1, math.ceil(live_cooldown / max(1, live_bars_per_day))
+            )
 
     # cooldown_minutes: zero out — daily bars have no minute granularity.
     if "cooldown_minutes" in exec_cfg:

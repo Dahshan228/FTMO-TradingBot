@@ -28,6 +28,7 @@ def run_backtest(
     avg_win: float = 0.02,
     avg_loss: float = 0.015,
     cost_bps: float = 10.0,
+    slippage_bps: float = 2.0,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -46,17 +47,23 @@ def run_backtest(
     win_rate, avg_win, avg_loss:
         Kelly sizing parameters forwarded to ExecutionEngine.
     cost_bps:
-        Round-trip transaction cost in basis points. Applied to every closed
-        trade's raw PnL so promotion-gate metrics reflect executable, not
-        frictionless, performance. 10 bps ≈ 0.10% covers typical
-        spread + commission on SPY.
+        Round-trip transaction cost in basis points — spread + commission.
+        10 bps ≈ 0.10% covers typical SPY round-trip.
+    slippage_bps:
+        Per-side execution slippage in basis points (applied on both entry
+        and exit). Models the gap between the bar close that triggered the
+        engine decision and the actual fill price on a 15-min bar. Default
+        2 bps/side = 4 bps round-trip on top of ``cost_bps``. Promotion-gate
+        Kelly/Sharpe must account for this — live trading pays it whether or
+        not we model it, and silently understating cost inflates sizing.
     """
     engine = ExecutionEngine(config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss)
 
     equity = initial_equity
     equity_values: list[float] = []
     timestamps: list = []
-    cost_fraction = cost_bps / 10_000.0
+    # Round-trip cost_bps + both sides of slippage, expressed as PnL fraction.
+    cost_fraction = (cost_bps + 2.0 * slippage_bps) / 10_000.0
 
     prices_reset = prices.reset_index(drop=True)
     n_bars = len(prices_reset)

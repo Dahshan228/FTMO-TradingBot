@@ -2122,6 +2122,38 @@ class TestSignalFallbackAlerts:
         notifier.send_error.assert_called_once()
         assert "RuntimeError" in notifier.send_error.call_args.args[0]
 
+    def test_repeated_failures_within_throttle_window_suppressed(self, tmp_path):
+        """A sustained outage must not spam Discord every tick — the throttle
+        drops repeated alerts in the same context within the configured window."""
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = {}
+        notifier = MagicMock(spec=DiscordNotifier)
+        loop = self._build_loop(tmp_path, fetcher_mock, notifier)
+        # Force signal cache off so every call re-enters the fallback path.
+        loop._compute_signal(None)
+        loop._signal_cache_score = None
+        loop._signal_cache_date = None
+        loop._compute_signal(None)
+        loop._signal_cache_score = None
+        loop._signal_cache_date = None
+        loop._compute_signal(None)
+        # Three fallbacks — one alert.
+        assert notifier.send_error.call_count == 1
+
+    def test_alert_fires_again_after_throttle_window(self, tmp_path):
+        """Once the throttle window expires, the next failure alerts again."""
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = {}
+        notifier = MagicMock(spec=DiscordNotifier)
+        loop = self._build_loop(tmp_path, fetcher_mock, notifier)
+        # Shrink window to zero so every call fires.
+        loop._alert_throttle_window_s = 0.0
+        loop._compute_signal(None)
+        loop._signal_cache_score = None
+        loop._signal_cache_date = None
+        loop._compute_signal(None)
+        assert notifier.send_error.call_count == 2
+
 
 class TestForceClosePhantomPosition:
     """When engine thinks it has a position but broker is flat, the close price

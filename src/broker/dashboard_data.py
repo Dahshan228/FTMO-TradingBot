@@ -151,11 +151,24 @@ def system_status(db: Database) -> dict:
 
 
 def loop_status(db: Database) -> dict:
-    """Liveness signal from the loop's heartbeat job (writes every 10s)."""
+    """Liveness signal from the loop's heartbeat job (writes every 10s).
+
+    Includes degraded-mode flags (fetch circuit, signal/ATR fallback) so the
+    dashboard can show an amber badge when the bot is running but not trading
+    on clean data.
+    """
     hb_raw = db.get_state("heartbeat_iso")
     paused_raw = db.get_state("paused")
     model_path = db.get_state("model_path") or ""
     stream_mode = db.get_state("stream_mode") == "1"
+    fetch_circuit_tripped = db.get_state("fetch_circuit_tripped") == "1"
+    signal_fallback_active = db.get_state("signal_fallback_active") == "1"
+    atr_fallback_active = db.get_state("atr_fallback_active") == "1"
+    atr_age_raw = db.get_state("atr_staleness_age_days")
+    try:
+        atr_staleness_age_days = int(atr_age_raw) if atr_age_raw else None
+    except ValueError:
+        atr_staleness_age_days = None
 
     last_hb = None
     seconds_since = None
@@ -175,6 +188,11 @@ def loop_status(db: Database) -> dict:
         "paused": paused_raw == "1",
         "model_path": model_path,
         "stream_mode": stream_mode,
+        "fetch_circuit_tripped": fetch_circuit_tripped,
+        "signal_fallback_active": signal_fallback_active,
+        "atr_fallback_active": atr_fallback_active,
+        "atr_staleness_age_days": atr_staleness_age_days,
+        "degraded": fetch_circuit_tripped or signal_fallback_active or atr_fallback_active,
     }
 
 

@@ -50,16 +50,35 @@ class TestBacktestConfigClone:
 
     def test_cooldown_bars_rescaled_to_daily(self):
         """cooldown_bars=8 in 15-min live means a 2-hour lockout. On daily bars
-        the same integer is an 8-day lockout — far stricter than live, which
-        miscalibrates the promotion gate / Kelly stats. Convert to daily-bar
-        equivalent (typically 0 since live cooldown < 1 trading day)."""
+        round-to-zero would remove the cooldown entirely, inflating trade
+        count / Sharpe / Kelly vs live behaviour. Ceil to ≥1 daily bar so the
+        post-exit lockout survives the cadence translation."""
         config = {
             "execution": {"time_stop_bars": 104, "cooldown_bars": 8, "cooldown_minutes": 120},
             "live": {"bar_interval_minutes": 15},
         }
         cloned = _clone_config_for_backtest(config)
-        # 8 × 15min = 120 min < 1 trading day (390 min) → 0 daily bars.
+        # Any non-zero live cooldown ceils to at least 1 daily bar.
+        assert cloned["execution"]["cooldown_bars"] == 1
+
+    def test_cooldown_bars_zero_stays_zero(self):
+        """cooldown_bars=0 means no lockout — do not invent one."""
+        config = {
+            "execution": {"time_stop_bars": 104, "cooldown_bars": 0},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
         assert cloned["execution"]["cooldown_bars"] == 0
+
+    def test_cooldown_bars_larger_than_day_rescales(self):
+        """cooldown_bars=52 live = 1 trading day → 1 daily bar (ceil(52/26)=2)."""
+        config = {
+            "execution": {"time_stop_bars": 104, "cooldown_bars": 52},
+            "live": {"bar_interval_minutes": 15},
+        }
+        cloned = _clone_config_for_backtest(config)
+        # 52 × 15min = 780 min = 2 trading days → ceil(2) = 2 daily bars.
+        assert cloned["execution"]["cooldown_bars"] == 2
 
     def test_cooldown_minutes_zeroed_for_daily(self):
         """cooldown_minutes is sub-bar granularity in live (15-min) but on

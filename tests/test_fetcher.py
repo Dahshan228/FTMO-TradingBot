@@ -52,6 +52,27 @@ def test_fetch_historical_empty_returns_empty(mock_yf_data):
     assert len(result) == 0
 
 
+def test_fetch_historical_default_auto_adjust_is_false(mock_yf_data):
+    """Training fetch must not dividend-adjust by default — Alpaca live bars are raw,
+    and mismatched adjustment skews ATR / features / labels vs live fills."""
+    from src.data.fetcher import fetch_historical
+
+    with patch("src.data.fetcher.yf.download", return_value=mock_yf_data) as mock_dl:
+        fetch_historical("SPY", start="2024-01-01", end="2024-01-10")
+
+    assert mock_dl.call_args.kwargs["auto_adjust"] is False
+
+
+def test_fetch_historical_honors_auto_adjust_override(mock_yf_data):
+    """Callers can opt into split+dividend adjustment if their history spans splits."""
+    from src.data.fetcher import fetch_historical
+
+    with patch("src.data.fetcher.yf.download", return_value=mock_yf_data) as mock_dl:
+        fetch_historical("SPY", start="1990-01-01", end="2024-01-10", auto_adjust=True)
+
+    assert mock_dl.call_args.kwargs["auto_adjust"] is True
+
+
 def test_fetch_all_tickers(mock_yf_data):
     from src.data.fetcher import fetch_all_historical
 

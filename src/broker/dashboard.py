@@ -63,6 +63,16 @@ def _render_header(config: dict, status: dict) -> None:
         badges.append("<span style='color:#7F8C8D'>● OFFLINE</span>")
     if status["paused"]:
         badges.append("<span style='color:#F39C12;font-weight:bold'>⏸ PAUSED</span>")
+    if status.get("fetch_circuit_tripped"):
+        badges.append("<span style='color:#E74C3C;font-weight:bold'>⚠ DATA CIRCUIT</span>")
+    if status.get("signal_fallback_active"):
+        badges.append("<span style='color:#F39C12;font-weight:bold'>⚠ SIGNAL FALLBACK</span>")
+    if status.get("atr_fallback_active"):
+        age = status.get("atr_staleness_age_days")
+        age_str = f" ({age}d)" if age is not None else ""
+        badges.append(
+            f"<span style='color:#F39C12;font-weight:bold'>⚠ ATR FALLBACK{age_str}</span>"
+        )
     st.markdown(
         f"<h1>SPY Trading Bot {' '.join(badges)}</h1>",
         unsafe_allow_html=True,

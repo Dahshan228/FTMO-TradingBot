@@ -6,13 +6,24 @@ import yfinance as yf
 logger = logging.getLogger(__name__)
 
 
-def fetch_historical(ticker: str, start: str, end: str | None = None) -> pd.DataFrame:
+def fetch_historical(
+    ticker: str,
+    start: str,
+    end: str | None = None,
+    auto_adjust: bool = False,
+) -> pd.DataFrame:
     """Fetch daily historical bars from yfinance.
 
     Returns DataFrame with columns: timestamp, ticker, open, high, low, close, volume, vwap
+
+    ``auto_adjust`` defaults to False so training prices match Alpaca's live
+    feed (raw, not dividend-adjusted). Mismatched adjustment skews ATR,
+    return-based features, label thresholds, and promotion-gate metrics vs
+    live fills. Callers that need split-adjusted history for pre-2005 SPY
+    should pass ``auto_adjust=True`` explicitly and re-backfill the DB.
     """
     logger.info(f"Fetching {ticker} from {start} to {end or 'now'}")
-    data = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=True)
+    data = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=auto_adjust)
 
     if data.empty:
         logger.warning(f"No data returned for {ticker}")
@@ -38,9 +49,14 @@ def fetch_historical(ticker: str, start: str, end: str | None = None) -> pd.Data
     return df
 
 
-def fetch_all_historical(tickers: list[str], start: str, end: str | None = None) -> dict[str, pd.DataFrame]:
+def fetch_all_historical(
+    tickers: list[str],
+    start: str,
+    end: str | None = None,
+    auto_adjust: bool = False,
+) -> dict[str, pd.DataFrame]:
     """Fetch historical data for all tickers. Returns dict of ticker -> DataFrame."""
     results = {}
     for ticker in tickers:
-        results[ticker] = fetch_historical(ticker, start=start, end=end)
+        results[ticker] = fetch_historical(ticker, start=start, end=end, auto_adjust=auto_adjust)
     return results

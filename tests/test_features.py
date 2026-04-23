@@ -158,3 +158,59 @@ class TestFeatureCompleteness:
         numeric_cols = features.select_dtypes(include=[np.number]).columns
         for col in numeric_cols:
             assert not np.isinf(features[col]).any(), f"Inf found in {col}"
+
+
+class TestHolidayGapHandling:
+    """Satellite series (VIX, TLT, HYG, LQD, DXY) occasionally miss bars when
+    their venue is closed but SPY trades, or vice versa. A bare reindex leaves
+    NaN rows that downstream dropna silently discards, zeroing the signal for
+    a whole session. Forward-fill within a bounded window so short gaps do
+    not wipe the feature row."""
+
+    def test_short_vix_gap_forward_fills(self, multi_ticker_bars):
+        """A single missing VIX bar mid-stream should ffill, not turn into NaN."""
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+        # Drop day index 10 from VIX (simulates a 1-day VIX holiday).
+        vix = bars["^VIX"]
+        dropped_ts = vix["timestamp"].iloc[10]
+        bars["^VIX"] = vix.drop(index=10).reset_index(drop=True)
+
+        features = compute_features(bars)
+        # vix_level on the dropped day should still be populated (ffill from prior).
+        row = features.loc[features["timestamp"] == dropped_ts]
+        assert len(row) == 1
+        assert pd.notna(row["vix_level"].iloc[0])
+
+    def test_long_gap_beyond_limit_stays_nan(self, multi_ticker_bars):
+        """A gap larger than the ffill window must stay NaN so the bot refuses
+        to trade on genuinely stale cross-asset data."""
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+        # Drop 10 consecutive TLT days — far beyond _MAX_SATELLITE_GAP_DAYS (3).
+        tlt = bars["TLT"]
+        drop_range = list(range(20, 30))
+        dropped_ts = tlt["timestamp"].iloc[drop_range].tolist()
+        bars["TLT"] = tlt.drop(index=drop_range).reset_index(drop=True)
+
+        features = compute_features(bars)
+        # The last few rows of the dropped window must be NaN in hyg_lqd_spread
+        # is TLT-independent, but spy_tlt_corr_20d depends on TLT ffill.
+        # Easier check: the ffilled TLT used in corr should go NaN after 3-day limit,
+        # so later rows of the gap will have NaN corr.
+        late_gap = features.loc[features["timestamp"] == dropped_ts[-1]]
+        assert len(late_gap) == 1
+        # 20d correlation rolls so it may stay valid from prior window; we can
+        # assert feature-level NaN propagation by probing the ffilled TLT series
+        # through the helper directly.
+        from src.features.engine import _reindex_ffill
+        spy_idx = bars["SPY"].set_index("timestamp").sort_index().index
+        tlt_series = bars["TLT"].set_index("timestamp").sort_index()["close"]
+        filled = _reindex_ffill(tlt_series, spy_idx)
+        # Positions beyond ffill limit (limit=3) must still be NaN.
+        gap_positions = [dropped_ts[i] for i in (3, 5, 9)]  # 4th, 6th, 10th day of gap
+        for ts in gap_positions:
+            if ts in filled.index:
+                assert pd.isna(filled.loc[ts]), f"Expected NaN at {ts} past ffill limit"

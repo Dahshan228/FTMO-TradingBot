@@ -141,8 +141,8 @@ def test_summary_has_required_keys():
 def test_costs_reduce_trade_pnl():
     """Each closed trade pays cost_bps — promotion gate must see after-cost metrics."""
     prices, signals, atr = _trending_up_data()
-    free = run_backtest(prices, signals, atr, _make_config(), cost_bps=0.0)
-    costed = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0)
+    free = run_backtest(prices, signals, atr, _make_config(), cost_bps=0.0, slippage_bps=0.0)
+    costed = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0, slippage_bps=0.0)
 
     assert len(free.trades) == len(costed.trades)
     assert len(costed.trades) > 0
@@ -158,12 +158,29 @@ def test_costs_reduce_trade_pnl():
 
 
 def test_default_cost_bps_is_applied():
-    """Default cost_bps (10) is applied when caller omits the parameter."""
+    """Default cost_bps (10) + default slippage_bps (2/side) applied when caller omits both."""
     prices, signals, atr = _trending_up_data()
     result = run_backtest(prices, signals, atr, _make_config())
     assert len(result.trades) > 0
+    # Total round-trip = 10 bps fees + 2 * 2 bps slippage = 14 bps.
     for t in result.trades:
-        assert t["cost"] == pytest.approx(10.0 / 10_000.0)
+        assert t["cost"] == pytest.approx(14.0 / 10_000.0)
+
+
+def test_slippage_bps_stacks_on_cost_bps():
+    """slippage_bps is per-side and applied on both entry and exit."""
+    prices, signals, atr = _trending_up_data()
+    no_slip = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0, slippage_bps=0.0)
+    with_slip = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0, slippage_bps=3.0)
+
+    assert len(no_slip.trades) == len(with_slip.trades) > 0
+    # 10 bps round-trip vs 10 + 2*3 = 16 bps round-trip.
+    extra = 6.0 / 10_000.0
+    for n, s in zip(no_slip.trades, with_slip.trades):
+        assert s["pnl"] == pytest.approx(n["pnl"] - extra)
+        assert s["cost"] == pytest.approx(16.0 / 10_000.0)
+
+    assert with_slip.summary["total_return"] < no_slip.summary["total_return"]
 
 
 def test_equity_curve_marks_open_positions_to_market():

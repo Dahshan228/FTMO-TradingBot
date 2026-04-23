@@ -4,6 +4,24 @@ from ta.volatility import AverageTrueRange
 from ta.momentum import RSIIndicator
 from ta.trend import MACD, SMAIndicator
 
+# Max trading days a satellite series can lag SPY before we stop forward-filling.
+# Holidays on satellite feeds (VIX outages, FX holidays, bond-market closes) mean
+# a raw reindex-to-SPY leaves NaN rows that _compute_signal drops entirely, which
+# silently zeroes the signal for a whole session. Ffill within this window keeps
+# the feature row usable; beyond it we prefer NaN so the bot refuses to trade on
+# truly stale cross-asset data rather than treating last week's VIX as current.
+_MAX_SATELLITE_GAP_DAYS = 3
+
+
+def _reindex_ffill(series: pd.Series, target_index: pd.Index, max_gap: int = _MAX_SATELLITE_GAP_DAYS) -> pd.Series:
+    """Reindex ``series`` to ``target_index``, forward-filling holes ≤ ``max_gap`` rows.
+
+    Gaps longer than ``max_gap`` stay NaN so downstream dropna catches
+    genuinely stale feeds.
+    """
+    reindexed = series.reindex(target_index)
+    return reindexed.ffill(limit=max_gap)
+
 
 def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """Compute all 12 daily features from multi-ticker bar data.
@@ -27,19 +45,21 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     features = pd.DataFrame(index=spy.index)
 
     # --- Volatility features (1-4) ---
-    features["vix_level"] = vix["close"].reindex(spy.index)
+    features["vix_level"] = _reindex_ffill(vix["close"], spy.index)
     features["vix_term_structure"] = (
-        vix9d["close"].reindex(spy.index) / vix3m["close"].reindex(spy.index)
+        _reindex_ffill(vix9d["close"], spy.index) / _reindex_ffill(vix3m["close"], spy.index)
     )
     features["rv_iv_spread"] = _rv_iv_spread(spy, vix)
     features["atr_norm"] = _atr_norm(spy)
 
     # --- Cross-asset features (5-7) ---
-    features["spy_tlt_corr_20d"] = _rolling_corr(spy["close"], tlt["close"].reindex(spy.index), window=20)
-    features["hyg_lqd_spread"] = (
-        hyg["close"].reindex(spy.index) - lqd["close"].reindex(spy.index)
+    features["spy_tlt_corr_20d"] = _rolling_corr(
+        spy["close"], _reindex_ffill(tlt["close"], spy.index), window=20
     )
-    features["dxy_momentum_5d"] = dxy["close"].reindex(spy.index).pct_change(5)
+    features["hyg_lqd_spread"] = (
+        _reindex_ffill(hyg["close"], spy.index) - _reindex_ffill(lqd["close"], spy.index)
+    )
+    features["dxy_momentum_5d"] = _reindex_ffill(dxy["close"], spy.index).pct_change(5)
 
     # --- Price/volume features (8-12) ---
     features["volume_change"] = spy["volume"] / spy["volume"].rolling(20).mean()
@@ -65,7 +85,7 @@ def _rv_iv_spread(spy: pd.DataFrame, vix: pd.DataFrame) -> pd.Series:
     Both annualized as percentages."""
     log_returns = np.log(spy["close"] / spy["close"].shift(1))
     rv_20 = log_returns.rolling(20).std() * np.sqrt(252) * 100
-    iv = vix["close"].reindex(spy.index)
+    iv = _reindex_ffill(vix["close"], spy.index)
     return rv_20 - iv
 
 

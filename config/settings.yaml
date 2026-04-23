@@ -19,6 +19,11 @@ data:
     - DXY=F
   history_start: "2006-01-01"
   db_path: data/trading.db
+  # Raw prices match Alpaca's live feed — training/live must agree on
+  # adjustment or ATR / features / labels diverge from executed fills. Flip
+  # to true only if history_start predates a split (SPY's last was 2005);
+  # after toggling, delete trading.db so adjustment regimes don't mix.
+  auto_adjust: false
 
 model:
   type: lightgbm
@@ -97,3 +102,13 @@ live:
   force_close_eod: true
   websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
   websocket_feed: "iex"         # "iex" (free) or "sip" (paid)
+  # Daily ATR older than this is rejected rather than reused — a week-old
+  # ATR would leave stops calibrated to stale volatility. 1 day covers a
+  # single-session outage (Mon falls back to Fri) but forces a refresh after.
+  atr_max_staleness_days: 1
+  # Throttle window (seconds) for repeated fallback alerts on the same
+  # context. 15 min is long enough to dedupe a sustained outage but short
+  # enough that a second failure mode in a separate window still pages.
+  alert_throttle_window_s: 900
+  # Data-outage circuit breaker: pause after N consecutive fetch failures.
+  fetch_circuit_threshold: 3

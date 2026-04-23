@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import logging
+import time
 
 import pandas as pd
 
@@ -37,6 +38,12 @@ class MultiTickerFetcher:
     lookback_days: int = 120
     tz: ZoneInfo = DEFAULT_TRADING_TZ
     max_staleness_days: int = 3
+    # Primary-only retry on a miss. Secondary tickers (VIX/TLT/etc.) still
+    # fail on first empty so their per-ticker cache fallback kicks in quickly.
+    # A transient yfinance hiccup on the primary would otherwise fail the
+    # whole pull and trip the data-outage circuit on two consecutive ticks.
+    primary_max_attempts: int = 3
+    primary_retry_backoff_s: float = 1.0
     _cache: dict[str, pd.DataFrame] = field(default_factory=dict, init=False, repr=False)
     _cache_dates: dict[str, date] = field(default_factory=dict, init=False, repr=False)
     _cached_on: date | None = field(default=None, init=False, repr=False)
@@ -49,6 +56,35 @@ class MultiTickerFetcher:
         """Current date in the trading timezone — not the server's local date."""
         return datetime.now(self.tz).date()
 
+    def _fetch_with_retry(self, ticker: str, start: str, max_attempts: int) -> pd.DataFrame | None:
+        """Attempt fetch_historical up to ``max_attempts`` times with linear backoff.
+
+        Empty results and exceptions both count as failures. Returns the first
+        non-empty DataFrame, or None if every attempt fails. Retries sleep
+        ``primary_retry_backoff_s * attempt`` seconds between tries so short
+        yfinance outages recover without tripping the circuit breaker.
+        """
+        last_error: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                df = fetch_historical(ticker, start=start)
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                df = None
+            if df is not None and not getattr(df, "empty", True):
+                if attempt > 1:
+                    logger.info(f"Fetch succeeded for {ticker} on attempt {attempt}")
+                return df
+            if attempt < max_attempts:
+                logger.warning(
+                    f"Fetch attempt {attempt}/{max_attempts} for {ticker} failed "
+                    f"({last_error or 'empty result'}), retrying..."
+                )
+                time.sleep(self.primary_retry_backoff_s * attempt)
+        if last_error:
+            logger.warning(f"All {max_attempts} attempts for {ticker} failed: {last_error}")
+        return None
+
     def fetch(self) -> dict[str, pd.DataFrame]:
         today = self._trading_date()
         if self._cached_on == today and self._cache:
@@ -60,18 +96,16 @@ class MultiTickerFetcher:
 
         bars: dict[str, pd.DataFrame] = {}
         for ticker in self.tickers:
-            try:
-                df = fetch_historical(ticker, start=start)
-            except Exception as exc:
-                logger.warning(f"Failed to fetch {ticker}: {exc}")
-                df = None
+            is_primary = ticker == primary
+            attempts = self.primary_max_attempts if is_primary else 1
+            df = self._fetch_with_retry(ticker, start, attempts)
 
             if df is None or getattr(df, "empty", True):
                 cached, cached_age = self._cached_copy(ticker, today)
-                if ticker == primary:
+                if is_primary:
                     logger.error(
-                        f"Primary ticker {ticker} fetch failed (cached age={cached_age}d) — "
-                        f"failing closed; primary never reuses stale cache."
+                        f"Primary ticker {ticker} fetch failed after {attempts} attempt(s) "
+                        f"(cached age={cached_age}d) — failing closed; primary never reuses stale cache."
                     )
                     return {}
                 if cached is not None and cached_age <= self.max_staleness_days:
