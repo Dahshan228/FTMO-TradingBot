@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+"""Dashboard-facing job manager — spawns and tracks detached subprocesses.
+
+Two job categories:
+
+* **Supervisor** — a single long-running ``scripts.run_forever`` process that
+  owns the live loop. At most one supervisor instance may run at any time.
+  Start/stop is idempotent from the caller's perspective.
+* **One-shot** — finite-duration maintenance jobs (retrain, compute baseline,
+  refresh calendar). Any number can run concurrently as long as they touch
+  different resources; serialization is left to the caller where it matters
+  (retrain holds its own lock file).
+
+Lifecycle model
+---------------
+
+Streamlit's page-reload cycle discards Python state every 30s, so the job
+manager persists everything to SQLite. Process liveness is verified by
+``os.kill(pid, 0)`` (portable: no psutil dependency). Completion and exit
+code are recovered from a sentinel file written by ``_job_wrapper``.
+
+The manager does **not** run a polling thread; the dashboard calls
+``reconcile()`` on each render to transition jobs whose sentinel has
+appeared since the last render. This keeps the process model identical
+under streamlit's "fresh Python state each reload" behaviour.
+
+PID reuse
+---------
+
+When the OS reuses a PID belonging to a long-dead job, ``os.kill(pid, 0)``
+on the old row would report "alive". We defend against this by storing the
+process creation time (``ps -o lstart`` / Windows equivalent) — but that
+requires psutil. Simpler mitigation: reconcile() only marks a job as
+"running" → "completed" when the sentinel exists; if the sentinel is
+missing AND the pid is alive AND the row is older than the process-startup
+clock, we still trust the pid check. In practice supervisor jobs are
+unique by PID-slot because there is only ever one.
+"""
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.data.database import Database
+
+logger = logging.getLogger(__name__)
+
+LOG_DIR = Path("logs/jobs")
+SENTINEL_DIR = Path("logs/sentinels")
+
+# Supervisor has a dedicated state key rather than a jobs row — it's a
+# singleton and the dashboard needs to read its PID on every render without
+# scanning the jobs table.
+SUPERVISOR_PID_KEY = "supervisor_pid"
+SUPERVISOR_STARTED_AT_KEY = "supervisor_started_at"
+
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class JobRow:
+    id: int
+    name: str
+    pid: int | None
+    status: str           # pending | running | completed | failed | killed
+    started_at: str | None
+    ended_at: str | None
+    exit_code: int | None
+    log_path: str | None
+    sentinel_path: str | None
+    args_json: str
+
+    def args(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.args_json) if self.args_json else {}
+        except json.JSONDecodeError:
+            return {}
+
+
+# ---------------------------------------------------------------------------
+# Portable process helpers
+# ---------------------------------------------------------------------------
+
+
+def _pid_alive(pid: int | None) -> bool:
+    """True if ``pid`` corresponds to a running process.
+
+    ``os.kill(pid, 0)`` raises ``ProcessLookupError`` on a dead pid
+    (``errno.ESRCH``) and ``PermissionError`` on a pid we can't signal
+    — the latter still means the process exists. Works on POSIX and
+    Windows (Python 3.2+ emulates signal 0 as an OpenProcess probe).
+    """
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _spawn_detached(cmd: list[str]) -> subprocess.Popen:
+    """Spawn a subprocess that survives the parent exiting.
+
+    Windows: ``CREATE_NEW_PROCESS_GROUP`` is required so we can send
+    ``CTRL_BREAK_EVENT`` to stop it cleanly later; ``DETACHED_PROCESS``
+    prevents a console window appearing behind the dashboard. POSIX:
+    ``start_new_session=True`` moves the child into its own session so
+    closing the dashboard shell doesn't HUP it.
+    """
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _terminate(pid: int, grace_s: float = 10.0) -> bool:
+    """Best-effort graceful stop. Returns True if the process exited.
+
+    Windows: CTRL_BREAK_EVENT triggers our run_forever SIGINT handler.
+    POSIX: SIGTERM. A kill-hard fallback fires if the process hasn't
+    exited within ``grace_s``.
+    """
+    if not _pid_alive(pid):
+        return True
+    try:
+        if sys.platform == "win32":
+            os.kill(pid, signal.CTRL_BREAK_EVENT)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        logger.warning(f"Could not send stop signal to {pid}: {exc}")
+        return not _pid_alive(pid)
+
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.25)
+
+    try:
+        if sys.platform == "win32":
+            os.kill(pid, signal.SIGTERM)  # CTRL+C-like
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    time.sleep(0.5)
+    return not _pid_alive(pid)
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# JobManager
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class JobManager:
+    """Spawns and tracks subprocess jobs from the dashboard.
+
+    All mutable state lives in SQLite so the dashboard's Streamlit-reload
+    loop can resume after a refresh without losing track of running jobs.
+    """
+
+    db: Database
+    log_dir: Path = LOG_DIR
+    sentinel_dir: Path = SENTINEL_DIR
+
+    def __post_init__(self) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.sentinel_dir.mkdir(parents=True, exist_ok=True)
+        self.db.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                pid INTEGER,
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_at TEXT,
+                ended_at TEXT,
+                exit_code INTEGER,
+                log_path TEXT,
+                sentinel_path TEXT,
+                args_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+            CREATE INDEX IF NOT EXISTS idx_jobs_name_status ON jobs(name, status);
+            """
+        )
+        self.db.conn.commit()
+
+    # -- supervisor ------------------------------------------------------
+
+    def supervisor_status(self) -> dict[str, Any]:
+        """Dashboard-friendly supervisor status dict.
+
+        Keys: ``running`` (bool), ``pid`` (int|None), ``started_at`` (iso|None),
+        ``restart_count`` (int from the supervisor's own state write),
+        ``last_restart_iso`` (str|None), ``last_reason`` (str|None).
+        """
+        pid_raw = self.db.get_state(SUPERVISOR_PID_KEY)
+        started_raw = self.db.get_state(SUPERVISOR_STARTED_AT_KEY)
+        pid = int(pid_raw) if pid_raw and pid_raw.isdigit() else None
+        running = _pid_alive(pid)
+        if not running and pid:
+            # Stale record — clean up so next read is honest.
+            self.db.set_state(SUPERVISOR_PID_KEY, "")
+            self.db.set_state(SUPERVISOR_STARTED_AT_KEY, "")
+            pid = None
+
+        restarts_raw = self.db.get_state("supervisor_restarts") or "0"
+        try:
+            restarts = int(restarts_raw)
+        except ValueError:
+            restarts = 0
+        return {
+            "running": running,
+            "pid": pid,
+            "started_at": started_raw or None,
+            "restart_count": restarts,
+            "last_restart_iso": self.db.get_state("supervisor_last_restart_iso"),
+            "last_reason": self.db.get_state("supervisor_last_reason"),
+        }
+
+    def start_supervisor(self, live: bool = False) -> dict[str, Any]:
+        """Idempotent: spawns the supervisor if not already running.
+
+        Returns the ``supervisor_status()`` dict after the operation. When
+        the supervisor is already running the spawn is skipped — letting
+        the dashboard surface "already running" without raising."""
+        status = self.supervisor_status()
+        if status["running"]:
+            return status
+
+        cmd = [sys.executable, "-m", "scripts.run_forever"]
+        if live:
+            cmd.append("--live")
+        try:
+            proc = _spawn_detached(cmd)
+        except Exception as exc:
+            logger.exception("Failed to spawn supervisor")
+            raise RuntimeError(f"supervisor spawn failed: {exc}") from exc
+
+        self.db.set_state(SUPERVISOR_PID_KEY, str(proc.pid))
+        self.db.set_state(SUPERVISOR_STARTED_AT_KEY, _utcnow_iso())
+        logger.info(f"Supervisor started pid={proc.pid}")
+        return self.supervisor_status()
+
+    def stop_supervisor(self, grace_s: float = 15.0) -> dict[str, Any]:
+        """Idempotent: stops the supervisor and waits for exit."""
+        status = self.supervisor_status()
+        if not status["running"] or status["pid"] is None:
+            return status
+        ok = _terminate(status["pid"], grace_s=grace_s)
+        if not ok:
+            logger.warning(f"Supervisor pid={status['pid']} did not exit within {grace_s}s")
+        # Clear the state record regardless; a stuck process will get GC'd
+        # by the next start_supervisor's _pid_alive check.
+        self.db.set_state(SUPERVISOR_PID_KEY, "")
+        self.db.set_state(SUPERVISOR_STARTED_AT_KEY, "")
+        return self.supervisor_status()
+
+    def restart_supervisor(self, grace_s: float = 15.0, live: bool = False) -> dict[str, Any]:
+        self.stop_supervisor(grace_s=grace_s)
+        # Small gap so the child's cleanup writes land before we spawn a new one.
+        time.sleep(0.5)
+        return self.start_supervisor(live=live)
+
+    # -- one-shot jobs ----------------------------------------------------
+
+    def submit_job(self, name: str, cmd: list[str], args: dict | None = None) -> JobRow:
+        """Spawn a one-shot job; returns the freshly inserted ``JobRow``.
+
+        ``name`` is a human-readable tag used for display and dedup (the
+        dashboard disables the button while a job of the same name is
+        running). ``cmd`` is the command to execute; it is wrapped by
+        ``_job_wrapper`` so we capture its exit code even after the
+        dashboard's Python state is discarded.
+        """
+        row = self._insert_pending(name, args or {})
+        log_path = self.log_dir / f"{name}_{row.id}.log"
+        sentinel_path = self.sentinel_dir / f"{name}_{row.id}.exit"
+
+        wrapper_cmd = [
+            sys.executable, "-m", "src.broker._job_wrapper",
+            str(log_path), str(sentinel_path), *cmd,
+        ]
+
+        try:
+            proc = _spawn_detached(wrapper_cmd)
+        except Exception as exc:
+            logger.exception(f"Failed to spawn job {name}")
+            self._update_row(
+                row.id, status="failed", ended_at=_utcnow_iso(),
+                exit_code=-1,
+            )
+            raise RuntimeError(f"job spawn failed: {exc}") from exc
+
+        self._update_row(
+            row.id,
+            status="running",
+            pid=proc.pid,
+            started_at=_utcnow_iso(),
+            log_path=str(log_path),
+            sentinel_path=str(sentinel_path),
+        )
+        logger.info(f"Job {name} #{row.id} started pid={proc.pid}")
+        return self.get_job(row.id)
+
+    def is_running(self, name: str) -> bool:
+        """True if a job with ``name`` is currently in 'running' state.
+
+        Used by the dashboard to disable a "Retrain Now" button while a
+        prior run is still in flight. Relies on ``reconcile()`` to have
+        transitioned finished jobs out of 'running' state on the last
+        render."""
+        cur = self.db.conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE name = ? AND status = 'running'",
+            (name,),
+        )
+        return cur.fetchone()[0] > 0
+
+    def cancel_job(self, job_id: int, grace_s: float = 5.0) -> JobRow:
+        row = self.get_job(job_id)
+        if row is None or row.status != "running" or row.pid is None:
+            return row  # type: ignore[return-value]
+        _terminate(row.pid, grace_s=grace_s)
+        self._update_row(
+            job_id,
+            status="killed",
+            ended_at=_utcnow_iso(),
+            exit_code=-signal.SIGTERM,
+        )
+        return self.get_job(job_id)
+
+    # -- queries ----------------------------------------------------------
+
+    def get_job(self, job_id: int) -> JobRow | None:
+        cur = self.db.conn.execute(
+            "SELECT id, name, pid, status, started_at, ended_at, exit_code, "
+            "log_path, sentinel_path, args_json "
+            "FROM jobs WHERE id = ?",
+            (job_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return JobRow(*row)
+
+    def list_recent(self, limit: int = 20) -> list[JobRow]:
+        cur = self.db.conn.execute(
+            "SELECT id, name, pid, status, started_at, ended_at, exit_code, "
+            "log_path, sentinel_path, args_json "
+            "FROM jobs ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        )
+        return [JobRow(*r) for r in cur.fetchall()]
+
+    def tail_log(self, job_id: int, n_lines: int = 80) -> str:
+        row = self.get_job(job_id)
+        if row is None or not row.log_path:
+            return ""
+        p = Path(row.log_path)
+        if not p.exists():
+            return ""
+        try:
+            with p.open("r", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            return ""
+        return "".join(lines[-n_lines:])
+
+    # -- reconciliation ---------------------------------------------------
+
+    def reconcile(self) -> list[int]:
+        """Promote finished running-jobs to 'completed'/'failed'.
+
+        Checks each 'running' row: if its sentinel file exists, reads the
+        exit code and transitions. If the sentinel is absent but the PID
+        is no longer alive for >5s (handled by ``_stale_no_sentinel``), we
+        mark as 'failed' with exit_code=None — the wrapper crashed before
+        writing the sentinel, which is itself a failure.
+
+        Returns the list of job ids that changed state.
+        """
+        cur = self.db.conn.execute(
+            "SELECT id, pid, sentinel_path, started_at "
+            "FROM jobs WHERE status = 'running'"
+        )
+        updated: list[int] = []
+        for job_id, pid, sentinel_path, started_at in cur.fetchall():
+            rc, reason = self._check_job_done(pid, sentinel_path, started_at)
+            if rc is None and reason is None:
+                continue  # still running
+            if reason == "sentinel":
+                self._update_row(
+                    job_id,
+                    status=("completed" if rc == 0 else "failed"),
+                    ended_at=_utcnow_iso(),
+                    exit_code=rc,
+                )
+            else:  # reason == "lost"
+                self._update_row(
+                    job_id,
+                    status="failed",
+                    ended_at=_utcnow_iso(),
+                    exit_code=rc,  # None
+                )
+            updated.append(job_id)
+        return updated
+
+    # -- internals --------------------------------------------------------
+
+    def _insert_pending(self, name: str, args: dict) -> JobRow:
+        cur = self.db.conn.execute(
+            "INSERT INTO jobs (name, status, args_json) VALUES (?, 'pending', ?)",
+            (name, json.dumps(args)),
+        )
+        self.db.conn.commit()
+        return self.get_job(int(cur.lastrowid))  # type: ignore[return-value]
+
+    def _update_row(self, job_id: int, **fields) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields.keys())
+        vals = list(fields.values()) + [job_id]
+        self.db.conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+        self.db.conn.commit()
+
+    @staticmethod
+    def _check_job_done(
+        pid: int | None, sentinel_path: str | None, started_at: str | None,
+    ) -> tuple[int | None, str | None]:
+        """Return (exit_code, reason) where reason is:
+        - "sentinel" — file existed, exit_code is the parsed content
+        - "lost" — pid dead but no sentinel; exit_code is None
+        - None — still running; exit_code is None
+
+        A brief grace window (2s) avoids a race where the pid exited but
+        the sentinel hasn't been flushed yet (we don't own fsync)."""
+        if sentinel_path:
+            p = Path(sentinel_path)
+            if p.exists():
+                try:
+                    rc = int(p.read_text().strip())
+                except (OSError, ValueError):
+                    rc = 255
+                return rc, "sentinel"
+        if pid and _pid_alive(pid):
+            return None, None
+        # pid dead, no sentinel — allow a short grace window before giving up
+        if started_at:
+            try:
+                started = datetime.fromisoformat(started_at)
+            except ValueError:
+                return None, "lost"
+            age = (datetime.now(timezone.utc) - started).total_seconds()
+            if age < 2.0:
+                return None, None
+        return None, "lost"

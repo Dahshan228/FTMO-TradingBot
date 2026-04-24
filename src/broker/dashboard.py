@@ -20,6 +20,7 @@ import streamlit as st
 
 from src.broker.control_bus import ControlBus
 from src.broker.dashboard_data import (
+    autonomy_state,
     env_check,
     equity_curve,
     loop_status,
@@ -32,6 +33,7 @@ from src.broker.dashboard_data import (
     slippage_trend,
     system_status,
 )
+from src.broker.job_manager import JobManager
 from src.config import load_config
 from src.data.database import Database
 
@@ -138,8 +140,206 @@ def _render_system_panel(status: dict, env: dict) -> None:
     st.caption(f"Env: {env_caption}")
 
 
+def _render_bot_lifecycle(jm: JobManager, is_live_mode: bool) -> None:
+    """Supervisor process controls. Start/Stop/Restart the run_forever loop
+    without running any CLI commands.
+
+    Supervisor state is tracked via PID in the SQLite state table so these
+    controls survive dashboard reloads. The "running" badge reflects
+    ``os.kill(pid, 0)`` — if the supervisor crashed and the stale PID
+    doesn't resolve, the badge automatically flips to stopped.
+    """
+    st.subheader("Bot Process")
+    sup = jm.supervisor_status()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Supervisor", "RUNNING" if sup["running"] else "STOPPED")
+    c2.metric("PID", str(sup["pid"]) if sup["pid"] else "—")
+    c3.metric("Restarts", str(sup["restart_count"]))
+    c4.metric("Mode", "LIVE" if is_live_mode else "PAPER")
+    if sup["last_restart_iso"]:
+        st.caption(
+            f"Last restart: {sup['last_restart_iso'][:19]} — {sup['last_reason'] or 'unknown'}"
+        )
+
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        if st.button("▶ Start Bot", use_container_width=True,
+                     disabled=sup["running"]):
+            try:
+                jm.start_supervisor(live=is_live_mode)
+                st.success("Supervisor started")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Start failed: {exc}")
+    with b2:
+        if st.button("⏹ Stop Bot", use_container_width=True,
+                     disabled=not sup["running"]):
+            try:
+                jm.stop_supervisor()
+                st.success("Stop requested")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Stop failed: {exc}")
+    with b3:
+        if st.button("↻ Restart Bot", use_container_width=True):
+            try:
+                jm.restart_supervisor(live=is_live_mode)
+                st.success("Restart requested")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Restart failed: {exc}")
+
+
+def _render_maintenance_jobs(jm: JobManager) -> None:
+    """One-shot maintenance jobs — retrain, baseline, calendar refresh.
+
+    Each button spawns a detached subprocess wrapped by ``_job_wrapper``.
+    The button is disabled while a prior run of the same job is still
+    marked 'running' in the jobs table, preventing accidental double-spawn.
+    """
+    st.subheader("Maintenance Jobs")
+    st.caption(
+        "Retrain runs the full walk-forward pipeline (can take 30+ minutes). "
+        "Baseline refresh is quick. Calendar refresh hits FMP directly — "
+        "works even when the bot is stopped."
+    )
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        running_retrain = jm.is_running("retrain")
+        label = "⟳ Retrain Running..." if running_retrain else "⟳ Retrain Now"
+        if st.button(label, use_container_width=True,
+                     disabled=running_retrain):
+            row = jm.submit_job(
+                "retrain",
+                [sys.executable, "-m", "scripts.retrain_scheduler"],
+            )
+            st.success(f"Retrain job submitted (#{row.id})")
+            st.rerun()
+    with c2:
+        running_base = jm.is_running("compute_baseline")
+        label = "📊 Baseline Running..." if running_base else "📊 Compute Baseline"
+        if st.button(label, use_container_width=True,
+                     disabled=running_base):
+            row = jm.submit_job(
+                "compute_baseline",
+                [sys.executable, "-m", "src.model.compute_baseline"],
+            )
+            st.success(f"Baseline job submitted (#{row.id})")
+            st.rerun()
+    with c3:
+        running_cal = jm.is_running("update_calendar")
+        label = "📅 Refresh Running..." if running_cal else "📅 Refresh Calendar"
+        if st.button(label, use_container_width=True,
+                     disabled=running_cal):
+            row = jm.submit_job(
+                "update_calendar",
+                [sys.executable, "-m", "src.broker.update_calendar"],
+            )
+            st.success(f"Calendar refresh submitted (#{row.id})")
+            st.rerun()
+
+
+def _render_autonomy_state(db: Database) -> None:
+    """Surface drift / regime / adaptive threshold state from the heartbeat.
+
+    Panel renders per-feature partial data — a loop just after startup
+    won't have all keys populated, and showing "—" is better than a
+    missing section."""
+    st.subheader("Autonomy State")
+    st_data = autonomy_state(db)
+
+    c1, c2, c3, c4 = st.columns(4)
+    # Drift
+    strikes = st_data.get("drift_strikes")
+    z = st_data.get("drift_last_z")
+    live_n = st_data.get("drift_last_live_n")
+    if strikes is not None and z is not None:
+        c1.metric(
+            "Drift strikes",
+            f"{strikes}",
+            delta=f"|z|={z:.2f} (n={live_n or 0})",
+            delta_color="inverse" if (z or 0) >= 3.0 else "off",
+        )
+    else:
+        c1.metric("Drift strikes", "—")
+
+    # Regime
+    regime = st_data.get("regime") or "—"
+    vix = st_data.get("vix_close")
+    vix_str = f"VIX {vix:.2f}" if vix else ""
+    c2.metric("Regime", regime.upper() if regime != "—" else "—",
+              delta=vix_str or None, delta_color="off")
+
+    # Adaptive threshold
+    mult = st_data.get("adaptive_mult")
+    val = st_data.get("adaptive_value")
+    sharpe = st_data.get("adaptive_sharpe")
+    if mult is not None:
+        c3.metric(
+            "Adaptive threshold",
+            f"{val:.3f}" if val is not None else "—",
+            delta=f"×{mult:.2f}",
+            delta_color="inverse" if mult > 1.0 else "off",
+        )
+    else:
+        c3.metric("Adaptive threshold", "—", delta="disabled", delta_color="off")
+
+    if sharpe is not None:
+        c4.metric("Live Sharpe", f"{sharpe:+.2f}")
+    else:
+        c4.metric("Live Sharpe", "—")
+
+
+def _render_job_history(jm: JobManager) -> None:
+    """Table of recent one-shot jobs + expandable log tails.
+
+    Reads the jobs table (written by JobManager) and shows status,
+    duration, exit code. An expander per job holds the last 80 lines of
+    the job's log file so the operator can see what happened without
+    shelling in.
+    """
+    st.subheader("Job History")
+    rows = jm.list_recent(limit=10)
+    if not rows:
+        st.caption("No jobs submitted yet.")
+        return
+
+    data = []
+    for r in rows:
+        duration = ""
+        if r.started_at and r.ended_at:
+            try:
+                s = datetime.fromisoformat(r.started_at)
+                e = datetime.fromisoformat(r.ended_at)
+                duration = f"{(e - s).total_seconds():.0f}s"
+            except ValueError:
+                pass
+        data.append({
+            "id": r.id,
+            "name": r.name,
+            "status": r.status,
+            "pid": r.pid or "",
+            "started": (r.started_at or "")[:19],
+            "duration": duration,
+            "exit": r.exit_code if r.exit_code is not None else "",
+        })
+    st.dataframe(pd.DataFrame(data), use_container_width=True, hide_index=True)
+
+    if rows:
+        options = {f"#{r.id} {r.name} ({r.status})": r.id for r in rows}
+        pick = st.selectbox("Inspect job log", list(options.keys()),
+                            key="job_inspect_pick")
+        if pick:
+            log = jm.tail_log(options[pick], n_lines=80)
+            if log:
+                st.code(log, language="log")
+            else:
+                st.caption("No log output yet.")
+
+
 def _render_controls(db: Database, bus: ControlBus, has_position: bool) -> None:
-    st.subheader("Controls")
+    st.subheader("Loop Controls")
 
     if "confirm_action" not in st.session_state:
         st.session_state.confirm_action = None
@@ -321,18 +521,30 @@ def main() -> None:
         return
 
     db_path = config["data"]["db_path"]
-    if not Path(db_path).exists():
-        st.error(f"Database not found at {db_path}. Start the trading loop first.")
-        return
-
+    # Ensure the DB exists — the dashboard is now the primary entry point,
+    # so the bot may not have run yet. create_tables() is idempotent.
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     db = Database(db_path)
+    db.create_tables()
+
     bus = ControlBus(db)
+    jm = JobManager(db)
+    # Transition any jobs whose sentinel appeared since last render.
+    jm.reconcile()
+
     status = loop_status(db)
     env = env_check()
     pos = open_position_summary(db)
+    is_live_mode = "paper" not in config["broker"].get("base_url", "")
 
     _render_header(config, status)
     _render_system_panel(status, env)
+
+    st.divider()
+    _render_bot_lifecycle(jm, is_live_mode=is_live_mode)
+
+    st.divider()
+    _render_autonomy_state(db)
 
     st.divider()
     _render_kpis(db, starting_equity=args.starting_equity)
@@ -342,6 +554,9 @@ def main() -> None:
 
     st.divider()
     _render_controls(db, bus, has_position=pos is not None)
+
+    st.divider()
+    _render_maintenance_jobs(jm)
 
     st.divider()
     _render_equity_curve(db, starting_equity=args.starting_equity)
@@ -365,6 +580,9 @@ def main() -> None:
         _render_command_log(db)
     with col_b:
         _render_order_events(db)
+
+    st.divider()
+    _render_job_history(jm)
 
     st.divider()
     _render_log_tail(args.log_path)

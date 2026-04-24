@@ -241,3 +241,43 @@ def env_check() -> dict:
         "DISCORD_WEBHOOK_URL": bool(os.environ.get("DISCORD_WEBHOOK_URL")),
         "FMP_API_KEY": bool(os.environ.get("FMP_API_KEY")),
     }
+
+
+def autonomy_state(db: Database) -> dict:
+    """Read the heartbeat-written autonomy state for dashboard display.
+
+    Missing keys return None so the panel can render partial state without
+    raising — e.g. a loop running before the first drift/regime tick will
+    have only a subset of keys populated."""
+    def _get(key: str) -> str | None:
+        v = db.get_state(key)
+        return v if v else None
+
+    def _f(key: str) -> float | None:
+        raw = _get(key)
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    def _i(key: str) -> int | None:
+        raw = _get(key)
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    return {
+        "drift_strikes": _i("drift_strikes"),
+        "drift_last_z": _f("drift_last_z"),
+        "drift_last_live_n": _i("drift_last_live_n"),
+        "regime": _get("regime"),
+        "vix_close": _f("vix_close"),
+        "adaptive_mult": _f("adaptive_threshold_mult"),
+        "adaptive_value": _f("adaptive_threshold_value"),
+        "adaptive_sharpe": _f("adaptive_threshold_sharpe"),
+    }

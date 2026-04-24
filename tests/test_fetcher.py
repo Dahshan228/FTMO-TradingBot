@@ -84,3 +84,19 @@ def test_fetch_all_tickers(mock_yf_data):
     assert isinstance(results, dict)
     assert "SPY" in results
     assert "^VIX" in results
+
+
+def test_fetch_historical_translates_dxy_symbol(mock_yf_data):
+    """yfinance 404s 'DXY=F' but still serves the ICE US Dollar Index under
+    'DX-Y.NYB'. Keep the internal ticker key 'DXY=F' so feature engine, cache,
+    and DB schema stay stable; only the symbol passed to yf.download changes."""
+    from src.data.fetcher import fetch_historical
+
+    with patch("src.data.fetcher.yf.download", return_value=mock_yf_data) as mock_dl:
+        result = fetch_historical("DXY=F", start="2006-01-01")
+
+    # Downloader called with the working symbol
+    called_symbol = mock_dl.call_args.args[0] if mock_dl.call_args.args else mock_dl.call_args.kwargs.get("tickers")
+    assert called_symbol == "DX-Y.NYB"
+    # DB / internal ticker key stays unchanged
+    assert result["ticker"].iloc[0] == "DXY=F"

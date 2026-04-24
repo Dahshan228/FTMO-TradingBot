@@ -87,11 +87,15 @@ def test_dashboard_renders_without_exceptions(tmp_path, monkeypatch):
     assert "Recent Trades" in subheaders
 
 
-def test_dashboard_handles_missing_db(tmp_path, monkeypatch):
+def test_dashboard_creates_db_when_missing(tmp_path, monkeypatch):
+    """Dashboard is the primary entry point now — it must bootstrap a fresh
+    DB on first launch so the user can click 'Start Bot' without any prior
+    CLI invocation."""
+    db_path = tmp_path / "does_not_exist.db"
     config = {
         "broker": {"base_url": "https://paper-api.alpaca.markets",
                    "symbol": "SPY", "timeframe": "15Min"},
-        "data": {"db_path": str(tmp_path / "does_not_exist.db")},
+        "data": {"db_path": str(db_path)},
     }
     config_path = tmp_path / "settings.yaml"
     config_path.write_text(yaml.safe_dump(config))
@@ -99,6 +103,16 @@ def test_dashboard_handles_missing_db(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["dashboard.py", "--", "--config", str(config_path)])
     at = AppTest.from_file(str(Path("src/broker/dashboard.py").resolve()), default_timeout=30)
     at.run()
-    assert not at.exception
-    # Should show error, not crash
-    assert any("Database not found" in err.value for err in at.error)
+
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+    # No "Database not found" error — dashboard auto-creates it.
+    errors = [err.value for err in at.error]
+    assert not any("Database not found" in e for e in errors), (
+        f"Unexpected DB-missing error surfaced: {errors}"
+    )
+    # DB file should now exist on disk.
+    assert db_path.exists(), "Dashboard did not create the DB"
+    # Bot lifecycle panel should render and show STOPPED since nothing is running.
+    subheaders = [sh.value for sh in at.subheader]
+    assert "Bot Process" in subheaders
+    assert "Maintenance Jobs" in subheaders

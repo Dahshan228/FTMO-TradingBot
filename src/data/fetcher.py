@@ -5,6 +5,15 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
+# yfinance symbol overrides. Keep the internal ticker key stable (feature
+# engine, cache filenames, DB schema, tests all reference the original
+# string) and only swap the symbol passed to yf.download. Yahoo 404s
+# 'DXY=F' as of Apr 2026 but still serves the ICE US Dollar Index under
+# 'DX-Y.NYB'.
+_YFINANCE_SYMBOL_OVERRIDES = {
+    "DXY=F": "DX-Y.NYB",
+}
+
 
 def fetch_historical(
     ticker: str,
@@ -22,8 +31,9 @@ def fetch_historical(
     live fills. Callers that need split-adjusted history for pre-2005 SPY
     should pass ``auto_adjust=True`` explicitly and re-backfill the DB.
     """
+    yf_symbol = _YFINANCE_SYMBOL_OVERRIDES.get(ticker, ticker)
     logger.info(f"Fetching {ticker} from {start} to {end or 'now'}")
-    data = yf.download(ticker, start=start, end=end, progress=False, auto_adjust=auto_adjust)
+    data = yf.download(yf_symbol, start=start, end=end, progress=False, auto_adjust=auto_adjust)
 
     if data.empty:
         logger.warning(f"No data returned for {ticker}")

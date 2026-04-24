@@ -261,6 +261,13 @@ class LiveTradingLoop:
             live_cfg.get("drift_auto_pause_strikes", 3)
         )
         self._drift_consecutive_strikes: int = 0
+        # Cached scalars for the dashboard — surfaced through heartbeat so
+        # operators see drift/regime/threshold state without running queries
+        # against the metrics DB. Live values stay in the drift/regime
+        # compute paths; these shadows are updated each tick for display.
+        self._last_drift_z: float = 0.0
+        self._last_drift_live_n: int = 0
+        self._current_regime: str = ""
 
         # Adaptive threshold calibrator. Pairs with RollingKelly — when live
         # rolling Sharpe drops well below baseline, widen the gate until edge
@@ -956,6 +963,7 @@ class LiveTradingLoop:
             close=latest_close,
             sma200=sma200,
         )
+        self._current_regime = snap.regime
         return snap.regime
 
     def _compute_atr(self, bars, window: int = 14) -> float:
@@ -2218,6 +2226,12 @@ class LiveTradingLoop:
             logger.exception("backtest_divergence failed inside drift_check")
             return
 
+        # Record the scalar values for the dashboard even when we decide
+        # not to act — otherwise the panel always shows 0.0 except in the
+        # brief window where strikes happen.
+        self._last_drift_z = abs(float(div.get("mean_z", 0.0)))
+        self._last_drift_live_n = int(div.get("live_n", 0))
+
         if div["live_n"] < self._drift_min_samples or div["backtest_std"] <= 0:
             # Either we haven't accumulated enough live signals yet or no
             # baseline was computed — silent no-op rather than a noisy alert.
@@ -2403,6 +2417,36 @@ class LiveTradingLoop:
                 self._state.set_state(
                     "metrics_last_write_error", self._metrics.last_write_error or ""
                 )
+            # Autonomy-layer state — each is an independent string so the
+            # dashboard can render partial panels when only some are populated.
+            self._state.set_state(
+                "drift_strikes", str(self._drift_consecutive_strikes)
+            )
+            self._state.set_state("drift_last_z", f"{self._last_drift_z:.3f}")
+            self._state.set_state(
+                "drift_last_live_n", str(self._last_drift_live_n)
+            )
+            self._state.set_state("regime", self._current_regime or "")
+            if self._last_vix_close is not None:
+                self._state.set_state("vix_close", f"{self._last_vix_close:.2f}")
+            if self._adaptive_threshold is not None:
+                at = self._adaptive_threshold
+                self._state.set_state(
+                    "adaptive_threshold_mult", f"{at.current_multiplier:.3f}"
+                )
+                self._state.set_state(
+                    "adaptive_threshold_value", f"{at.threshold:.4f}"
+                )
+                if at.last_sharpe == at.last_sharpe:  # not NaN
+                    self._state.set_state(
+                        "adaptive_threshold_sharpe", f"{at.last_sharpe:.3f}"
+                    )
+                else:
+                    self._state.set_state("adaptive_threshold_sharpe", "")
+            else:
+                self._state.set_state("adaptive_threshold_mult", "")
+                self._state.set_state("adaptive_threshold_value", "")
+                self._state.set_state("adaptive_threshold_sharpe", "")
             self._save_halt_flags()
             self._clear_repeated_failure("heartbeat")
         except Exception as e:
