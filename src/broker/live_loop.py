@@ -129,7 +129,15 @@ class LiveTradingLoop:
         else:
             tickers = config.get("data", {}).get("tickers", [])
             lookback = live_cfg.get("feature_lookback_days", 120)
-            self._fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=max(lookback, 120)) if tickers else None
+            # DEFAULT_CACHE_DIR enables disk persistence so a cold restart
+            # picks up the last good snapshot. Tests construct the fetcher
+            # directly and leave cache_dir at its in-memory-only default.
+            from src.broker.live_data import DEFAULT_CACHE_DIR as _CACHE_DIR
+            self._fetcher = MultiTickerFetcher(
+                tickers=tickers,
+                lookback_days=max(lookback, 120),
+                cache_dir=_CACHE_DIR,
+            ) if tickers else None
 
         self._feature_cols = config.get("model", {}).get("features", [])
         self._signal_cache_score: float | None = None
@@ -237,6 +245,41 @@ class LiveTradingLoop:
         )
         self._exits_since_kelly_update: int = 0
 
+        # Signal-distribution drift auto-pause. The backtest_divergence check
+        # already fires when live mean drifts > 3σ from baseline — currently
+        # alert-only. Stacking three consecutive breaches (config-driven) into
+        # an auto-pause lets the bot protect itself overnight without an
+        # operator watching Discord. Thresholds live in settings.yaml so the
+        # noise floor can be tuned per baseline size.
+        self._drift_z_threshold: float = float(
+            live_cfg.get("drift_auto_pause_z", 3.0)
+        )
+        self._drift_min_samples: int = int(
+            live_cfg.get("drift_auto_pause_min_samples", 20)
+        )
+        self._drift_strikes_required: int = int(
+            live_cfg.get("drift_auto_pause_strikes", 3)
+        )
+        self._drift_consecutive_strikes: int = 0
+
+        # Adaptive threshold calibrator. Pairs with RollingKelly — when live
+        # rolling Sharpe drops well below baseline, widen the gate until edge
+        # recovers. None / disabled in config leaves behaviour at the static
+        # signal_threshold from model config.
+        adapt_cfg = live_cfg.get("adaptive_threshold", {}) or {}
+        if adapt_cfg.get("enabled", False):
+            from src.execution.sizing import AdaptiveThreshold
+            self._adaptive_threshold: AdaptiveThreshold | None = AdaptiveThreshold(
+                base_threshold=float(config["model"]["signal_threshold"]),
+                baseline_sharpe=float(adapt_cfg.get("baseline_sharpe", 1.0)),
+                degradation_trigger=float(adapt_cfg.get("degradation_trigger", 0.5)),
+                widen_multiplier=float(adapt_cfg.get("widen_multiplier", 1.5)),
+                max_multiplier=float(adapt_cfg.get("max_multiplier", 2.0)),
+                min_trades=int(adapt_cfg.get("min_trades", 30)),
+            )
+        else:
+            self._adaptive_threshold = None
+
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
 
@@ -285,6 +328,16 @@ class LiveTradingLoop:
                 CronTrigger(day_of_week="sun", hour=18, minute=0, timezone=self._tz),
                 id="weekly_calendar_refresh",
             )
+        # Daily pre-market staleness check. Fires even when no updater is
+        # configured so the operator still gets an alert — the weekly job
+        # might be disabled but the gate still runs on the loaded file.
+        scheduler.add_job(
+            self._calendar_watchdog,
+            CronTrigger(
+                hour=7, minute=0, day_of_week="mon-fri", timezone=self._tz
+            ),
+            id="calendar_watchdog",
+        )
         if self._control_bus is not None:
             scheduler.add_job(
                 self._poll_control,
@@ -318,6 +371,14 @@ class LiveTradingLoop:
             self._auto_reconcile,
             IntervalTrigger(minutes=30),
             id="auto_reconcile",
+        )
+        # Signal-distribution drift auto-pause. One check per hour is enough
+        # to catch a feature-pipeline regression before a full session of
+        # bad signals; more frequent would burn DB reads without extra edge.
+        scheduler.add_job(
+            self._drift_check,
+            IntervalTrigger(minutes=60),
+            id="drift_check",
         )
 
         def _signal_handler(sig, frame):
@@ -407,6 +468,7 @@ class LiveTradingLoop:
                     logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
+            regime = self._compute_regime()
             proposals = self._engine.decide(
                 bar_idx=self._bar_count,
                 timestamp=now,
@@ -416,6 +478,7 @@ class LiveTradingLoop:
                 close=bar.close,
                 signal=signal_score,
                 atr=atr,
+                regime=regime,
             )
 
             for p in proposals:
@@ -490,6 +553,7 @@ class LiveTradingLoop:
                     logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
             self._bar_count += 1
+            regime = self._compute_regime()
             proposals = self._engine.decide(
                 bar_idx=self._bar_count,
                 timestamp=now,
@@ -499,6 +563,7 @@ class LiveTradingLoop:
                 close=close_price,
                 signal=signal_score,
                 atr=atr,
+                regime=regime,
             )
 
             for p in proposals:
@@ -851,6 +916,48 @@ class LiveTradingLoop:
         except Exception:
             logger.exception("Notifier failed while reporting signal fallback")
 
+    def _compute_regime(self) -> str | None:
+        """Classify the current market regime from the daily multi-ticker cache.
+
+        Returns ``None`` when inputs are missing (no fetcher / no primary
+        daily / insufficient SMA-200 history) so the engine falls back to
+        regime-agnostic behaviour rather than mis-gating on stale data.
+        The VIX cache is maintained by ``_update_vix_cache`` off the same
+        multi-ticker fetch the signal uses — no extra REST traffic.
+        """
+        if self._last_vix_close is None or self._last_vix_close <= 0:
+            return None
+        if self._fetcher is None:
+            return None
+        cache = getattr(self._fetcher, "_cache", {})
+        spy_df = cache.get(self._symbol)
+        if spy_df is None or getattr(spy_df, "empty", True):
+            return None
+        # Only use settled bars (same filter as signal/ATR) so today's partial
+        # close doesn't flip the SMA ratio.
+        settled = spy_df
+        if "timestamp" in settled.columns:
+            today = self._now().date()
+            ts_dates = pd.to_datetime(settled["timestamp"]).dt.date
+            settled = settled.loc[ts_dates < today]
+        if len(settled) < 200 or "close" not in settled.columns:
+            return None
+        try:
+            closes = settled["close"]
+            latest_close = float(closes.iloc[-1])
+            sma200 = float(closes.tail(200).mean())
+        except Exception:
+            return None
+        if sma200 <= 0 or latest_close <= 0:
+            return None
+        from src.features.regime import classify
+        snap = classify(
+            vix=float(self._last_vix_close),
+            close=latest_close,
+            sma200=sma200,
+        )
+        return snap.regime
+
     def _compute_atr(self, bars, window: int = 14) -> float:
         """Compute ATR from bar data."""
         if len(bars) < window + 1:
@@ -1025,6 +1132,41 @@ class LiveTradingLoop:
             f"avg_win={stats['avg_win']:.4f}, "
             f"avg_loss={stats['avg_loss']:.4f}"
         )
+        self._maybe_adapt_threshold()
+
+    def _maybe_adapt_threshold(self) -> None:
+        """Widen signal_threshold when rolling live Sharpe decays.
+
+        Uses the same DB pull as RollingKelly but feeds the pnl list (not the
+        aggregate win_rate/avg_win/avg_loss). Writes the computed threshold
+        back to the engine via ``set_signal_threshold`` so the next entry
+        gate uses it. Silently no-ops if the adapter is disabled or the
+        sample is too small.
+        """
+        if self._adaptive_threshold is None or self._metrics is None:
+            return
+        try:
+            rows = self._metrics.db.conn.execute(
+                "SELECT pnl_pct FROM execution_events "
+                "WHERE event_type = 'exit' AND pnl_pct IS NOT NULL "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (int(self._kelly_window_trades),),
+            ).fetchall()
+        except Exception:
+            logger.exception("adaptive_threshold query failed")
+            return
+        pnls = [float(r[0]) for r in rows]
+        prev = self._adaptive_threshold.current_multiplier
+        self._adaptive_threshold.update(pnls)
+        new = self._adaptive_threshold.threshold
+        if self._adaptive_threshold.current_multiplier != prev:
+            logger.info(
+                f"Adaptive threshold: multiplier {prev:.2f} -> "
+                f"{self._adaptive_threshold.current_multiplier:.2f}, "
+                f"threshold -> {new:.3f} "
+                f"(sharpe={self._adaptive_threshold.last_sharpe:.2f})"
+            )
+        self._engine.set_signal_threshold(new)
 
     def _entry_allowed_by_freshness_guard(self) -> bool:
         """Block same-day re-entries off an unchanged cached daily signal.
@@ -2053,6 +2195,111 @@ class LiveTradingLoop:
             logger.exception(f"Calendar refresh failed: {e}")
             self._track_repeated_failure("weekly_calendar_refresh", str(e))
 
+    def _drift_check(self) -> None:
+        """Auto-pause when live signal distribution drifts > Nσ from baseline.
+
+        The existing ``TradeMetrics.backtest_divergence`` call already surfaces
+        drift to the dashboard; this promotes it to an active protection.
+        Require three consecutive breaches (throttled to one check per call)
+        so a single day of unusual prints doesn't halt trading. The noise
+        floor (``drift_min_samples``) prevents false positives when the live
+        signal log is still small.
+
+        Recovery resets the strike counter but does not auto-resume — the
+        operator still has to clear the pause after confirming the feature
+        pipeline / regime shift. That matches how the fetch-circuit pause
+        works and keeps auto-pause as a one-way protection.
+        """
+        if self._metrics is None:
+            return
+        try:
+            div = self._metrics.backtest_divergence(n_days=7)
+        except Exception:
+            logger.exception("backtest_divergence failed inside drift_check")
+            return
+
+        if div["live_n"] < self._drift_min_samples or div["backtest_std"] <= 0:
+            # Either we haven't accumulated enough live signals yet or no
+            # baseline was computed — silent no-op rather than a noisy alert.
+            self._drift_consecutive_strikes = 0
+            return
+
+        z = abs(div["mean_z"])
+        if z < self._drift_z_threshold:
+            self._drift_consecutive_strikes = 0
+            return
+
+        self._drift_consecutive_strikes += 1
+        logger.warning(
+            f"Signal drift strike {self._drift_consecutive_strikes}/"
+            f"{self._drift_strikes_required}: |mean_z|={z:.2f} vs threshold "
+            f"{self._drift_z_threshold:.2f} over {div['live_n']} samples"
+        )
+        if self._drift_consecutive_strikes < self._drift_strikes_required:
+            return
+        if self._paused:
+            # Already halted for another reason — no point double-pausing.
+            return
+
+        self._paused = True
+        self._save_halt_flags()
+        msg = (
+            f"Signal drift auto-pause: |mean_z|={z:.2f} > "
+            f"{self._drift_z_threshold:.2f} for "
+            f"{self._drift_strikes_required} consecutive checks "
+            f"(live_mean={div['live_mean']:+.3f}, baseline_mean="
+            f"{div['backtest_mean']:+.3f}, n={div['live_n']}). "
+            "Loop paused — verify feature pipeline and regime before resuming."
+        )
+        logger.error(msg)
+        try:
+            self._notifier.send_error(msg, context="drift_auto_pause")
+        except Exception:
+            logger.exception("notifier failed on drift auto-pause")
+
+    def _calendar_watchdog(self) -> None:
+        """Daily check for calendar staleness with auto-refresh attempt.
+
+        Runs before market open each trading day. Catches the case where the
+        weekly Sunday refresh silently failed for multiple weeks — the news
+        gate would keep loading a stale file and trade through events the
+        operator assumed were covered. If an updater is configured we try to
+        fix it in place; otherwise we alert and leave it to the operator.
+
+        Intentionally separate from ``_refresh_calendar``: the weekly job only
+        runs Sunday 18:00, so a Sunday outage followed by a Monday run would
+        leave a whole week uncovered. This closes that window.
+        """
+        try:
+            if not self._news_gate.is_stale():
+                self._clear_repeated_failure("calendar_watchdog")
+                return
+            logger.warning(
+                "Calendar is stale (no events within "
+                f"{self._news_gate.STALE_HORIZON_DAYS}d) — attempting refresh"
+            )
+            if self._calendar_updater is not None:
+                self._refresh_calendar()
+                # Re-check after refresh; if still stale the provider failed
+                # silently (returned 0 events) and we need to surface it.
+                if self._news_gate.is_stale():
+                    self._track_repeated_failure(
+                        "calendar_watchdog",
+                        "calendar still stale after auto-refresh attempt",
+                    )
+                    return
+                self._clear_repeated_failure("calendar_watchdog")
+                return
+            # No updater configured — can't auto-fix. Alert once (throttled via
+            # _track_repeated_failure).
+            self._track_repeated_failure(
+                "calendar_watchdog",
+                "calendar stale and no FMP_API_KEY configured for auto-refresh",
+            )
+        except Exception as e:
+            logger.exception("Calendar watchdog failed")
+            self._track_repeated_failure("calendar_watchdog", f"{type(e).__name__}: {e}")
+
     def _send_daily_summary(self) -> None:
         """Send daily P&L summary via Discord."""
         account = self._broker.get_account()
@@ -2381,6 +2628,8 @@ class LiveTradingLoop:
 
     def _cmd_reload_model(self, cmd: Command) -> str:
         from src.model.predict import invalidate_model_cache
+        from src.model.train import load_sizing_stats
+        import json as _json
 
         new_path = cmd.args.get("path")
         if new_path:
@@ -2390,6 +2639,38 @@ class LiveTradingLoop:
         invalidate_model_cache()
         self._signal_cache_score = None
         self._signal_cache_date = None
+
+        # Refresh the sizing and threshold files produced by the retraining
+        # pipeline. Without this, a retrain that tuned the threshold from 0.3
+        # -> 0.35 would leave the engine on 0.3 until the next process restart.
+        model_cfg = self._config.get("model", {})
+        sizing_path = model_cfg.get("sizing_stats_path", "models/sizing_stats.json")
+        stats = load_sizing_stats(sizing_path)
+        if stats is not None:
+            self._engine.update_sizing_stats(
+                win_rate=stats["win_rate"],
+                avg_win=stats["avg_win"],
+                avg_loss=stats["avg_loss"],
+            )
+
+        threshold_path = Path(
+            model_cfg.get("signal_threshold_path", "models/signal_threshold.json")
+        )
+        if threshold_path.exists():
+            try:
+                tuned = _json.loads(threshold_path.read_text())
+                if isinstance(tuned, dict) and "signal_threshold" in tuned:
+                    self._engine.set_signal_threshold(float(tuned["signal_threshold"]))
+            except Exception as exc:
+                logger.warning(f"Could not reload {threshold_path}: {exc}")
+
+        # Reset the adaptive threshold so the new model's base is authoritative —
+        # carrying widened state across a model swap would unfairly penalise
+        # the replacement before its own Sharpe can be measured.
+        if self._adaptive_threshold is not None:
+            self._adaptive_threshold.base_threshold = self._engine._signal_threshold
+            self._adaptive_threshold.reset()
+
         return f"model reloaded: {self._model_path or 'none'}"
 
     def _reconcile_status(

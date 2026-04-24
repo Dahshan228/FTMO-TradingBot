@@ -76,6 +76,14 @@ execution:
   # matches the horizon the signal was learned on. Training/backtest overrides
   # this to a daily-bar-appropriate value (see run_training.py).
   time_stop_bars: 104
+  # Regime filter. When the current classifier (src/features/regime.py) outputs
+  # a regime in this list, entries are suppressed — exits still fire. Empty
+  # list disables the filter. "crisis" (VIX >= 35) is the default block because
+  # stress regimes break the feature correlations the model was trained on and
+  # gap risk swamps Kelly sizing. Add "chop" if backtest shows flat-zone drift
+  # is eating edge in choppy weeks.
+  regime_blocks:
+    - crisis
 
 backtest:
   # Round-trip transaction cost in bps (spread + commission). SPY is ~1-2 bps
@@ -165,3 +173,23 @@ live:
   # instead of frozen training stats. Null or 0 disables the update.
   kelly_recalibrate_every: 20
   kelly_window_trades: 60
+  # Signal-distribution drift auto-pause. Checks hourly; when |live mean z-score|
+  # vs baseline exceeds drift_auto_pause_z for drift_auto_pause_strikes
+  # consecutive checks, the loop pauses automatically. min_samples gates
+  # against noise when the live signal log is still small. Operator must
+  # resume via dashboard once feature pipeline/regime is verified healthy.
+  drift_auto_pause_z: 3.0
+  drift_auto_pause_min_samples: 20
+  drift_auto_pause_strikes: 3
+  # Adaptive threshold calibrator. Widens the signal_threshold gate when
+  # rolling live Sharpe is well below the training baseline. Fires on the
+  # same cadence as kelly_recalibrate_every (every 20 closed exits). Enable
+  # only after a few months of live trades have accumulated — with too few
+  # samples the multiplier flips around on noise.
+  adaptive_threshold:
+    enabled: false
+    baseline_sharpe: 1.0
+    degradation_trigger: 0.5     # widen when live < baseline × 0.5
+    widen_multiplier: 1.5
+    max_multiplier: 2.0
+    min_trades: 30

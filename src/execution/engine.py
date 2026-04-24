@@ -25,6 +25,7 @@ from typing import Optional
 
 from src.execution.sizing import kelly_size
 from src.execution.stops import StopState, check_stops
+from src.features.regime import is_blocked as _regime_blocked
 from src.risk.risk_manager import RiskManager
 
 
@@ -123,6 +124,14 @@ class ExecutionEngine:
             float(max_scale) if max_scale is not None and float(max_scale) >= 1.0 else 2.0
         )
 
+        # Regime block-list. When the live loop (or backtest) passes a regime
+        # name that's in this list, entries are suppressed. Exits still fire
+        # — a blocked regime must not strand an open position through stress.
+        # Default to blocking crisis only; "chop" and "trend_*" stay tradeable.
+        self._regime_blocks: tuple[str, ...] = tuple(
+            exec_cfg.get("regime_blocks", ("crisis",))
+        )
+
         self._risk_manager = RiskManager(
             circuit_breaker_count=risk_cfg["circuit_breaker_count"],
             circuit_breaker_window_min=risk_cfg["circuit_breaker_window_min"],
@@ -145,6 +154,22 @@ class ExecutionEngine:
         self._last_trade_bar: int = -999999
         self._last_trade_time: Optional[datetime] = None
         self.trade_log: list[dict] = []
+
+    def set_signal_threshold(self, threshold: float) -> None:
+        """Replace the signal threshold at runtime.
+
+        Called by the AdaptiveThreshold calibrator in the live loop when
+        rolling live Sharpe diverges from the training baseline. Ignored if
+        the input is non-finite or non-positive — a zeroed threshold would
+        admit every sign flip and a negative one makes no sense.
+        """
+        try:
+            t = float(threshold)
+        except (TypeError, ValueError):
+            return
+        if t <= 0 or t != t:  # NaN check
+            return
+        self._signal_threshold = t
 
     def update_sizing_stats(
         self,
@@ -182,6 +207,7 @@ class ExecutionEngine:
         close: float,
         signal: float,
         atr: float,
+        regime: str | None = None,
     ) -> list[TradeAction]:
         """Decide and commit all proposals for this bar — returns the raw actions.
 
@@ -189,7 +215,9 @@ class ExecutionEngine:
         should call ``decide`` + ``commit`` separately so broker failures don't
         corrupt engine state.
         """
-        proposals = self.decide(bar_idx, timestamp, open_, high, low, close, signal, atr)
+        proposals = self.decide(
+            bar_idx, timestamp, open_, high, low, close, signal, atr, regime=regime,
+        )
         for p in proposals:
             self.commit(p)
         return [p.action for p in proposals]
@@ -204,6 +232,7 @@ class ExecutionEngine:
         close: float,
         signal: float,
         atr: float,
+        regime: str | None = None,
     ) -> list[TradeProposal]:
         """Return the list of proposals for this bar without mutating state.
 
@@ -232,6 +261,7 @@ class ExecutionEngine:
                 bar_idx, timestamp, close, signal, atr,
                 last_trade_bar=hypothetical_last_bar,
                 last_trade_time=hypothetical_last_time,
+                regime=regime,
             )
             if entry_prop is not None:
                 proposals.append(entry_prop)
@@ -314,7 +344,15 @@ class ExecutionEngine:
         *,
         last_trade_bar: int,
         last_trade_time: Optional[datetime],
+        regime: str | None = None,
     ) -> Optional[TradeProposal]:
+        # Regime block: in crisis-style regimes (default) entries are
+        # suppressed while exits still fire. Callers can disable the filter
+        # by passing regime=None (e.g. tests or configs without vix/sma
+        # context available); any real live/backtest run should supply one.
+        if regime is not None and _regime_blocked(regime, self._regime_blocks):
+            return None
+
         # ATR guard first: stops are derived from ATR; ATR<=0 (e.g. live
         # loop's fail-closed branch when no cached daily ATR exists) would
         # set SL/TP at the entry price, causing instant stop-out / churn.

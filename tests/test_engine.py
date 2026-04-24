@@ -41,11 +41,12 @@ def _make_engine(**overrides) -> ExecutionEngine:
 
 
 def _bar(engine, bar_idx, signal, *, open_=100.0, high=101.0, low=99.0, close=100.0,
-         atr=2.0, timestamp=None):
+         atr=2.0, timestamp=None, regime=None):
     """Helper to call on_bar with sensible defaults."""
     if timestamp is None:
         timestamp = datetime(2024, 1, 2, 9, 30) + timedelta(minutes=bar_idx * 15)
-    return engine.on_bar(bar_idx, timestamp, open_, high, low, close, signal, atr)
+    return engine.on_bar(bar_idx, timestamp, open_, high, low, close, signal, atr,
+                         regime=regime)
 
 
 # ===========================================================================
@@ -148,6 +149,61 @@ class TestAtrScaledFlatZone:
         actions = _bar(engine, 0, signal=0.7, atr=5.0, close=100.0,
                        high=105.0, low=95.0)
         assert len(actions) == 1 and actions[0].action == "buy"
+
+
+class TestRegimeGating:
+    """The regime filter blocks entries in stress regimes while leaving exits
+    unaffected. Without this, a crisis-regime entry inherits all the feature
+    correlations the model learned in calm regimes — and pays for them."""
+
+    def test_crisis_regime_blocks_entry(self):
+        engine = _make_engine()
+        actions = _bar(engine, 0, signal=0.6, regime="crisis")
+        assert actions == []
+        assert engine.position is None
+
+    def test_trend_regime_allows_entry(self):
+        engine = _make_engine()
+        actions = _bar(engine, 0, signal=0.6, regime="trend_up")
+        assert len(actions) == 1
+        assert actions[0].action == "buy"
+
+    def test_none_regime_preserves_legacy_behaviour(self):
+        """Callers that don't supply a regime (older configs, tests without
+        VIX/SMA context) must not get gated — gate only fires on positive match."""
+        engine = _make_engine()
+        actions = _bar(engine, 0, signal=0.6, regime=None)
+        assert len(actions) == 1
+        assert actions[0].action == "buy"
+
+    def test_custom_block_list(self):
+        engine = _make_engine(**{"execution.regime_blocks": ["chop"]})
+        actions = _bar(engine, 0, signal=0.6, regime="chop")
+        assert actions == []
+        actions2 = _bar(engine, 0, signal=0.6, regime="trend_up")
+        assert len(actions2) == 1
+
+    def test_empty_block_list_disables_filter(self):
+        engine = _make_engine(**{"execution.regime_blocks": []})
+        actions = _bar(engine, 0, signal=0.6, regime="crisis")
+        assert len(actions) == 1
+
+    def test_regime_does_not_block_exits(self):
+        """A long in a stress regime must still exit on signal reversal or stop.
+        Entry block + exit block would strand a losing position through the spike."""
+        engine = _make_engine()
+        t0 = datetime(2024, 1, 2, 9, 30)
+        # Enter in calm regime
+        engine.on_bar(0, t0, 100.0, 101.0, 99.0, 100.0, 0.6, 2.0, regime="trend_up")
+        assert engine.position is not None
+
+        # Regime flips to crisis; signal reverses — exit must fire.
+        t1 = t0 + timedelta(minutes=15)
+        actions = engine.on_bar(1, t1, 100.0, 101.0, 99.0, 100.0, -0.5, 2.0,
+                                 regime="crisis")
+        close_actions = [a for a in actions if a.action == "close"]
+        assert len(close_actions) == 1
+        assert engine.position is None
 
 
 # ===========================================================================

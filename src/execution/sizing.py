@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-"""Kelly criterion position sizing."""
+"""Kelly criterion position sizing + adaptive threshold calibration."""
+
+import math
+from dataclasses import dataclass, field
 
 
 def kelly_size(
@@ -57,3 +60,78 @@ def kelly_size(
 
     # Clamp to [0, max_position_pct].
     return min(size, max_position_pct)
+
+
+@dataclass
+class AdaptiveThreshold:
+    """Widen the signal_threshold when rolling live Sharpe degrades vs baseline.
+
+    Pairs with ``RollingKelly`` in live_loop — every N exits the loop computes
+    the live Sharpe over the last window of trades and feeds it here. If the
+    live Sharpe is well below the baseline (training-time or promotion-gate)
+    Sharpe, the gate widens by ``widen_multiplier`` so only higher-conviction
+    signals enter until edge recovers.
+
+    Hard-capped at ``max_multiplier`` × base so a bad streak can't freeze
+    entries entirely. Recovery snaps back to the base threshold immediately
+    — no hysteresis — because staying defensive after edge returns leaks
+    alpha. If chatter becomes a problem, introduce a minimum-bars-at-widened
+    period, but start simple.
+
+    Not thread-safe; caller must serialize updates via the scheduler.
+    """
+
+    base_threshold: float
+    baseline_sharpe: float = 1.0
+    degradation_trigger: float = 0.5  # widen when live < baseline × trigger
+    widen_multiplier: float = 1.5
+    max_multiplier: float = 2.0
+    min_trades: int = 30
+
+    current_multiplier: float = field(default=1.0, init=False)
+    last_sharpe: float = field(default=float("nan"), init=False)
+
+    def __post_init__(self) -> None:
+        if self.max_multiplier < 1.0:
+            raise ValueError("max_multiplier must be >= 1.0")
+        if self.widen_multiplier < 1.0:
+            raise ValueError("widen_multiplier must be >= 1.0")
+        if self.widen_multiplier > self.max_multiplier:
+            self.widen_multiplier = self.max_multiplier
+
+    @property
+    def threshold(self) -> float:
+        """Current effective threshold = base × current_multiplier."""
+        return self.base_threshold * self.current_multiplier
+
+    def update(self, pnls: list[float]) -> None:
+        """Update the multiplier from the rolling pnl window.
+
+        ``pnls`` are the account-weighted returns of the last N exits (same
+        cadence the RollingKelly window uses). Too-few trades → no-op
+        (preserves prior multiplier); nan/infinite Sharpe → no-op. Sharpe
+        annualization uses sqrt(252) for daily-like cadence — the exact
+        constant doesn't matter because we compare to a baseline computed
+        the same way.
+        """
+        if len(pnls) < self.min_trades:
+            return
+        mean = sum(pnls) / len(pnls)
+        var = sum((p - mean) ** 2 for p in pnls) / max(1, len(pnls) - 1)
+        std = math.sqrt(var)
+        if std <= 0 or not math.isfinite(std):
+            return
+        sharpe = mean / std * math.sqrt(252.0)
+        if not math.isfinite(sharpe):
+            return
+        self.last_sharpe = sharpe
+
+        if sharpe < self.baseline_sharpe * self.degradation_trigger:
+            self.current_multiplier = min(self.widen_multiplier, self.max_multiplier)
+        else:
+            self.current_multiplier = 1.0
+
+    def reset(self) -> None:
+        """Return to the base threshold. Called on model reload."""
+        self.current_multiplier = 1.0
+        self.last_sharpe = float("nan")

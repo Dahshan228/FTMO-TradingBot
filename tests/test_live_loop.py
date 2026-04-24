@@ -2608,3 +2608,206 @@ class TestDailySummaryAccountWeighted:
 
         payload = mock_send.call_args.args[0]
         assert payload["win_rate"] == pytest.approx(1 / 3)
+
+
+class TestCalendarWatchdog:
+    """Daily pre-market watchdog: detects silently-stale calendars and
+    auto-refreshes when possible. Closes the window where a Sunday refresh
+    fails and nothing else catches it until the operator notices missed events."""
+
+    def _make_loop(self, *, news_gate=None, calendar_updater=None):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        config = _make_config()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=news_gate or NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            calendar_updater=calendar_updater,
+        )
+
+    def test_not_stale_is_noop(self):
+        gate = MagicMock()
+        gate.is_stale.return_value = False
+        updater = MagicMock()
+        loop = self._make_loop(news_gate=gate, calendar_updater=updater)
+        loop._calendar_watchdog()
+        updater.update.assert_not_called()
+
+    def test_stale_with_updater_triggers_refresh(self):
+        gate = MagicMock()
+        # First call → stale; after refresh → not stale.
+        gate.is_stale.side_effect = [True, False]
+        gate.STALE_HORIZON_DAYS = 14
+        updater = MagicMock()
+        updater.update.return_value = 5  # 5 events fetched
+        loop = self._make_loop(news_gate=gate, calendar_updater=updater)
+        loop._calendar_watchdog()
+        updater.update.assert_called_once()
+        gate.reload.assert_called_once()
+
+    def test_stale_and_refresh_still_stale_alerts(self):
+        """Provider returned events but none in horizon — something is wrong
+        with the feed content. Must alert, not silently succeed."""
+        gate = MagicMock()
+        gate.is_stale.return_value = True  # always stale
+        gate.STALE_HORIZON_DAYS = 14
+        updater = MagicMock()
+        updater.update.return_value = 1
+        loop = self._make_loop(news_gate=gate, calendar_updater=updater)
+        with patch.object(loop, "_track_repeated_failure") as track:
+            loop._calendar_watchdog()
+            track.assert_called_once()
+            args = track.call_args.args
+            assert args[0] == "calendar_watchdog"
+
+    def test_stale_with_no_updater_alerts(self):
+        """No FMP key → can't auto-fix, must still alert operator."""
+        gate = MagicMock()
+        gate.is_stale.return_value = True
+        gate.STALE_HORIZON_DAYS = 14
+        loop = self._make_loop(news_gate=gate, calendar_updater=None)
+        with patch.object(loop, "_track_repeated_failure") as track:
+            loop._calendar_watchdog()
+            track.assert_called_once()
+            assert track.call_args.args[0] == "calendar_watchdog"
+
+    def test_watchdog_swallows_exceptions(self):
+        """Watchdog must never take down the scheduler — exceptions are
+        logged and reported, not raised."""
+        gate = MagicMock()
+        gate.is_stale.side_effect = RuntimeError("boom")
+        loop = self._make_loop(news_gate=gate, calendar_updater=None)
+        # Should not raise.
+        loop._calendar_watchdog()
+
+
+class TestDriftAutoPause:
+    """|mean_z| > threshold for N consecutive checks must pause the loop —
+    otherwise a feature pipeline break can produce a full session of bad
+    signals before an operator notices."""
+
+    def _make_loop(self, config=None, metrics=None):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        cfg = config or _make_config()
+        cfg.setdefault("live", {})["drift_auto_pause_z"] = 3.0
+        cfg["live"]["drift_auto_pause_min_samples"] = 20
+        cfg["live"]["drift_auto_pause_strikes"] = 3
+        return LiveTradingLoop(
+            config=cfg,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(cfg, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            metrics=metrics,
+        )
+
+    def test_no_metrics_is_noop(self):
+        loop = self._make_loop(metrics=None)
+        loop._drift_check()
+        assert loop._paused is False
+
+    def test_below_min_samples_resets_strikes(self):
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 5, "backtest_std": 0.1, "mean_z": 4.0,
+            "live_mean": 0.4, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_consecutive_strikes = 2  # prior breach
+        loop._drift_check()
+        assert loop._drift_consecutive_strikes == 0
+        assert loop._paused is False
+
+    def test_zero_baseline_std_is_noop(self):
+        """No baseline computed yet — skip rather than divide by zero."""
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.0, "mean_z": 0.0,
+            "live_mean": 0.4, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_check()
+        assert loop._paused is False
+
+    def test_below_threshold_resets_strikes(self):
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.1, "mean_z": 1.0,
+            "live_mean": 0.1, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_consecutive_strikes = 2
+        loop._drift_check()
+        assert loop._drift_consecutive_strikes == 0
+        assert loop._paused is False
+
+    def test_single_breach_does_not_pause(self):
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.1, "mean_z": 4.0,
+            "live_mean": 0.4, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_check()
+        assert loop._drift_consecutive_strikes == 1
+        assert loop._paused is False
+
+    def test_three_consecutive_breaches_pauses(self):
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.1, "mean_z": 4.0,
+            "live_mean": 0.4, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_check()
+        loop._drift_check()
+        loop._drift_check()
+        assert loop._drift_consecutive_strikes == 3
+        assert loop._paused is True
+
+    def test_recovery_resets_strikes_but_keeps_pause(self):
+        """Once paused, a recovered signal resets the counter but pause stays —
+        operator must confirm the regime before resuming."""
+        metrics = MagicMock()
+        loop = self._make_loop(metrics=metrics)
+        # Trip the auto-pause
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.1, "mean_z": 4.0,
+            "live_mean": 0.4, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop._drift_check()
+        loop._drift_check()
+        loop._drift_check()
+        assert loop._paused is True
+
+        # Recovery signal
+        metrics.backtest_divergence.return_value = {
+            "live_n": 60, "backtest_std": 0.1, "mean_z": 0.5,
+            "live_mean": 0.05, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop._drift_check()
+        assert loop._drift_consecutive_strikes == 0
+        assert loop._paused is True  # still paused
+
+    def test_negative_z_counts_too(self):
+        """Drift can be in either direction — |mean_z| > threshold is what matters."""
+        metrics = MagicMock()
+        metrics.backtest_divergence.return_value = {
+            "live_n": 50, "backtest_std": 0.1, "mean_z": -5.0,
+            "live_mean": -0.5, "backtest_mean": 0.0, "live_std": 0.2,
+        }
+        loop = self._make_loop(metrics=metrics)
+        loop._drift_check()
+        loop._drift_check()
+        loop._drift_check()
+        assert loop._paused is True

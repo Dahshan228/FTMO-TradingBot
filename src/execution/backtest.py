@@ -63,6 +63,7 @@ def run_backtest(
     slippage_atr_scale: float = 1.0,
     slippage_atr_ref_pct: float = 0.01,
     slippage_max_multiplier: float = 5.0,
+    regimes: pd.Series | None = None,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -118,6 +119,10 @@ def run_backtest(
     n_bars = len(prices_reset)
     signals_vals = signals.values
     atr_vals = atr.values
+    # Per-bar regime feed. None disables the engine's regime filter entirely
+    # (preserves backwards compat with tests that build bars without a VIX/SMA
+    # context). When supplied, must be row-aligned with ``prices``.
+    regime_vals = regimes.values if regimes is not None else None
 
     for i in range(n_bars):
         row = prices_reset.iloc[i]
@@ -146,6 +151,9 @@ def run_backtest(
         else:
             engine._risk_manager.update_unrealized(0.0)
 
+        regime_val = (
+            str(regime_vals[i]) if regime_vals is not None and regime_vals[i] is not None else None
+        )
         actions = engine.on_bar(
             bar_idx=i,
             timestamp=timestamp,
@@ -155,6 +163,7 @@ def run_backtest(
             close=close,
             signal=signal,
             atr=atr_val,
+            regime=regime_val,
         )
 
         # Process any new trade_log entries. Both full and partial closes log

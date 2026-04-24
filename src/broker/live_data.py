@@ -19,8 +19,11 @@ whole point of this layer is to refuse to trade on bad primary data.
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
+import json
 import logging
+import re
 import time
 
 import pandas as pd
@@ -30,6 +33,21 @@ from src.data.fetcher import fetch_historical
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRADING_TZ = ZoneInfo("US/Eastern")
+
+# Default location for persisted per-ticker caches. Keyed by ticker so a
+# cold-start read doesn't need to parse the whole file to pull one symbol.
+DEFAULT_CACHE_DIR = "data/ticker_cache"
+
+
+def _safe_ticker_filename(ticker: str) -> str:
+    """Map a yfinance ticker to a filesystem-safe stem.
+
+    yfinance uses ``^VIX``, ``DXY=F``, ``^VIX9D`` etc. Those characters are
+    legal in most OSes but ``^`` and ``=`` are tripwires on Windows shells and
+    any tool that assumes bare alphanumerics. Swap them for underscores; the
+    function is deterministic so a prior write is readable on the next run.
+    """
+    return re.sub(r"[^A-Za-z0-9_\-]", "_", ticker)
 
 
 @dataclass
@@ -44,6 +62,12 @@ class MultiTickerFetcher:
     # whole pull and trip the data-outage circuit on two consecutive ticks.
     primary_max_attempts: int = 3
     primary_retry_backoff_s: float = 1.0
+    # Persistent cache directory. Default None means in-memory only (the
+    # safer default for tests and transient callers). Live callers pass
+    # ``DEFAULT_CACHE_DIR`` so restarts pick up the last good snapshot —
+    # cold start otherwise zeros the cache and any simultaneous yfinance
+    # outage trips the fetch circuit before the loop can trade.
+    cache_dir: str | None = None
     _cache: dict[str, pd.DataFrame] = field(default_factory=dict, init=False, repr=False)
     _cache_dates: dict[str, date] = field(default_factory=dict, init=False, repr=False)
     _cached_on: date | None = field(default=None, init=False, repr=False)
@@ -51,6 +75,11 @@ class MultiTickerFetcher:
     # Empty when every secondary returned fresh data. Lets the live loop alert
     # before silent edge degradation builds up.
     last_stale_tickers: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Load any persisted cache on construction so the first tick after
+        # restart can serve cached bars while a fresh fetch is in flight.
+        self._load_persistent_cache()
 
     @property
     def _primary(self) -> str | None:
@@ -132,6 +161,7 @@ class MultiTickerFetcher:
 
         self._cached_on = today
         self.last_stale_tickers = stale_this_run
+        self._persist_cache()
         return bars
 
     def _cached_copy(self, ticker: str, today: date) -> tuple[pd.DataFrame | None, int]:
@@ -140,3 +170,65 @@ class MultiTickerFetcher:
         if df is None or fetched_on is None:
             return None, 10**9
         return df, (today - fetched_on).days
+
+    def _cache_root(self) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        return Path(self.cache_dir)
+
+    def _load_persistent_cache(self) -> None:
+        """Rehydrate the in-memory cache from ``cache_dir`` on startup.
+
+        Best-effort: any read error wipes the affected ticker and logs; the
+        in-memory state stays empty and the next fetch does a fresh pull.
+        Corrupt files must not prevent the bot from starting."""
+        root = self._cache_root()
+        if root is None:
+            return
+        index_path = root / "index.json"
+        if not index_path.exists():
+            return
+        try:
+            meta = json.loads(index_path.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning(f"Could not read ticker cache index {index_path}: {e}")
+            return
+        for ticker, iso_date in meta.items():
+            df_path = root / f"{_safe_ticker_filename(ticker)}.parquet"
+            if not df_path.exists():
+                continue
+            try:
+                df = pd.read_parquet(df_path)
+                self._cache[ticker] = df
+                self._cache_dates[ticker] = date.fromisoformat(iso_date)
+            except Exception as e:
+                logger.warning(f"Could not load cached {ticker} from {df_path}: {e}")
+        if self._cache:
+            logger.info(
+                f"Loaded ticker cache for {len(self._cache)} tickers from {root}"
+            )
+
+    def _persist_cache(self) -> None:
+        """Write the current cache to disk. Best-effort, swallows errors.
+
+        Called after every successful ``fetch()`` so a subsequent restart
+        picks up where we left off. Parquet-per-ticker keeps the cache
+        scannable (you can inspect a single ticker without reading all) and
+        survives schema drift — yfinance occasionally adds columns.
+        """
+        root = self._cache_root()
+        if root is None or not self._cache:
+            return
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            for ticker, df in self._cache.items():
+                df_path = root / f"{_safe_ticker_filename(ticker)}.parquet"
+                df.to_parquet(df_path, index=False)
+            meta = {
+                ticker: d.isoformat()
+                for ticker, d in self._cache_dates.items()
+                if ticker in self._cache
+            }
+            (root / "index.json").write_text(json.dumps(meta))
+        except Exception as e:
+            logger.warning(f"Failed to persist ticker cache: {e}")
