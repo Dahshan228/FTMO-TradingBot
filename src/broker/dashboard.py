@@ -15,6 +15,12 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# Streamlit invokes this file directly, so the project root isn't on sys.path.
+# Add it before importing anything from `src.*`.
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
 import pandas as pd
 import streamlit as st
 
