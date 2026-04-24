@@ -52,48 +52,197 @@ REFRESH_SECONDS = 30
 STARTING_EQUITY = 100_000.0
 LOG_TAIL_LINES = 80
 
-# Trading-app palette. Greens = good, reds = bad/danger, ambers = warning,
-# slate = neutral.
-COLOR_PROFIT = "#3DDC97"
-COLOR_LOSS = "#FF5C5C"
-COLOR_WARN = "#F5B041"
-COLOR_INFO = "#5DADE2"
-COLOR_MUTED = "#7F8C8D"
-COLOR_DANGER = "#E74C3C"
+# Trading-app palette — HSL-tuned for rich contrast on deep-dark backgrounds.
+COLOR_PROFIT = "#34D399"   # emerald-400
+COLOR_LOSS   = "#F87171"   # red-400
+COLOR_WARN   = "#FBBF24"   # amber-400
+COLOR_INFO   = "#60A5FA"   # blue-400
+COLOR_MUTED  = "#6B7280"   # gray-500
+COLOR_DANGER = "#EF4444"   # red-500
 
 
 _CSS = """
 <style>
-  /* Tighten Streamlit's default vertical spacing so dense layout fits. */
-  .block-container {padding-top: 1.2rem; padding-bottom: 2rem; max-width: 1500px;}
-  div[data-testid="stMetric"] {background: rgba(255,255,255,0.02);
-                               border: 1px solid rgba(255,255,255,0.06);
-                               border-radius: 8px; padding: 10px 14px;}
-  div[data-testid="stMetricValue"] {font-size: 1.6rem;}
-  div[data-testid="stMetricLabel"] {opacity: 0.75; font-size: 0.78rem;
-                                    text-transform: uppercase; letter-spacing: 0.04em;}
-  /* Bordered container styling — slightly card-like. */
-  div[data-testid="stVerticalBlockBorderWrapper"] {border-radius: 10px;}
-  /* Health pills row — subtle background panel. */
-  .health-strip {background: rgba(255,255,255,0.03); border-radius: 8px;
-                 padding: 10px 14px; margin: 6px 0 10px 0;
-                 border: 1px solid rgba(255,255,255,0.05);}
-  .health-strip .pill {display: inline-block; margin-right: 18px;
-                       font-size: 0.85rem;}
-  .health-strip .pill .label {color: #7F8C8D; text-transform: uppercase;
-                              font-size: 0.7rem; letter-spacing: 0.05em;
-                              margin-right: 6px;}
-  .health-strip .pill .value {font-weight: 600;}
-  /* Header banner. */
-  .hdr {display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;}
-  .hdr h1 {margin: 0; font-size: 1.7rem;}
-  .hdr .badge {font-size: 0.75rem; font-weight: 700; padding: 2px 8px;
-               border-radius: 5px; letter-spacing: 0.05em;}
-  /* Subheaders inside bordered containers — smaller, less shouty. */
-  div[data-testid="stVerticalBlockBorderWrapper"] h3 {font-size: 1rem;
-       margin-top: 0; margin-bottom: 0.4rem;}
-  /* Expanders — flatter look. */
-  details summary {font-weight: 600;}
+  /* ── Google Font ── */
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+  /* ── Global ── */
+  html, body, [class*="css"] {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+  .block-container {
+    padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1520px;
+  }
+
+  /* ── Glassmorphism card base ── */
+  div[data-testid="stVerticalBlockBorderWrapper"] {
+    background: rgba(255,255,255,0.025) !important;
+    backdrop-filter: blur(12px) saturate(140%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    border: 1px solid rgba(255,255,255,0.06) !important;
+    border-radius: 14px !important;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.25),
+                inset 0 1px 0 rgba(255,255,255,0.04);
+    transition: box-shadow 0.3s ease, transform 0.3s ease;
+  }
+  div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+    box-shadow: 0 8px 32px rgba(0,0,0,0.35),
+                inset 0 1px 0 rgba(255,255,255,0.06);
+    transform: translateY(-1px);
+  }
+
+  /* ── Metric cards ── */
+  div[data-testid="stMetric"] {
+    background: linear-gradient(135deg, rgba(255,255,255,0.035) 0%, rgba(255,255,255,0.015) 100%);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 12px;
+    padding: 14px 18px;
+    transition: all 0.3s ease;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.2);
+  }
+  div[data-testid="stMetric"]:hover {
+    border-color: rgba(52,211,153,0.25);
+    box-shadow: 0 4px 20px rgba(52,211,153,0.08), 0 2px 12px rgba(0,0,0,0.25);
+  }
+  div[data-testid="stMetricValue"] {
+    font-size: 1.55rem; font-weight: 700; letter-spacing: -0.01em;
+  }
+  div[data-testid="stMetricLabel"] {
+    opacity: 0.6; font-size: 0.72rem; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  div[data-testid="stMetricDelta"] {
+    font-weight: 600;
+  }
+
+  /* ── Health strip — frosted glass panel ── */
+  .health-strip {
+    background: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, rgba(255,255,255,0.01) 100%);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-radius: 12px;
+    padding: 14px 20px;
+    margin: 8px 0 14px 0;
+    border: 1px solid rgba(255,255,255,0.06);
+    box-shadow: 0 2px 16px rgba(0,0,0,0.15);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0;
+  }
+  .health-strip .pill {
+    display: inline-flex; align-items: center;
+    margin-right: 20px; font-size: 0.82rem;
+    padding: 4px 0;
+  }
+  .health-strip .pill .label {
+    color: #6B7280; text-transform: uppercase;
+    font-size: 0.65rem; font-weight: 600;
+    letter-spacing: 0.07em; margin-right: 7px;
+  }
+  .health-strip .pill .value { font-weight: 600; }
+
+  /* ── Header ── */
+  .hdr {
+    display: flex; align-items: center; gap: 14px;
+    flex-wrap: wrap; padding-bottom: 2px;
+  }
+  .hdr h1 {
+    margin: 0; font-size: 1.75rem; font-weight: 800;
+    letter-spacing: -0.02em;
+    background: linear-gradient(135deg, #E2E8F0 0%, #94A3B8 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .hdr .badge {
+    font-size: 0.7rem; font-weight: 700;
+    padding: 3px 10px; border-radius: 6px;
+    letter-spacing: 0.06em;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: all 0.2s ease;
+  }
+  .hdr .badge:hover { filter: brightness(1.15); }
+
+  /* ── Live pulse dot ── */
+  @keyframes pulse-glow {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(52,211,153,0.5); }
+    50%      { box-shadow: 0 0 0 6px rgba(52,211,153,0); }
+  }
+  .live-dot {
+    display: inline-block; width: 8px; height: 8px;
+    border-radius: 50%; background: #34D399;
+    margin-right: 5px; vertical-align: middle;
+    animation: pulse-glow 2s ease-in-out infinite;
+  }
+
+  /* ── Section headers inside cards ── */
+  div[data-testid="stVerticalBlockBorderWrapper"] h3 {
+    font-size: 0.95rem; font-weight: 700;
+    margin-top: 0; margin-bottom: 0.5rem;
+    letter-spacing: -0.01em;
+    color: #E2E8F0;
+  }
+
+  /* ── Subheader styling ── */
+  .styled-subheader {
+    font-size: 0.8rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.08em;
+    color: #6B7280;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    padding-bottom: 6px; margin-bottom: 12px;
+  }
+
+  /* ── Buttons — premium feel ── */
+  button[kind="secondary"], button[kind="primary"] {
+    border-radius: 10px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.02em !important;
+    transition: all 0.25s ease !important;
+  }
+  button[kind="secondary"]:hover {
+    border-color: rgba(52,211,153,0.4) !important;
+    box-shadow: 0 2px 12px rgba(52,211,153,0.1) !important;
+  }
+  button[kind="primary"] {
+    background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%) !important;
+    border: none !important;
+    box-shadow: 0 2px 12px rgba(239,68,68,0.25) !important;
+  }
+  button[kind="primary"]:hover {
+    box-shadow: 0 4px 20px rgba(239,68,68,0.4) !important;
+    transform: translateY(-1px);
+  }
+
+  /* ── Expanders — cleaner look ── */
+  details {
+    border: 1px solid rgba(255,255,255,0.06) !important;
+    border-radius: 12px !important;
+    background: rgba(255,255,255,0.015) !important;
+  }
+  details summary {
+    font-weight: 600; font-size: 0.88rem;
+    letter-spacing: 0.01em;
+  }
+
+  /* ── Dataframes ── */
+  [data-testid="stDataFrame"] {
+    border-radius: 10px; overflow: hidden;
+  }
+
+  /* ── Divider ── */
+  .section-divider {
+    border: none; border-top: 1px solid rgba(255,255,255,0.05);
+    margin: 20px 0;
+  }
+
+  /* ── Caption refinement ── */
+  .stCaption, [data-testid="stCaptionContainer"] {
+    opacity: 0.55; font-size: 0.75rem;
+  }
+
+  /* ── Scrollbar ── */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
 </style>
 """
 
@@ -112,8 +261,9 @@ def _parse_args() -> argparse.Namespace:
 
 def _badge(text: str, color: str, *, bold: bool = True) -> str:
     weight = "700" if bold else "500"
-    return (f"<span class='badge' style='background:{color}22;color:{color};"
-            f"border:1px solid {color}55;font-weight:{weight}'>{text}</span>")
+    return (f"<span class='badge' style='background:{color}18;color:{color};"
+            f"border:1px solid {color}40;font-weight:{weight};"
+            f"box-shadow:0 0 8px {color}10'>{text}</span>")
 
 
 def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
@@ -129,7 +279,10 @@ def _render_header(config: dict, status: dict) -> None:
 
     badges = [_badge(mode_text, mode_color)]
     if status["is_alive"]:
-        badges.append(_badge("LIVE", COLOR_PROFIT))
+        badges.append(f"<span class='badge' style='background:{COLOR_PROFIT}18;"
+                      f"color:{COLOR_PROFIT};border:1px solid {COLOR_PROFIT}40;"
+                      f"font-weight:700;box-shadow:0 0 8px {COLOR_PROFIT}10'>"
+                      f"<span class='live-dot'></span>LIVE</span>")
     else:
         badges.append(_badge("OFFLINE", COLOR_MUTED))
     if status["paused"]:
@@ -148,7 +301,7 @@ def _render_header(config: dict, status: dict) -> None:
         unsafe_allow_html=True,
     )
     st.caption(
-        f"Last refresh: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} · "
+        f"Last refresh: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ·  "
         f"auto-refresh every {REFRESH_SECONDS}s"
     )
 
@@ -261,7 +414,8 @@ def _render_health_strip(status: dict, autonomy: dict, env: dict) -> None:
 
 
 def _render_equity_curve(db: Database, starting_equity: float) -> None:
-    st.subheader("Equity Curve")
+    st.markdown("<p class='styled-subheader'>Equity Curve</p>",
+                unsafe_allow_html=True)
     acct = account_info(db, fallback_equity=starting_equity)
     df = equity_curve(db, starting_equity=starting_equity)
 
@@ -280,7 +434,8 @@ def _render_equity_curve(db: Database, starting_equity: float) -> None:
 
 
 def _render_position_card(db: Database) -> None:
-    st.subheader("Open Position")
+    st.markdown("<p class='styled-subheader'>Open Position</p>",
+                unsafe_allow_html=True)
     pos = open_position_summary(db)
     if pos is None:
         st.info("No open position")
@@ -310,7 +465,8 @@ def _render_drift_card(db: Database) -> None:
     from src.broker.metrics import TradeMetrics
     from src.model.baseline import load_baseline
 
-    st.subheader("Live ↔ Backtest Drift")
+    st.markdown("<p class='styled-subheader'>Live ↔ Backtest Drift</p>",
+                unsafe_allow_html=True)
     baseline = load_baseline("config/signal_baseline.json")
     if baseline is None:
         st.info("No baseline. Run **Compute Baseline** to enable drift detection.")
@@ -367,7 +523,8 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
 def _render_bot_process_card(jm: JobManager, *, is_live_mode: bool) -> None:
     """Bot supervisor controls — Start / Stop / Restart with status header."""
     sup = jm.supervisor_status()
-    st.subheader("Bot Process")
+    st.markdown("<p class='styled-subheader'>Bot Process</p>",
+                unsafe_allow_html=True)
     st.caption(
         f"Supervisor: **{'RUNNING' if sup['running'] else 'STOPPED'}** · "
         f"PID {sup['pid'] or '—'} · restarts {sup['restart_count']}"
@@ -396,7 +553,8 @@ def _render_bot_process_card(jm: JobManager, *, is_live_mode: bool) -> None:
 
 def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:
     """Trading-side controls — Pause / Resume / Close Position."""
-    st.subheader("Trading")
+    st.markdown("<p class='styled-subheader'>Trading</p>",
+                unsafe_allow_html=True)
     st.caption("Pause/resume the loop's entry decisions, or flatten now.")
     if st.button("Pause", use_container_width=True, key="trade_pause"):
         cid = bus.submit("pause"); st.success(f"Pause submitted (#{cid})")
@@ -409,7 +567,8 @@ def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:
 
 def _render_danger_card() -> None:
     """Kill switch + shutdown — both gated through the confirmation flow."""
-    st.subheader("Danger Zone")
+    st.markdown("<p class='styled-subheader'>Danger Zone</p>",
+                unsafe_allow_html=True)
     st.caption("Both require typing **YES** to confirm.")
     if st.button("KILL SWITCH", type="primary",
                  use_container_width=True, key="danger_kill"):
@@ -473,7 +632,8 @@ def _render_action_panel(
             _render_trading_card(bus, has_position=has_position)
     with g3:
         with st.container(border=True):
-            st.subheader("Ops")
+            st.markdown("<p class='styled-subheader'>Ops</p>",
+                        unsafe_allow_html=True)
             st.caption("Reload model from disk, refresh calendar, reconcile state ↔ broker.")
             if st.button("Reload Model", use_container_width=True, key="ops_reload"):
                 cid = bus.submit("reload_model"); st.success(f"Reload submitted (#{cid})")
@@ -487,7 +647,8 @@ def _render_action_panel(
 
     # Row 2 — maintenance jobs (separate; long-running, full width).
     with st.container(border=True):
-        st.subheader("Maintenance Jobs")
+        st.markdown("<p class='styled-subheader'>Maintenance Jobs</p>",
+                    unsafe_allow_html=True)
         st.caption(
             "Retrain runs the full walk-forward pipeline (~30 minutes). "
             "Baseline & calendar refresh are quick. All are independent "
@@ -521,7 +682,8 @@ def _render_action_panel(
 
 
 def _render_signal_chart(db: Database) -> None:
-    st.subheader("Signal Distribution (30d)")
+    st.markdown("<p class='styled-subheader'>Signal Distribution (30d)</p>",
+                unsafe_allow_html=True)
     df = signal_distribution_df(db, n_days=30)
     if df.empty:
         st.info("No signal history yet")
@@ -536,7 +698,8 @@ def _render_signal_chart(db: Database) -> None:
 
 
 def _render_slippage_chart(db: Database) -> None:
-    st.subheader("Slippage (30d)")
+    st.markdown("<p class='styled-subheader'>Slippage (30d)</p>",
+                unsafe_allow_html=True)
     df = slippage_trend(db, n_days=30)
     if df.empty:
         st.info("No execution events yet")
@@ -553,7 +716,8 @@ def _render_slippage_chart(db: Database) -> None:
 
 
 def _render_recent_trades_table(db: Database) -> None:
-    st.subheader("Recent Trades")
+    st.markdown("<p class='styled-subheader'>Recent Trades</p>",
+                unsafe_allow_html=True)
     df = recent_trades(db, limit=20)
     if df.empty:
         st.caption("No closed trades yet.")
@@ -647,7 +811,7 @@ def _render_basic_view(
     with st.container(border=True):
         _render_position_card(db)
 
-    st.markdown("###")
+    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     _render_basic_actions(db, bus, jm,
                          has_position=pos is not None,
                          is_live_mode=is_live_mode)
@@ -683,11 +847,11 @@ def _render_advanced_view(
         with st.container(border=True):
             _render_drift_card(db)
 
-    st.markdown("###")
+    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     _render_action_panel(db, bus, jm, has_position=pos is not None,
                          is_live_mode=is_live_mode)
 
-    st.markdown("###")
+    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     sigcol, slipcol = st.columns(2)
     with sigcol:
         with st.container(border=True):
@@ -696,8 +860,9 @@ def _render_advanced_view(
         with st.container(border=True):
             _render_slippage_chart(db)
 
-    st.markdown("###")
-    st.markdown("##### Reference")
+    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
+    st.markdown("<p class='styled-subheader'>Reference</p>",
+                unsafe_allow_html=True)
     with st.expander("Recent Trades", expanded=False):
         _render_recent_trades_table(db)
     with st.expander("Order/Fill Events", expanded=False):
