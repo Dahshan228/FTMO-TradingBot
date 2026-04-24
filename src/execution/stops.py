@@ -78,6 +78,7 @@ def check_stops(
     close: float,
     *,
     daily_bar_mode: bool = False,
+    open_: float | None = None,
 ) -> StopResult | None:
     """Check all stop conditions in priority order. Mutates state as needed.
 
@@ -88,13 +89,24 @@ def check_stops(
     not have triggered on 15-min bars (the bar's high might come AFTER the
     bar's low intraday, in which case the trail never armed at the right
     price). Live execution uses 15-min bars and leaves this False.
+
+    ``open_``: when provided and the bar opens through the stop-loss level,
+    the fill price is the open rather than the stop price. Without this,
+    backtests credit a clean fill at the stop on gap days the bot would in
+    reality have filled at the worse opening print — inflating the stop-loss
+    expectation the promotion gate sees.
     """
 
-    # 1. Stop loss (highest priority)
+    # 1. Stop loss (highest priority) — check gap-through first: a bar that
+    #    opens past the stop fills at the open, not the stop price.
     if state.side == "long":
+        if open_ is not None and open_ <= state.stop_loss_price:
+            return StopResult(reason="stop_loss", exit_price=float(open_))
         if low <= state.stop_loss_price:
             return StopResult(reason="stop_loss", exit_price=state.stop_loss_price)
     else:  # short
+        if open_ is not None and open_ >= state.stop_loss_price:
+            return StopResult(reason="stop_loss", exit_price=float(open_))
         if high >= state.stop_loss_price:
             return StopResult(reason="stop_loss", exit_price=state.stop_loss_price)
 

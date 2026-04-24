@@ -116,3 +116,17 @@ live:
   alert_throttle_window_s: 900
   # Data-outage circuit breaker: pause after N consecutive fetch failures.
   fetch_circuit_threshold: 3
+  # Same-day re-entry guard. Signal is cached per trading day; cooldown is
+  # only ~2h on 15-min bars. Without this, a stop-out + cooldown could
+  # re-enter off an unchanged cached score. Cap entries/day and optionally
+  # require the cached score to have moved by reentry_signal_delta before
+  # a second entry is allowed.
+  max_entries_per_day: 1
+  reentry_signal_delta: 0.0
+  # Rolling Kelly recalibration — see RollingKelly in live_loop.py. When
+  # set, after every ``kelly_recalibrate_every`` closed trades the sizer
+  # picks up win_rate / avg_win / avg_loss computed from the last
+  # ``kelly_window_trades`` realized exits so sizing tracks live edge
+  # instead of frozen training stats. Null or 0 disables the update.
+  kelly_recalibrate_every: 20
+  kelly_window_trades: 60

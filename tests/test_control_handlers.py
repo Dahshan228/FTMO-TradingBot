@@ -347,6 +347,236 @@ class TestReconcile:
         assert cmd.status == "completed"
         assert "broker" in cmd.result.lower()
 
+    def test_reconcile_qty_mismatch_flagged(self, loop_with_bus):
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        loop, bus, adapter, _ = loop_with_bus
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=5, side="long", avg_entry_price=470.0,
+            current_price=470.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08,
+            stop_state=stop, qty=10,
+        )
+        cid = bus.submit("reconcile")
+        loop._poll_control()
+        cmd = bus.get(cid)
+        assert cmd.status == "completed"
+        assert "qty mismatch" in cmd.result.lower()
+        assert "5" in cmd.result and "10" in cmd.result
+
+    def test_reconcile_entry_price_mismatch_flagged(self, loop_with_bus):
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        loop, bus, adapter, _ = loop_with_bus
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long", avg_entry_price=480.0,
+            current_price=480.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08,
+            stop_state=stop, qty=10,
+        )
+        cid = bus.submit("reconcile")
+        loop._poll_control()
+        cmd = bus.get(cid)
+        assert cmd.status == "completed"
+        assert "entry price" in cmd.result.lower()
+
+    def test_reconcile_in_sync_with_qty_and_price(self, loop_with_bus):
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        loop, bus, adapter, _ = loop_with_bus
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long", avg_entry_price=470.0,
+            current_price=470.0, unrealized_pnl=0.0,
+        )
+        stop = StopState.from_entry(
+            side="long", entry_price=470.0, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=470.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08,
+            stop_state=stop, qty=10,
+        )
+        cid = bus.submit("reconcile")
+        loop._poll_control()
+        cmd = bus.get(cid)
+        assert cmd.status == "completed"
+        assert "in sync" in cmd.result.lower()
+
+
+class TestReentryFreshnessGuard:
+    def test_first_entry_allowed(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_signal_score = 0.5
+        assert loop._entry_allowed_by_freshness_guard() is True
+
+    def test_second_entry_blocked_at_default_cap(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_signal_score = 0.5
+        assert loop._entry_allowed_by_freshness_guard() is True
+        loop._record_entry_for_freshness_guard()
+        # Default max_entries_per_day=1; second entry same day is blocked
+        assert loop._entry_allowed_by_freshness_guard() is False
+
+    def test_counter_rolls_on_new_day(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_signal_score = 0.5
+        loop._record_entry_for_freshness_guard()
+        assert loop._entries_today == 1
+        # Pretend the next tick is tomorrow
+        from datetime import timedelta
+        loop._entries_today_date = (loop._now().date() - timedelta(days=1))
+        assert loop._entry_allowed_by_freshness_guard() is True
+        assert loop._entries_today == 0
+
+    def test_delta_requirement_blocks_stale_score(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._max_entries_per_day = 5
+        loop._reentry_signal_delta = 0.1
+        loop._last_signal_score = 0.5
+        loop._record_entry_for_freshness_guard()
+        # Same-day, score unchanged → blocked even though cap allows more
+        loop._last_signal_score = 0.52
+        assert loop._entry_allowed_by_freshness_guard() is False
+
+    def test_delta_requirement_allows_moved_score(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._max_entries_per_day = 5
+        loop._reentry_signal_delta = 0.1
+        loop._last_signal_score = 0.5
+        loop._record_entry_for_freshness_guard()
+        loop._last_signal_score = 0.7  # moved 0.2 > 0.1
+        assert loop._entry_allowed_by_freshness_guard() is True
+
+    def test_daily_reset_clears_counter(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_signal_score = 0.5
+        loop._record_entry_for_freshness_guard()
+        assert loop._entries_today == 1
+        loop._daily_reset()
+        assert loop._entries_today == 0
+        assert loop._last_entry_signal_score is None
+
+
+class TestRollingKelly:
+    def _seed_exits(self, loop, db, pnls):
+        from src.broker.metrics import TradeMetrics
+        if loop._metrics is None:
+            loop._metrics = TradeMetrics(db)
+        for i, pnl in enumerate(pnls):
+            loop._metrics.record_exit(
+                timestamp=datetime(2026, 4, 20, 10, i % 60),
+                symbol="SPY",
+                side="sell",
+                expected_price=470.0,
+                fill_price=470.0 * (1 + pnl),
+                qty=10,
+                exit_reason="take_profit" if pnl > 0 else "stop_loss",
+                pnl_pct=pnl,
+            )
+
+    def test_rolling_kelly_stats_returns_none_when_empty(self, loop_with_bus):
+        from src.broker.metrics import TradeMetrics
+        loop, _, _, db = loop_with_bus
+        metrics = TradeMetrics(db)
+        assert metrics.rolling_kelly_stats(n_trades=10) is None
+
+    def test_rolling_kelly_stats_reads_from_metrics(self, loop_with_bus):
+        loop, _, _, db = loop_with_bus
+        self._seed_exits(loop, db, [0.02, -0.01, 0.03, -0.015, 0.025, -0.02])
+        stats = loop._metrics.rolling_kelly_stats(n_trades=6)
+        assert stats is not None
+        assert stats["n"] == 6
+        assert 0.49 < stats["win_rate"] < 0.51  # 3/6
+        assert stats["avg_win"] == pytest.approx((0.02 + 0.03 + 0.025) / 3)
+        assert stats["avg_loss"] == pytest.approx((0.01 + 0.015 + 0.02) / 3)
+
+    def test_update_sizing_stats_applies_when_valid(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._engine.update_sizing_stats(win_rate=0.6, avg_win=0.025, avg_loss=0.012)
+        assert loop._engine._win_rate == 0.6
+        assert loop._engine._avg_win == 0.025
+        assert loop._engine._avg_loss == 0.012
+
+    def test_update_sizing_stats_rejects_garbage(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        before = (loop._engine._win_rate, loop._engine._avg_win, loop._engine._avg_loss)
+        loop._engine.update_sizing_stats(win_rate=0.0, avg_win=0.02, avg_loss=0.01)
+        loop._engine.update_sizing_stats(win_rate=0.6, avg_win=0.0, avg_loss=0.01)
+        loop._engine.update_sizing_stats(win_rate=0.6, avg_win=0.02, avg_loss=0.0)
+        after = (loop._engine._win_rate, loop._engine._avg_win, loop._engine._avg_loss)
+        assert before == after
+
+    def test_maybe_recalibrate_triggers_after_window(self, loop_with_bus):
+        loop, _, _, db = loop_with_bus
+        loop._kelly_recalibrate_every = 3
+        loop._kelly_window_trades = 10
+        self._seed_exits(loop, db, [0.02, -0.01, 0.03, -0.015])
+        loop._exits_since_kelly_update = 3
+        loop._maybe_recalibrate_kelly()
+        assert loop._exits_since_kelly_update == 0
+        # Stats should have been applied
+        assert 0.0 < loop._engine._win_rate < 1.0
+
+    def test_maybe_recalibrate_noop_when_disabled(self, loop_with_bus):
+        loop, _, _, db = loop_with_bus
+        loop._kelly_recalibrate_every = 0  # disabled
+        before = (loop._engine._win_rate, loop._engine._avg_win, loop._engine._avg_loss)
+        self._seed_exits(loop, db, [0.02, -0.01] * 10)
+        loop._exits_since_kelly_update = 100
+        loop._maybe_recalibrate_kelly()
+        after = (loop._engine._win_rate, loop._engine._avg_win, loop._engine._avg_loss)
+        assert before == after
+
+
+class TestVixCache:
+    def test_update_vix_cache_picks_up_caret_vix(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        multi = {
+            "^VIX": pd.DataFrame({"close": [14.2, 15.1, 16.3]}),
+            "SPY": pd.DataFrame({"close": [470.0]}),
+        }
+        loop._update_vix_cache(multi)
+        assert loop._last_vix_close == 16.3
+
+    def test_update_vix_cache_falls_back_to_bare_vix_key(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        multi = {"VIX": pd.DataFrame({"close": [22.5]})}
+        loop._update_vix_cache(multi)
+        assert loop._last_vix_close == 22.5
+
+    def test_update_vix_cache_noop_when_missing(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_vix_close = 18.0
+        loop._update_vix_cache({"SPY": pd.DataFrame({"close": [470.0]})})
+        assert loop._last_vix_close == 18.0  # preserved
+
+    def test_update_vix_cache_ignores_nonpositive(self, loop_with_bus):
+        loop, _, _, _ = loop_with_bus
+        loop._last_vix_close = 19.0
+        loop._update_vix_cache({"^VIX": pd.DataFrame({"close": [0.0]})})
+        assert loop._last_vix_close == 19.0
+
 
 class TestReloadModel:
     def test_reload_clears_cached_signal(self, loop_with_bus):

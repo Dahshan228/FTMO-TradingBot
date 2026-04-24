@@ -183,6 +183,52 @@ def test_slippage_bps_stacks_on_cost_bps():
     assert with_slip.summary["total_return"] < no_slip.summary["total_return"]
 
 
+def test_regime_slippage_scales_with_high_vol():
+    """With slippage_atr_scale>0, high-vol bars pay proportionally more slippage."""
+    prices, signals, atr = _trending_up_data()
+    # Bump ATR 5x above the reference so scaling kicks in.
+    high_vol_atr = atr * 10.0  # closer to 10% ATR when close ~100
+
+    const_slip = run_backtest(
+        prices, signals, high_vol_atr, _make_config(),
+        cost_bps=5.0, slippage_bps=2.0,
+        slippage_atr_scale=0.0,
+    )
+    regime_slip = run_backtest(
+        prices, signals, high_vol_atr, _make_config(),
+        cost_bps=5.0, slippage_bps=2.0,
+        slippage_atr_scale=1.0, slippage_atr_ref_pct=0.01,
+    )
+
+    assert len(const_slip.trades) == len(regime_slip.trades) > 0
+    # Each regime-scaled trade's cost must meet-or-exceed the constant one.
+    for c, r in zip(const_slip.trades, regime_slip.trades):
+        assert r["cost"] >= c["cost"]
+    # And at least one is strictly larger — the whole point of scaling.
+    assert any(r["cost"] > c["cost"] for c, r in zip(const_slip.trades, regime_slip.trades))
+    # Regime-scaled net return is strictly lower.
+    assert regime_slip.summary["total_return"] < const_slip.summary["total_return"]
+
+
+def test_regime_slippage_capped_by_max_multiplier():
+    """Extreme ATR can't blow up slippage beyond max_multiplier * slippage_bps."""
+    prices, signals, atr = _trending_up_data()
+    crazy_vol_atr = atr * 1000.0  # absurd regime
+
+    capped = run_backtest(
+        prices, signals, crazy_vol_atr, _make_config(),
+        cost_bps=5.0, slippage_bps=2.0,
+        slippage_atr_scale=1.0,
+        slippage_atr_ref_pct=0.01,
+        slippage_max_multiplier=3.0,
+    )
+    # Max slippage fraction per side = 2 bps * 3 = 6 bps; round-trip = 12 bps.
+    # Plus 5 bps fees - 2*2 baseline slip already embedded in base_cost_fraction
+    # → max cost = fees(5) + slippage_rt_cap(12) = 17 bps.
+    for t in capped.trades:
+        assert t["cost"] <= (17.0 / 10_000.0) + 1e-9
+
+
 def test_equity_curve_marks_open_positions_to_market():
     """Unrealized drawdowns must show up in the equity curve while a position is open."""
     n = 60

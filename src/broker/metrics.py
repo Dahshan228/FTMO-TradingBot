@@ -240,6 +240,41 @@ class TradeMetrics:
             for name, pnls in buckets.items()
         }
 
+    def rolling_kelly_stats(self, n_trades: int = 60) -> dict | None:
+        """Compute win_rate / avg_win / avg_loss over the last ``n_trades`` exits.
+
+        Feeds ``ExecutionEngine.update_sizing_stats`` so live Kelly sizing
+        tracks realized edge instead of frozen training-time numbers.
+        Returns ``None`` when not enough trades have closed yet or when the
+        window would zero out the sizer (no winners or no losers) — the
+        caller should preserve the existing stats rather than freezing the
+        bot at size=0.
+        """
+        if n_trades <= 0:
+            return None
+        rows = self.db.conn.execute(
+            "SELECT pnl_pct FROM execution_events "
+            "WHERE event_type = 'exit' AND pnl_pct IS NOT NULL "
+            "ORDER BY timestamp DESC LIMIT ?",
+            (int(n_trades),),
+        ).fetchall()
+        if not rows:
+            return None
+
+        pnls = [float(r[0]) for r in rows]
+        winners = [p for p in pnls if p > 0]
+        losers = [abs(p) for p in pnls if p <= 0]
+
+        if not winners or not losers:
+            return None
+
+        return {
+            "n": len(pnls),
+            "win_rate": len(winners) / len(pnls),
+            "avg_win": sum(winners) / len(winners),
+            "avg_loss": sum(losers) / len(losers),
+        }
+
     def backtest_divergence(
         self,
         backtest_mean: float | None = None,

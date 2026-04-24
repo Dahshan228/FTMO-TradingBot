@@ -18,6 +18,36 @@ class BacktestResult:
     summary: dict                  # total_return, sharpe, max_drawdown, win_rate, profit_factor, num_trades
 
 
+def _cost_fraction_for_bar(
+    *,
+    base_cost_fraction: float,
+    slip_fraction: float,
+    atr_val: float,
+    close: float,
+    atr_scale: float,
+    atr_ref_pct: float,
+    max_multiplier: float,
+) -> float:
+    """Regime-scaled round-trip cost fraction for a trade closing on a bar.
+
+    Base cost = commission/spread (``base_cost_fraction - slip_fraction``) +
+    baseline slippage (``slip_fraction``). When ``atr_scale > 0``, the
+    slippage portion scales linearly with realized vol — (ATR/close) /
+    atr_ref_pct — so stops triggered in a 2x-vol regime pay roughly 2x
+    slippage. Constant-bps slippage understates the real cost of trading in
+    stressed regimes and biases promotion-gate stats optimistic.
+    """
+    if atr_scale <= 0 or close <= 0 or atr_val <= 0 or atr_ref_pct <= 0:
+        return base_cost_fraction
+    realized_vol_pct = atr_val / close
+    vol_ratio = realized_vol_pct / atr_ref_pct
+    # multiplier(1) = 1 when vol == ref; interpolates linearly from there.
+    multiplier = 1.0 + atr_scale * (vol_ratio - 1.0)
+    multiplier = max(1.0, min(multiplier, max_multiplier))
+    fixed_portion = base_cost_fraction - slip_fraction
+    return fixed_portion + slip_fraction * multiplier
+
+
 def run_backtest(
     prices: pd.DataFrame,
     signals: pd.Series,
@@ -30,6 +60,9 @@ def run_backtest(
     cost_bps: float = 10.0,
     slippage_bps: float = 2.0,
     daily_bar_mode: bool = False,
+    slippage_atr_scale: float = 0.0,
+    slippage_atr_ref_pct: float = 0.01,
+    slippage_max_multiplier: float = 5.0,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -57,6 +90,17 @@ def run_backtest(
         2 bps/side = 4 bps round-trip on top of ``cost_bps``. Promotion-gate
         Kelly/Sharpe must account for this — live trading pays it whether or
         not we model it, and silently understating cost inflates sizing.
+    slippage_atr_scale:
+        If > 0, per-trade slippage scales linearly with realized vol
+        (ATR/close) relative to ``slippage_atr_ref_pct``. High-vol days widen
+        spreads and shred stops; constant-bps slippage understates that
+        cost. 1.0 means "at 2x ref vol, slippage doubles". 0 disables.
+    slippage_atr_ref_pct:
+        Reference realized vol (ATR/close fraction, e.g. 0.01 = 1%) at which
+        ``slippage_bps`` applies unchanged. Typical SPY daily ATR%.
+    slippage_max_multiplier:
+        Cap on the vol-scaled slippage multiplier so a single outlier bar
+        can't wipe the whole equity curve via the cost model.
     """
     engine = ExecutionEngine(
         config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss,
@@ -67,7 +111,8 @@ def run_backtest(
     equity_values: list[float] = []
     timestamps: list = []
     # Round-trip cost_bps + both sides of slippage, expressed as PnL fraction.
-    cost_fraction = (cost_bps + 2.0 * slippage_bps) / 10_000.0
+    base_cost_fraction = (cost_bps + 2.0 * slippage_bps) / 10_000.0
+    slip_fraction = 2.0 * slippage_bps / 10_000.0  # round-trip slippage only
 
     prices_reset = prices.reset_index(drop=True)
     n_bars = len(prices_reset)
@@ -119,6 +164,15 @@ def run_backtest(
         # for the dollar impact. A partial(S₁) + remaining(S₂) sequence
         # therefore pays cost_fraction × (S₁ + S₂) × equity = one round-trip
         # on the full position notional — not double-charged.
+        cost_fraction = _cost_fraction_for_bar(
+            base_cost_fraction=base_cost_fraction,
+            slip_fraction=slip_fraction,
+            atr_val=atr_val,
+            close=close,
+            atr_scale=slippage_atr_scale,
+            atr_ref_pct=slippage_atr_ref_pct,
+            max_multiplier=slippage_max_multiplier,
+        )
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
             trade["pnl"] -= cost_fraction
@@ -171,11 +225,20 @@ def run_backtest(
         if engine.position is not None:
             engine._close_position(n_bars, last_ts, last_close, "end_of_data")
 
+        eod_cost_fraction = _cost_fraction_for_bar(
+            base_cost_fraction=base_cost_fraction,
+            slip_fraction=slip_fraction,
+            atr_val=float(atr_vals[-1]),
+            close=last_close,
+            atr_scale=slippage_atr_scale,
+            atr_ref_pct=slippage_atr_ref_pct,
+            max_multiplier=slippage_max_multiplier,
+        )
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
-            trade["pnl"] -= cost_fraction
-            trade["gross_pnl"] = trade["pnl"] + cost_fraction
-            trade["cost"] = cost_fraction
+            trade["pnl"] -= eod_cost_fraction
+            trade["gross_pnl"] = trade["pnl"] + eod_cost_fraction
+            trade["cost"] = eod_cost_fraction
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
         # Update last bar equity

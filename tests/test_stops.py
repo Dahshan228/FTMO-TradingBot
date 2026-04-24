@@ -54,6 +54,38 @@ class TestStopLoss:
         result = check_stops(state, bar_idx=1, high=101.0, low=99.0, close=100.5)
         assert result is None
 
+    def test_long_gap_through_stop_fills_at_open_not_stop(self):
+        # entry=100, SL=97. Bar opens at 94 (gaps through SL), low=93.
+        # Fair backtest fill = 94 (the open), not 97.
+        state = _make_state(side="long", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(
+            state, bar_idx=1, high=95.0, low=93.0, close=94.5, open_=94.0,
+        )
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(94.0)
+
+    def test_long_non_gap_fills_at_stop_price(self):
+        # Bar opens above stop (99), then trades down to 96 — old behaviour:
+        # fill at the stop level 97, not at low.
+        state = _make_state(side="long", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(
+            state, bar_idx=1, high=99.5, low=96.0, close=96.5, open_=99.0,
+        )
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(97.0)
+
+    def test_short_gap_through_stop_fills_at_open_not_stop(self):
+        # entry=100, SL=103 for short. Open gaps up to 105 above stop.
+        state = _make_state(side="short", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)
+        result = check_stops(
+            state, bar_idx=1, high=106.0, low=104.5, close=105.5, open_=105.0,
+        )
+        assert result is not None
+        assert result.reason == "stop_loss"
+        assert result.exit_price == pytest.approx(105.0)
+
     def test_short_stop_loss_triggers(self):
         # entry=100, atr=2, mult=1.5 → SL at 103. high=104 triggers it.
         state = _make_state(side="short", entry_price=100.0, atr=2.0, atr_stop_loss_mult=1.5)

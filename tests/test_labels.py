@@ -185,6 +185,50 @@ def test_adaptive_matches_static_when_vol_constant():
     )
 
 
+def test_adaptive_is_causal_no_future_leak():
+    """Labels for a prefix must not change when future bars are appended.
+
+    Regression guard against using a global median ATR over the full dataset
+    to normalize the adaptive flat-zone threshold. If future high-vol bars
+    can change an early-year label, the training signal has peeked forward.
+    """
+    n = 60
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    np.random.seed(7)
+    # Calm first half
+    close_a = 470 + np.cumsum(np.random.randn(n // 2) * 0.2)
+    high_a = close_a + 0.2
+    low_a = close_a - 0.2
+    # Stormy second half — ATRs 10x larger. With a global median this yanks
+    # the normalization divisor up, halving early-half thresholds.
+    close_b = close_a[-1] + np.cumsum(np.random.randn(n // 2) * 2.0)
+    high_b = close_b + 5.0
+    low_b = close_b - 5.0
+
+    close = np.concatenate([close_a, close_b])
+    high = np.concatenate([high_a, high_b])
+    low = np.concatenate([low_a, low_b])
+
+    full = pd.DataFrame({
+        "timestamp": dates, "open": close, "high": high, "low": low, "close": close,
+    })
+    prefix = full.iloc[: n // 2].reset_index(drop=True)
+
+    lbl_full = generate_labels(full, lookahead=4, flat_zone_bps=10, atr_window=5)
+    lbl_prefix = generate_labels(prefix, lookahead=4, flat_zone_bps=10, atr_window=5)
+
+    # Compare the overlap where both have labels (exclude last lookahead of prefix
+    # which uses future data only available in the full series).
+    overlap_end = len(prefix) - 4
+    for i in range(overlap_end):
+        if pd.isna(lbl_prefix.iloc[i]) and pd.isna(lbl_full.iloc[i]):
+            continue
+        assert lbl_prefix.iloc[i] == lbl_full.iloc[i], (
+            f"Label at {i} leaked future info: prefix={lbl_prefix.iloc[i]}, "
+            f"full={lbl_full.iloc[i]}"
+        )
+
+
 def test_default_is_adaptive():
     """Default call (no atr_window arg) should use adaptive mode."""
     n = 50

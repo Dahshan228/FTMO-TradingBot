@@ -196,6 +196,43 @@ class LiveTradingLoop:
         # restarts mid-trade (partial-profit already fired, etc.).
         self._last_close_qty: int | None = None
 
+        # Cache last known VIX close so exit events can be tagged with the
+        # vol regime for the dashboard's VIX-bucketed KPI panel. Populated
+        # off the daily multi-ticker fetch — good enough for regime
+        # attribution without adding a separate live quote.
+        self._last_vix_close: float | None = None
+
+        # Per-day entry throttle. Signal is cached per trading day; cooldown
+        # is only ~2 hours on 15-min bars so after a stop-out a single
+        # cached daily score could keep triggering fresh Kelly entries with
+        # no new information. Cap entries per day and require the cached
+        # score to have moved before we re-enter on the same day.
+        self._entries_today: int = 0
+        self._entries_today_date: date | None = None
+        self._last_entry_signal_score: float | None = None
+        self._max_entries_per_day: int = int(
+            live_cfg.get("max_entries_per_day", 1)
+        )
+        # Minimum absolute change in signal score required for a same-day
+        # re-entry (in signal-score units, where ±1.0 is full conviction).
+        # 0.0 means re-entries are purely gated by max_entries_per_day.
+        self._reentry_signal_delta: float = float(
+            live_cfg.get("reentry_signal_delta", 0.0)
+        )
+
+        # Rolling Kelly recalibration. Training-time win_rate/avg_win/avg_loss
+        # can diverge from live edge as costs, regime, or execution quality
+        # drift. After every ``_kelly_recalibrate_every`` closed exits, pull
+        # the last ``_kelly_window_trades`` realized returns from metrics and
+        # push fresh stats into the engine. 0 disables.
+        self._kelly_recalibrate_every: int = int(
+            live_cfg.get("kelly_recalibrate_every", 0)
+        )
+        self._kelly_window_trades: int = int(
+            live_cfg.get("kelly_window_trades", 60)
+        )
+        self._exits_since_kelly_update: int = 0
+
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
 
@@ -650,7 +687,30 @@ class LiveTradingLoop:
         self._fetch_last_failure_tick = None
         self._fetch_last_error = None
         self._check_stale_tickers()
+        self._update_vix_cache(result)
         return result
+
+    def _update_vix_cache(self, multi_bars: dict) -> None:
+        """Refresh ``self._last_vix_close`` from the latest multi-ticker fetch.
+
+        Tries ``^VIX`` first (the primary regime proxy in the feature set),
+        then ``VIX``/``$VIX`` aliases some providers use. Silent no-op if
+        neither is present or the frame lacks a close column — the attribute
+        just stays at its prior value.
+        """
+        for key in ("^VIX", "VIX", "$VIX"):
+            df = multi_bars.get(key)
+            if df is None or getattr(df, "empty", True):
+                continue
+            if "close" not in df.columns:
+                continue
+            try:
+                val = float(df["close"].iloc[-1])
+            except Exception:
+                continue
+            if val > 0:
+                self._last_vix_close = val
+            return
 
     def _check_stale_tickers(self) -> None:
         """Surface secondary-ticker stale-cache reuse to the operator.
@@ -911,6 +971,98 @@ class LiveTradingLoop:
         except Exception:
             logger.exception("Notifier failed while reporting ATR fallback")
 
+    def _maybe_recalibrate_kelly(self) -> None:
+        """Push rolling win_rate/avg_win/avg_loss from live trades to the engine.
+
+        Runs every ``_kelly_recalibrate_every`` closed exits. Silently no-ops
+        when disabled, when metrics is absent, or when the sample can't
+        yield a valid stats dict (no winners or no losers in the window).
+        The ExecutionEngine itself validates the numbers before applying
+        them, so sizing cannot be silently zeroed by a short pathological
+        window.
+        """
+        if (
+            self._kelly_recalibrate_every <= 0
+            or self._metrics is None
+            or self._exits_since_kelly_update < self._kelly_recalibrate_every
+        ):
+            return
+
+        stats = self._metrics.rolling_kelly_stats(n_trades=self._kelly_window_trades)
+        self._exits_since_kelly_update = 0
+        if stats is None:
+            return
+
+        self._engine.update_sizing_stats(
+            win_rate=stats["win_rate"],
+            avg_win=stats["avg_win"],
+            avg_loss=stats["avg_loss"],
+        )
+        logger.info(
+            f"Kelly recalibrated from last {stats['n']} trades: "
+            f"win_rate={stats['win_rate']:.3f}, "
+            f"avg_win={stats['avg_win']:.4f}, "
+            f"avg_loss={stats['avg_loss']:.4f}"
+        )
+
+    def _entry_allowed_by_freshness_guard(self) -> bool:
+        """Block same-day re-entries off an unchanged cached daily signal.
+
+        The signal is cached per trading day and cooldown is short (~2h on
+        15-min bars). Without this gate, a stop-out followed by cooldown
+        would re-enter with the same stale conviction — effectively doubling
+        exposure to a call the model made once at yesterday's close.
+
+        Rules, evaluated in order:
+          1. First entry of the day is always allowed.
+          2. Hard cap at ``max_entries_per_day`` (default 1).
+          3. If the cap is > 1, require the cached signal score to have
+             moved by at least ``reentry_signal_delta`` since the last
+             entry — a purely-cooldown re-entry with identical score
+             carries no new information.
+        """
+        today = self._now().date()
+        if self._entries_today_date != today:
+            # Roll the counter on day turnover. _daily_reset also does this
+            # at market open, but this keeps correctness if the scheduler
+            # job is missed (e.g. late start) so the guard never silently
+            # uses yesterday's counts.
+            self._entries_today = 0
+            self._entries_today_date = today
+            self._last_entry_signal_score = None
+
+        if self._entries_today >= self._max_entries_per_day:
+            logger.info(
+                f"Entry blocked by freshness guard: "
+                f"entries_today={self._entries_today} "
+                f">= max_entries_per_day={self._max_entries_per_day}"
+            )
+            return False
+
+        if (
+            self._last_entry_signal_score is not None
+            and self._reentry_signal_delta > 0.0
+            and abs(self._last_signal_score - self._last_entry_signal_score)
+            < self._reentry_signal_delta
+        ):
+            logger.info(
+                f"Entry blocked by freshness guard: signal score "
+                f"{self._last_signal_score:+.3f} too close to prior entry "
+                f"score {self._last_entry_signal_score:+.3f} "
+                f"(Δ<{self._reentry_signal_delta})"
+            )
+            return False
+
+        return True
+
+    def _record_entry_for_freshness_guard(self) -> None:
+        today = self._now().date()
+        if self._entries_today_date != today:
+            self._entries_today = 0
+            self._entries_today_date = today
+        self._entries_today += 1
+        self._last_entry_signal_score = self._last_signal_score
+
     def _execute_action(self, action: TradeAction, current_price: float) -> float | None:
         """Submit an order, wait for terminal status, return the fill price.
 
@@ -929,6 +1081,8 @@ class LiveTradingLoop:
             if action.action in ("buy", "sell"):
                 if self._paused or self._killed:
                     logger.info(f"{'Kill switch' if self._killed else 'Paused'} — skipping entry {action.action}")
+                    return None
+                if not self._entry_allowed_by_freshness_guard():
                     return None
                 if not self._reconcile_before_entry():
                     return None
@@ -991,6 +1145,7 @@ class LiveTradingLoop:
                         signal_score=self._last_signal_score,
                         reason=action.reason,
                     )
+                self._record_entry_for_freshness_guard()
                 return fill_price
 
             elif action.action == "close":
@@ -1083,7 +1238,10 @@ class LiveTradingLoop:
                         qty=close_qty,
                         exit_reason=action.reason,
                         pnl_pct=pnl_pct,
+                        vix_close=self._last_vix_close,
                     )
+                self._exits_since_kelly_update += 1
+                self._maybe_recalibrate_kelly()
                 return fill_price
 
         except Exception as e:
@@ -1613,7 +1771,10 @@ class LiveTradingLoop:
                 qty=total_filled_qty,
                 exit_reason=action.reason,
                 pnl_pct=pnl_pct,
+                vix_close=self._last_vix_close,
             )
+        self._exits_since_kelly_update += 1
+        self._maybe_recalibrate_kelly()
         return avg_fill_price
 
     def _size_to_shares(
@@ -1833,6 +1994,11 @@ class LiveTradingLoop:
         """
         logger.info("Daily reset")
         self._engine._risk_manager.reset_daily()
+        # Reset the re-entry guard on a new session so yesterday's entry
+        # count doesn't block today's first entry.
+        self._entries_today = 0
+        self._entries_today_date = self._now().date()
+        self._last_entry_signal_score = None
         if (
             self._paused
             and not self._killed
@@ -2196,6 +2362,18 @@ class LiveTradingLoop:
         return f"model reloaded: {self._model_path or 'none'}"
 
     def _cmd_reconcile(self, cmd: Command) -> str:
+        """Compare broker vs engine position across side, qty, and entry price.
+
+        Mirrors the startup reconcile in ``src.broker.main.reconcile_startup``
+        so a dashboard-triggered check catches the same partial-fill or manual-
+        adjustment drift that startup would halt on. A side-only match that
+        differs in qty or entry price would silently keep an inflated Kelly
+        sizing assumption alive.
+
+        Tolerances come from optional command args:
+            qty_tolerance (int, default 0)
+            price_tolerance_bps (float, default 25.0)
+        """
         try:
             broker_pos = self._broker.get_position(self._symbol)
         except BrokerAPIError as exc:
@@ -2205,16 +2383,43 @@ class LiveTradingLoop:
         engine_pos = self._engine.position
         if broker_pos is None and engine_pos is None:
             return "in sync (no position)"
-        if broker_pos is not None and engine_pos is not None:
-            if broker_pos.side == engine_pos.side:
-                return f"in sync ({broker_pos.side} {broker_pos.qty} shares)"
+        if broker_pos is not None and engine_pos is None:
+            return f"broker has {broker_pos.side} {broker_pos.qty} shares, engine has none"
+        if broker_pos is None and engine_pos is not None:
+            return f"engine has {engine_pos.side} position, broker has none"
+
+        # Both sides hold a position.
+        qty_tolerance = int(cmd.args.get("qty_tolerance", 0))
+        price_tolerance_bps = float(cmd.args.get("price_tolerance_bps", 25.0))
+
+        if broker_pos.side != engine_pos.side:
             return (
                 f"side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
                 f"engine={engine_pos.side}"
             )
-        if broker_pos is not None:
-            return f"broker has {broker_pos.side} {broker_pos.qty} shares, engine has none"
-        return f"engine has {engine_pos.side} position, broker has none"
+
+        issues: list[str] = []
+        if engine_pos.qty > 0 and abs(broker_pos.qty - engine_pos.qty) > qty_tolerance:
+            issues.append(
+                f"qty mismatch: broker={broker_pos.qty}, engine={engine_pos.qty}"
+            )
+
+        if engine_pos.entry_price > 0:
+            price_delta_bps = (
+                abs(broker_pos.avg_entry_price - engine_pos.entry_price)
+                / engine_pos.entry_price
+                * 10_000.0
+            )
+            if price_delta_bps > price_tolerance_bps:
+                issues.append(
+                    f"entry price mismatch: broker={broker_pos.avg_entry_price}, "
+                    f"engine={engine_pos.entry_price} (Δ={price_delta_bps:.1f}bps > "
+                    f"{price_tolerance_bps}bps tolerance)"
+                )
+
+        if issues:
+            return "; ".join(issues)
+        return f"in sync ({broker_pos.side} {broker_pos.qty} shares @ {broker_pos.avg_entry_price})"
 
     def _cmd_shutdown(self, cmd: Command) -> str:
         self._stop_requested = True

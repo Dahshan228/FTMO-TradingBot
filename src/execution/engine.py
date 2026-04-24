@@ -137,6 +137,28 @@ class ExecutionEngine:
         self._last_trade_time: Optional[datetime] = None
         self.trade_log: list[dict] = []
 
+    def update_sizing_stats(
+        self,
+        win_rate: float,
+        avg_win: float,
+        avg_loss: float,
+    ) -> None:
+        """Replace the Kelly sizing stats used on future entries.
+
+        Live edge can drift away from training-time stats as regime, costs,
+        or execution quality change. A rolling recalibration keeps sizing
+        tied to realized performance. Invalid inputs (non-positive
+        avg_win/avg_loss, out-of-range win_rate) are rejected so a bad
+        trade-log snapshot cannot zero out sizing and freeze the bot.
+        """
+        if not (0.0 < win_rate < 1.0):
+            return
+        if avg_win <= 0 or avg_loss <= 0:
+            return
+        self._win_rate = float(win_rate)
+        self._avg_win = float(avg_win)
+        self._avg_loss = float(avg_loss)
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -186,7 +208,9 @@ class ExecutionEngine:
         hypothetical_last_time = self._last_trade_time
 
         if hypothetical_pos is not None:
-            exit_prop = self._decide_exit(bar_idx, timestamp, high, low, close, signal)
+            exit_prop = self._decide_exit(
+                bar_idx, timestamp, open_, high, low, close, signal,
+            )
             if exit_prop is not None:
                 proposals.append(exit_prop)
                 if exit_prop.kind == "full_close":
@@ -229,6 +253,7 @@ class ExecutionEngine:
         self,
         bar_idx: int,
         timestamp: datetime,
+        open_: float,
         high: float,
         low: float,
         close: float,
@@ -245,6 +270,7 @@ class ExecutionEngine:
         result = check_stops(
             trial_state, bar_idx, high, low, close,
             daily_bar_mode=self._daily_bar_mode,
+            open_=open_,
         )
 
         if result is not None:

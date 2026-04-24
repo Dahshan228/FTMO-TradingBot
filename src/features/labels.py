@@ -15,7 +15,12 @@ def generate_labels(
     rolling ATR so that the dead zone widens in high-vol regimes and
     tightens in low-vol regimes:
 
-        threshold_i = base_bps * (ATR_i / median_ATR)
+        threshold_i = base_bps * (ATR_i / expanding_median_ATR_up_to_i)
+
+    The normalizer is an expanding median over ATR values up to and
+    including bar i, so labels for any past bar never see future-regime
+    info — a global median over the full dataset would leak later-year
+    volatility back into earlier labels.
 
     Pass ``atr_window=None`` to use the original fixed-threshold mode.
 
@@ -81,12 +86,22 @@ def _adaptive_thresholds(
         )
 
     # Rolling ATR
-    atr = pd.Series(tr).rolling(atr_window).mean().values
+    atr = pd.Series(tr).rolling(atr_window).mean()
 
-    # Median of non-NaN ATR values for normalization
-    median_atr = np.nanmedian(atr)
-    if median_atr == 0 or np.isnan(median_atr):
-        return np.full(len(close), base_threshold)
+    # Expanding (causal) median — at each bar i, use only ATR values from
+    # [0, i]. A global nanmedian would leak future-regime vol back into
+    # earlier labels, making the training signal slightly peek forward.
+    # min_periods=1: as soon as rolling ATR yields a non-NaN value (bar
+    # atr_window-1), the expanding median is defined. Earlier bars remain
+    # NaN via the ATR warm-up, which is the existing contract.
+    expanding_median = atr.expanding(min_periods=1).median().values
+    atr_vals = atr.values
 
-    # Scale: threshold_i = base * (ATR_i / median_ATR)
-    return base_threshold * (atr / median_atr)
+    thresholds = np.full(len(close), np.nan)
+    for i in range(len(close)):
+        m = expanding_median[i]
+        a = atr_vals[i]
+        if np.isnan(m) or np.isnan(a) or m == 0:
+            continue
+        thresholds[i] = base_threshold * (a / m)
+    return thresholds
