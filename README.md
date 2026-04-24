@@ -52,28 +52,39 @@ State Persistence + Dashboard + Discord Alerts
 
 ### Execution Engine
 - **Tenth-Kelly sizing**: Conservative position sizing (kelly_fraction = 0.10, max 10% of account)
+- **Rolling Kelly window**: Recent-trades estimate smooths out stale long-term stats
 - **ATR-based stops**: Stop-loss at 1.5x ATR, take-profit at 3.0x ATR
 - **Trailing stop**: 1.5% from peak
 - **Partial profit**: Takes 50% off at 4% gain
 - **Time stop**: Exits after 20 bars if no stop hit
 - **Cooldown**: 8 bars / 120 minutes between trades
+- **Re-entry guard**: Blocks same-direction re-entry after a loss until signal refreshes
+- **Regime gating**: Blocks entries in configured regimes (default: `crisis`)
 
 ### Risk Management
 - **Daily loss limit**: 3% (stricter than FTMO's 5%)
 - **Kill switch**: 6% cumulative loss halts all trading permanently (stricter than FTMO's 10%)
 - **Circuit breaker**: 3 stop-loss exits within 60 minutes triggers a 2-hour trading halt
+- **Halt flag persistence**: Kill switch / circuit-breaker state survives restarts
+- **Data-fetch circuit**: Repeated fetch failures open a cooldown to avoid thrashing
+- **MTM equity gating**: Risk checks use mark-to-market equity, not stale balance
+- **News gate fail-closed**: Missing calendar blocks new entries rather than waving them through
 
 ### Live Trading
 - **Alpaca integration**: Paper and live trading via alpaca-py SDK
 - **Websocket streaming**: Real-time 15-minute bars via Alpaca websocket (IEX or SIP feed), falls back to polling
 - **News gate**: Blocks entries 30 minutes before and 15 minutes after high-impact economic events (FOMC, CPI, NFP, etc.)
+- **NYSE calendar**: Full-day holidays + half-day early closes (2024-2030), fails-closed past coverage
 - **State persistence**: Position and risk state saved to SQLite, survives restarts
-- **Broker reconciliation**: Detects and resolves mismatches between local state and broker position on startup
+- **Broker reconciliation**: Detects and resolves mismatches between local state and broker position on startup, including partial fills
+- **Staleness checks**: Detects stale bars / stale ATR and degrades to safe-mode rather than acting on bad data
+- **Supervisor wrapper**: `scripts/run_forever.py` auto-restarts the live loop on crash
 
 ### Dashboard & Control Plane
 - **Streamlit dashboard** at `http://localhost:8501`
 - **System status panel**: Live/offline/paused badges, heartbeat monitoring, bar source indicator, model file status
 - **Control commands**: Kill switch, pause/resume, close position, reload model, refresh calendar, reconcile, shutdown
+- **Job manager**: Start/stop the live-loop supervisor and launch one-shot maintenance jobs (retrain, compute baseline, refresh calendar) directly from the dashboard
 - **Order/fill events**: Real-time table of all order activity from Alpaca's TradingStream
 - **Command audit log**: Full history of every control command with status and timestamps
 - **Live log tail**: Stream `trading.log` directly in the dashboard
@@ -95,6 +106,7 @@ src/
   features/
     engine.py                  # 12 cross-asset features
     labels.py                  # ATR-adaptive 3-class labels (UP/FLAT/DOWN)
+    regime.py                  # Market regime classifier (trend_up / trend_down / chop / crisis)
   model/
     train.py                   # LightGBM training + purged walk-forward CV
     predict.py                 # Signal score from model probabilities
@@ -105,33 +117,39 @@ src/
     baseline.py                # Signal baseline for drift detection
     compute_baseline.py        # CLI entry point for baseline computation
   execution/
-    sizing.py                  # Kelly criterion position sizing
+    sizing.py                  # Kelly criterion sizing (tenth-Kelly + rolling window)
     stops.py                   # ATR-based SL/TP, trailing, partial profit, time stop
-    engine.py                  # Entry/exit orchestration, cooldown, signal filtering
+    engine.py                  # Entry/exit orchestration, cooldown, re-entry guard, regime gating
     backtest.py                # Full backtest harness using real engine
   risk/
     risk_manager.py            # Circuit breaker, kill switch, daily loss limit
   broker/
     adapter.py                 # BrokerAdapter ABC + AlpacaAdapter
     mock_adapter.py            # MockAdapter for testing
-    news_gate.py               # Economic calendar event filter
+    news_gate.py               # Economic calendar event filter (fail-closed on missing data)
+    market_calendar.py         # NYSE holidays + half-day early closes (2024-2030)
     state.py                   # Position/risk state persistence (SQLite)
     discord.py                 # Discord webhook notifications
     live_data.py               # Multi-ticker daily fetcher for live features
-    live_loop.py               # APScheduler bar loop + control polling + heartbeat
+    live_loop.py               # APScheduler bar loop + control polling + heartbeat + staleness checks
     metrics.py                 # Slippage, signal distribution, backtest divergence
     control_bus.py             # SQLite-backed command queue (dashboard <-> loop)
     order_stream.py            # Async order/fill stream + event store
+    job_manager.py             # Dashboard-spawned supervisor + maintenance jobs
+    _job_wrapper.py            # Internal subprocess wrapper for job sentinel writes
     dashboard_data.py          # Data-loading functions (testable, no Streamlit)
     dashboard.py               # Streamlit dashboard UI + control plane
     calendar_updater.py        # Auto-refresh economic_calendar.json from FMP
     update_calendar.py         # CLI entry point for calendar refresh
     stream.py                  # BarAggregator + BarStream ABC + Alpaca/Mock streams
     main.py                    # CLI entry point for live trading
+scripts/
+  run_forever.py               # Supervisor — wraps live loop with auto-restart
+  retrain_scheduler.py         # Scheduled retraining job
 config/
   settings.yaml                # All configuration parameters
   economic_calendar.json       # High-impact event dates (FOMC, CPI, NFP, etc.)
-tests/                         # 302 tests across 36 test files
+tests/                         # 700 tests across the module suite
 data/                          # SQLite database (created at runtime)
 models/                        # Trained LightGBM models (created after training)
 ```
@@ -289,6 +307,16 @@ python -m src.broker.main --live
 
 You will be prompted to type `YES` to confirm. The bot connects to Alpaca's live API instead of paper.
 
+### 4b. Run Under the Supervisor (Recommended)
+
+`scripts/run_forever.py` wraps the live loop with automatic restart on crash and is the entry point the dashboard's **Start Supervisor** button uses. To run it manually:
+
+```bash
+python -m scripts.run_forever
+```
+
+This is the same process you launch from the dashboard's job manager panel.
+
 ### 5. Launch the Dashboard
 
 In a separate terminal (while the trading loop is running):
@@ -301,6 +329,7 @@ Opens at `http://localhost:8501`. The dashboard provides:
 
 - **System Status**: Live/offline/paused indicator, heartbeat age, bar source (websocket/polling), model file path, environment variable status
 - **Control Buttons**: Kill switch, pause/resume, close position, reload model, refresh calendar, reconcile, shutdown (kill switch and shutdown require typing "YES" to confirm)
+- **Job Manager**: Start/stop the supervisor and launch one-shot jobs (retrain, compute baseline, refresh calendar)
 - **Order Events**: Table of all orders, fills, partial fills, rejections, and cancellations
 - **Command Audit Log**: History of all control commands with status (pending/executing/completed/failed) and timestamps
 - **Log Viewer**: Live tail of `trading.log`
@@ -309,7 +338,7 @@ Opens at `http://localhost:8501`. The dashboard provides:
 ### 6. Run Tests
 
 ```bash
-# Run all 302 tests
+# Run all 700 tests
 pytest tests/ -v
 
 # Run a specific test file
