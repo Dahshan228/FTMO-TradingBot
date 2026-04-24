@@ -76,8 +76,19 @@ def check_stops(
     high: float,
     low: float,
     close: float,
+    *,
+    daily_bar_mode: bool = False,
 ) -> StopResult | None:
-    """Check all stop conditions in priority order. Mutates state as needed."""
+    """Check all stop conditions in priority order. Mutates state as needed.
+
+    ``daily_bar_mode`` (default False) tightens trailing-stop accounting for
+    daily-bar backtests. When True, the trailing stop cannot both activate AND
+    fire in the same bar — deferred to the next bar. Without this, a daily
+    bar with a wide intraday range can register a trailing exit that would
+    not have triggered on 15-min bars (the bar's high might come AFTER the
+    bar's low intraday, in which case the trail never armed at the right
+    price). Live execution uses 15-min bars and leaves this False.
+    """
 
     # 1. Stop loss (highest priority)
     if state.side == "long":
@@ -102,26 +113,31 @@ def check_stops(
 
         # Activate when unrealized gain >= trailing_stop_pct * 2
         gain_pct = (state.highest_price - state.entry_price) / state.entry_price
+        was_active = state.trailing_active
         if not state.trailing_active and gain_pct >= state.trailing_stop_pct * 2:
             state.trailing_active = True
 
         if state.trailing_active:
             trail_price = state.highest_price * (1.0 - state.trailing_stop_pct)
             state.trailing_stop_price = trail_price
-            if low <= trail_price:
+            # Daily-bar mode: don't fire on the bar where activation happened.
+            same_bar_activation = daily_bar_mode and not was_active
+            if low <= trail_price and not same_bar_activation:
                 return StopResult(reason="trailing_stop", exit_price=trail_price)
     else:  # short
         if low < state.lowest_price:
             state.lowest_price = low
 
         gain_pct = (state.entry_price - state.lowest_price) / state.entry_price
+        was_active = state.trailing_active
         if not state.trailing_active and gain_pct >= state.trailing_stop_pct * 2:
             state.trailing_active = True
 
         if state.trailing_active:
             trail_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
             state.trailing_stop_price = trail_price
-            if high >= trail_price:
+            same_bar_activation = daily_bar_mode and not was_active
+            if high >= trail_price and not same_bar_activation:
                 return StopResult(reason="trailing_stop", exit_price=trail_price)
 
     # 4. Partial profit — use intrabar extreme (high for long, low for short)

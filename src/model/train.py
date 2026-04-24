@@ -307,6 +307,10 @@ def run_walk_forward_exec_engine(
             signals=signal_series,
             atr=test_atr,
             config=config,
+            # Walk-forward backtests run on daily bars; tighten trailing-stop
+            # accounting so we don't credit same-bar activate+fire exits that
+            # the live 15-min path may not actually hit.
+            daily_bar_mode=True,
         )
 
         metrics = _exec_backtest_to_fold_metrics(result)

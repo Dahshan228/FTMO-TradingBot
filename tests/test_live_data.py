@@ -241,6 +241,40 @@ class TestMultiTickerFetcher:
 
         assert attempts["^VIX"] == 1, "secondary must not use primary retry budget"
 
+    def test_stale_tickers_tracked_after_fallback(self):
+        """Operator needs to see which tickers came from cache + how stale."""
+        tickers = ["SPY", "^VIX", "TLT"]
+        fail_secondary = {"flag": False}
+
+        def _flaky(ticker, start, end=None):
+            if ticker in ("^VIX", "TLT") and fail_secondary["flag"]:
+                raise RuntimeError("blip")
+            return _fake_bars(ticker)
+
+        with patch("src.broker.live_data.fetch_historical", side_effect=_flaky):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30)
+            first = fetcher.fetch()
+            assert fetcher.last_stale_tickers == {}
+            # Simulate a new day, then make the secondaries fail
+            fetcher._cached_on = date.today() - timedelta(days=2)
+            for t in ("^VIX", "TLT"):
+                fetcher._cache_dates[t] = date.today() - timedelta(days=2)
+            fail_secondary["flag"] = True
+            second = fetcher.fetch()
+
+        assert set(second.keys()) == set(tickers)
+        # Both VIX and TLT served from cache with age >= 2 days
+        assert set(fetcher.last_stale_tickers.keys()) == {"^VIX", "TLT"}
+        assert all(age >= 1 for age in fetcher.last_stale_tickers.values())
+
+    def test_stale_tickers_resets_on_clean_fetch(self):
+        tickers = ["SPY", "^VIX"]
+        with patch("src.broker.live_data.fetch_historical", side_effect=_fake_bars):
+            fetcher = MultiTickerFetcher(tickers=tickers, lookback_days=30)
+            fetcher.last_stale_tickers = {"^VIX": 2}  # leftover from prior call
+            fetcher.fetch()
+        assert fetcher.last_stale_tickers == {}
+
     def test_lookback_start_date_applied(self):
         """Fetcher should request roughly lookback_days of history."""
         tickers = ["SPY"]

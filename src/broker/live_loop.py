@@ -150,6 +150,13 @@ class LiveTradingLoop:
         # otherwise produce 26+ identical alerts per session. Keyed by context
         # string, stores the monotonic second-count of the last send.
         self._alert_throttle: dict[str, float] = {}
+        # Repeated-failure escalation. broad-except branches in scheduled jobs
+        # (calendar refresh, daily summary, heartbeat) used to silently retry —
+        # one alert at the start was easy to miss when something kept failing.
+        # _track_repeated_failure increments per context; an escalation alert
+        # fires every N occurrences so a sustained outage is loud, not invisible.
+        self._failure_counts: dict[str, int] = {}
+        self._failure_escalate_at = int(live_cfg.get("failure_escalate_at", 5))
         self._alert_throttle_window_s = float(
             live_cfg.get("alert_throttle_window_s", 900.0)  # 15 min default
         )
@@ -271,6 +278,7 @@ class LiveTradingLoop:
         self._notifier.send_startup(mode)
         logger.info(f"Live trading loop started in {mode} mode"
                     f"{' (websocket)' if streaming else ' (polling)'}")
+        self._check_calendar_coverage()
 
         if self._order_stream is not None:
             import threading
@@ -635,7 +643,36 @@ class LiveTradingLoop:
         self._fetch_failure_count = 0
         self._fetch_last_failure_tick = None
         self._fetch_last_error = None
+        self._check_stale_tickers()
         return result
+
+    def _check_stale_tickers(self) -> None:
+        """Surface secondary-ticker stale-cache reuse to the operator.
+
+        A "successful" fetch can still serve cached copies for any ticker that
+        failed today — silent edge degradation. Alert when the count crosses a
+        threshold so we don't keep trading on a half-stale feature set.
+        """
+        if self._fetcher is None:
+            return
+        stale = getattr(self._fetcher, "last_stale_tickers", None)
+        if not isinstance(stale, dict) or not stale:
+            return
+        # Threshold: any 2+ tickers stale, OR any single ticker > 1 day old.
+        max_age = max(stale.values())
+        if len(stale) >= 2 or max_age >= 2:
+            if not self._should_send_alert("stale_tickers"):
+                return
+            details = ", ".join(f"{t}={age}d" for t, age in sorted(stale.items()))
+            msg = (
+                f"Stale ticker fallback active: {details}. Edge quality may be "
+                "degraded — investigate upstream data sources."
+            )
+            logger.warning(msg)
+            try:
+                self._notifier.send_error(msg, context="stale_tickers")
+            except Exception:
+                logger.exception("notifier failed on stale-ticker alert")
 
     def _trip_fetch_circuit(self) -> None:
         """Pause the loop and alert when the data-outage threshold trips.
@@ -661,6 +698,46 @@ class LiveTradingLoop:
             )
         except Exception:
             logger.exception("Notifier failed while reporting fetch circuit trip")
+
+    def _track_repeated_failure(self, context: str, detail: str) -> None:
+        """Record a recoverable failure and alert at first occurrence + every
+        ``failure_escalate_at`` occurrences thereafter.
+
+        Use this in scheduled-job ``except Exception`` branches where the
+        existing pattern was "log and move on" — those branches preserve uptime
+        but hide recurring degraded states. Pair with ``_clear_repeated_failure``
+        on success so the counter resets and the next outage gets a clean alert.
+        """
+        count = self._failure_counts.get(context, 0) + 1
+        self._failure_counts[context] = count
+
+        if count == 1:
+            try:
+                self._notifier.send_error(
+                    f"{context} failure: {detail}",
+                    context=context,
+                )
+            except Exception:
+                logger.exception("notifier failed reporting first failure")
+            return
+
+        if count % self._failure_escalate_at == 0:
+            try:
+                self._notifier.send_error(
+                    f"{context} has failed {count} times in a row — investigate. "
+                    f"Latest: {detail}",
+                    context=f"{context}_escalation",
+                )
+            except Exception:
+                logger.exception("notifier failed reporting escalation")
+
+    def _clear_repeated_failure(self, context: str) -> None:
+        """Reset the repeated-failure counter for ``context``.
+
+        Call from the success path so a recovered service gets a fresh first-
+        failure alert next time, instead of silently rolling into the prior
+        escalation cadence."""
+        self._failure_counts.pop(context, None)
 
     def _should_send_alert(self, context: str) -> bool:
         """Rate-limiter for operational alerts.
@@ -1751,7 +1828,7 @@ class LiveTradingLoop:
         if self._calendar_updater is None:
             return
         try:
-            from datetime import date as _date
+            from datetime import date as _date  # noqa: F401  (kept for clarity)
             today = _date.today()
             horizon = today + timedelta(days=90)
             n = self._calendar_updater.update(today, horizon)
@@ -1762,9 +1839,11 @@ class LiveTradingLoop:
                     "Provider returned no events; calendar not updated",
                     context="weekly_calendar_refresh",
                 )
+            else:
+                self._clear_repeated_failure("weekly_calendar_refresh")
         except Exception as e:
             logger.exception(f"Calendar refresh failed: {e}")
-            self._notifier.send_error(str(e), context="weekly_calendar_refresh")
+            self._track_repeated_failure("weekly_calendar_refresh", str(e))
 
     def _send_daily_summary(self) -> None:
         """Send daily P&L summary via Discord."""
@@ -1773,8 +1852,12 @@ class LiveTradingLoop:
             t for t in self._engine.trade_log
             if t.get("exit_time") and t["exit_time"].date() == self._now().date()
         ]
-        total_pnl = sum(t.get("pnl", 0) for t in trades_today)
-        wins = [t for t in trades_today if t.get("pnl", 0) > 0]
+        # trade_log["pnl"] is the raw price return (engine.py:405); "size" is the
+        # account fraction closed. Daily P&L must be account-weighted, otherwise
+        # a 1% raw move on a 10% position reads as "1% P&L" instead of 10 bps.
+        account_pnls = [t.get("pnl", 0) * t.get("size", 0) for t in trades_today]
+        total_pnl = sum(account_pnls)
+        wins = [p for p in account_pnls if p > 0]
         win_rate = len(wins) / len(trades_today) if trades_today else 0
 
         payload = {
@@ -1803,6 +1886,38 @@ class LiveTradingLoop:
                 f"Partial fill on {ev.order_id}: {ev.filled_qty}/{ev.qty} @ {ev.filled_avg_price}"
             )
 
+    def _check_calendar_coverage(self) -> None:
+        """Surface NYSE calendar expiry before silent misclassification.
+
+        Past LAST_COVERED_DATE the helpers raise; this proactive check turns
+        an "approaching horizon" into a Discord alert so the operator extends
+        the table before holidays start being treated as trading days.
+        """
+        from src.broker.market_calendar import coverage_status
+
+        status = coverage_status(self._now().date())
+        if status.expired:
+            msg = (
+                f"NYSE calendar EXPIRED — last covered {status.last_covered.isoformat()}. "
+                "Trading will fail-closed on calendar lookups. Extend "
+                "src/broker/market_calendar.py immediately."
+            )
+            logger.error(msg)
+            try:
+                self._notifier.send_error(msg, context="calendar_expired")
+            except Exception:
+                logger.exception("notifier failed on calendar expiry alert")
+        elif status.warning:
+            msg = (
+                f"NYSE calendar approaching expiry — {status.days_remaining} days "
+                f"until {status.last_covered.isoformat()}. Extend the table soon."
+            )
+            logger.warning(msg)
+            try:
+                self._notifier.send_error(msg, context="calendar_expiring_soon")
+            except Exception:
+                logger.exception("notifier failed on calendar warning alert")
+
     def _heartbeat(self) -> None:
         """Write a heartbeat timestamp to state for dashboard liveness check."""
         try:
@@ -1825,8 +1940,10 @@ class LiveTradingLoop:
             else:
                 self._state.set_state("atr_staleness_age_days", "")
             self._save_halt_flags()
-        except Exception:
+            self._clear_repeated_failure("heartbeat")
+        except Exception as e:
             logger.exception("heartbeat write failed")
+            self._track_repeated_failure("heartbeat", f"{type(e).__name__}: {e}")
 
     def _save_halt_flags(self) -> None:
         """Persist the durable halt flags so a restart rehydrates them."""
@@ -1884,11 +2001,34 @@ class LiveTradingLoop:
     def _cmd_resume(self, cmd: Command) -> str:
         if self._killed:
             raise RuntimeError("kill switch is active — restart the loop to resume trading")
+        force = bool((cmd.args or {}).get("force"))
+        # If the data-outage circuit was tripped, probe the fetcher before
+        # clearing it. Operators in a hurry used to clear the flag implicitly
+        # on resume — but if upstream is still broken the loop quietly resumes
+        # trading on whatever the fetcher serves next tick. Force-flag exists
+        # for cases where the operator has out-of-band evidence of health.
+        if self._fetch_circuit_tripped and not force:
+            if self._fetcher is None:
+                self._fetch_circuit_tripped = False
+            else:
+                try:
+                    probe = self._fetcher.fetch()
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"resume probe failed: fetcher raised {type(exc).__name__}: {exc}. "
+                        "Investigate upstream or resume with args={'force': true}."
+                    ) from exc
+                if not probe:
+                    raise RuntimeError(
+                        "resume probe failed: fetcher returned empty. "
+                        "Upstream is still degraded. Investigate or resume with "
+                        "args={'force': true}."
+                    )
+                self._fetch_circuit_tripped = False
+        elif self._fetch_circuit_tripped and force:
+            self._fetch_circuit_tripped = False
         self._paused = False
         self._manual_pause = False
-        # Clear the data-outage flag on manual resume so downstream code does
-        # not see a stuck flag after the operator has verified upstream health.
-        self._fetch_circuit_tripped = False
         self._save_halt_flags()
         return "resumed"
 
@@ -1944,8 +2084,20 @@ class LiveTradingLoop:
                 context="kill_switch",
             )
             return f"order filled but broker position persists; MANUAL INTERVENTION REQUIRED"
-        self._engine.position = None
+        # Route through engine so realized P&L is booked into trade_log + risk
+        # manager. Without this, daily-loss / cumulative drawdown drift from
+        # reality after operator action.
+        if self._engine.position is not None:
+            fill_price = (
+                final.filled_avg_price if final.filled_avg_price else pos.avg_entry_price
+            )
+            self._engine._close_position(
+                self._bar_count, self._now(), fill_price, "manual_kill_switch"
+            )
+        else:
+            self._engine.position = None
         self._state.save_position(None)
+        self._persist_risk_state()
         self._notifier.send_error("KILL SWITCH activated", context="kill_switch")
         return f"flattened {pos.qty} {self._symbol}; trading paused"
 
@@ -1982,8 +2134,20 @@ class LiveTradingLoop:
                 context="close_position",
             )
             return f"order filled but broker position persists"
-        self._engine.position = None
+        # Route through engine so realized P&L is booked into trade_log + risk
+        # manager. Direct `self._engine.position = None` would drop the loss
+        # from daily/cumulative accounting silently.
+        if self._engine.position is not None:
+            fill_price = (
+                final.filled_avg_price if final.filled_avg_price else pos.avg_entry_price
+            )
+            self._engine._close_position(
+                self._bar_count, self._now(), fill_price, "manual_close"
+            )
+        else:
+            self._engine.position = None
         self._state.save_position(None)
+        self._persist_risk_state()
         return f"closed {pos.qty} {self._symbol}"
 
     def _cmd_refresh_calendar(self, cmd: Command) -> str:

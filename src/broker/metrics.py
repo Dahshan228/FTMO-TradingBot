@@ -57,6 +57,16 @@ class TradeMetrics:
                 ON signal_log (timestamp);
             """
         )
+        # Add vix_close column if it's missing — older DBs predate the column.
+        # This lets regime_kpis() segment exits by VIX bucket without forcing
+        # a destructive migration on existing instances.
+        cols = {row[1] for row in self.db.conn.execute(
+            "PRAGMA table_info(execution_events)"
+        ).fetchall()}
+        if "vix_close" not in cols:
+            self.db.conn.execute(
+                "ALTER TABLE execution_events ADD COLUMN vix_close REAL"
+            )
         self.db.conn.commit()
 
     @staticmethod
@@ -104,16 +114,18 @@ class TradeMetrics:
         qty: int,
         exit_reason: str,
         pnl_pct: float,
+        vix_close: float | None = None,
     ) -> None:
         try:
             slip = self._slippage_bps(side, expected_price, fill_price)
             self.db.conn.execute(
                 "INSERT INTO execution_events "
                 "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
-                " signal_score, slippage_bps, pnl_pct, reason) "
-                "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?)",
+                " signal_score, slippage_bps, pnl_pct, reason, vix_close) "
+                "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?, ?)",
                 (timestamp.isoformat(), symbol, side, float(expected_price),
-                 float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason),
+                 float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason,
+                 float(vix_close) if vix_close is not None else None),
             )
             self.db.conn.commit()
         except Exception as e:
@@ -177,6 +189,55 @@ class TradeMetrics:
             "p25": _quantile(sorted_scores, 0.25),
             "p50": _quantile(sorted_scores, 0.50),
             "p75": _quantile(sorted_scores, 0.75),
+        }
+
+    def stop_attribution(self, n_days: int = 30) -> dict[str, int]:
+        """Counts of exit reasons over the trailing window.
+
+        Lets the dashboard surface "trailing dominates" or "time stop is
+        dragging" patterns. Empty dict when there have been no exits.
+        """
+        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        rows = self.db.conn.execute(
+            "SELECT reason, COUNT(*) FROM execution_events "
+            "WHERE event_type = 'exit' AND timestamp >= ? "
+            "GROUP BY reason",
+            (cutoff,),
+        ).fetchall()
+        return {reason: count for reason, count in rows if reason}
+
+    def regime_kpis(self, n_days: int = 30) -> dict[str, dict]:
+        """Per-VIX-bucket expectancy / win-rate / count over the trailing window.
+
+        Buckets: low (VIX<15), med (15-25), high (>25). Lets us see if edge
+        concentrates in one regime — a strategy that only works in low vol
+        won't survive a regime shift, and the bucketed view is the cheapest
+        way to spot it before drawdown does.
+        """
+        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        rows = self.db.conn.execute(
+            "SELECT vix_close, pnl_pct FROM execution_events "
+            "WHERE event_type = 'exit' AND timestamp >= ? "
+            "AND vix_close IS NOT NULL AND pnl_pct IS NOT NULL",
+            (cutoff,),
+        ).fetchall()
+
+        buckets: dict[str, list[float]] = {"low": [], "med": [], "high": []}
+        for vix, pnl in rows:
+            if vix < 15:
+                buckets["low"].append(pnl)
+            elif vix <= 25:
+                buckets["med"].append(pnl)
+            else:
+                buckets["high"].append(pnl)
+
+        return {
+            name: {
+                "n": len(pnls),
+                "expectancy": statistics.fmean(pnls) if pnls else 0.0,
+                "win_rate": (sum(1 for p in pnls if p > 0) / len(pnls)) if pnls else 0.0,
+            }
+            for name, pnls in buckets.items()
         }
 
     def backtest_divergence(

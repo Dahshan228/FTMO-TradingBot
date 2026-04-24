@@ -9,7 +9,11 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 # Promotion gate thresholds
-MIN_PROFITABLE_FOLDS = 5
+# Profitable-fold bar is a ratio so the gate stays calibrated when fold count
+# changes (it was 5/7 ≈ 0.71 originally — a hardcoded "5" silently weakened to
+# 55% if folds expanded to 9). Floor of 5 keeps tiny fold counts from passing.
+MIN_PROFITABLE_FOLDS_RATIO = 5 / 7
+MIN_PROFITABLE_FOLDS_ABS = 5
 MIN_SHARPE = 0.4
 MAX_DRAWDOWN = 0.15
 MIN_EDGE = 1.0  # win_rate * payoff_ratio
@@ -32,9 +36,14 @@ def run_promotion_gate(
             criteria: dict of criterion_name -> bool
             details: dict of computed values for diagnostics
     """
-    # 1. Folds profitable (>= 5 of 7)
+    # 1. Folds profitable — ratio-based so the bar tracks fold count.
     profitable_count = sum(1 for m in fold_metrics if m["net_return"] > 0)
-    folds_profitable = profitable_count >= MIN_PROFITABLE_FOLDS
+    n_folds = len(fold_metrics)
+    required = max(
+        MIN_PROFITABLE_FOLDS_ABS,
+        int(np.ceil(MIN_PROFITABLE_FOLDS_RATIO * n_folds)),
+    )
+    folds_profitable = profitable_count >= required
 
     # 2. Median Sharpe >= 0.4
     sharpes = [m["sharpe"] for m in fold_metrics]

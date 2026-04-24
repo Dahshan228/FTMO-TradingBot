@@ -146,3 +146,78 @@ class TestHaltFlagPersistence:
         paused, killed, fetch, manual = mgr.load_halt_flags()
         assert paused and manual
         assert not killed and not fetch
+
+
+class TestAtomicMultiKeyWrites:
+    """Multi-key state writes (save_risk_state, save_halt_flags, save_circuit_breaker)
+    must be transactional. A crash mid-batch shouldn't leave half-written state."""
+
+    def test_set_state_many_writes_all_keys(self):
+        db = _make_db()
+        db.set_state_many({"a": "1", "b": "2", "c": "3"})
+        assert db.get_state("a") == "1"
+        assert db.get_state("b") == "2"
+        assert db.get_state("c") == "3"
+
+    def test_set_state_many_rolls_back_on_failure(self):
+        """If any write fails, no key is persisted."""
+        db = _make_db()
+        db.set_state("existing", "before")
+        # Force a failure inside the batch by passing a non-string value that
+        # SQLite can't bind. The pre-existing key must remain untouched, and
+        # the partial new keys must not be visible.
+        with pytest.raises(Exception):
+            db.set_state_many({
+                "new_a": "1",
+                "new_b": object(),  # cannot bind
+                "new_c": "3",
+            })
+        assert db.get_state("existing") == "before"
+        assert db.get_state("new_a") is None
+        assert db.get_state("new_c") is None
+
+    def test_save_risk_state_uses_set_state_many(self):
+        """Multi-key writes must go through set_state_many (single transaction),
+        not separate set_state calls."""
+        db = _make_db()
+        mgr = StateManager(db)
+        single_calls = []
+        batch_calls = []
+        db.set_state = lambda k, v: single_calls.append((k, v))
+        db.set_state_many = lambda d: batch_calls.append(dict(d))
+        mgr.save_risk_state(cumulative_pnl=-0.05, daily_pnl=-0.02)
+        assert single_calls == [], f"expected batched write, got {single_calls}"
+        assert len(batch_calls) == 1
+        assert batch_calls[0]["risk_cumulative_pnl"] == "-0.05"
+        assert batch_calls[0]["risk_daily_pnl"] == "-0.02"
+
+    def test_save_halt_flags_uses_set_state_many(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        single_calls = []
+        batch_calls = []
+        db.set_state = lambda k, v: single_calls.append((k, v))
+        db.set_state_many = lambda d: batch_calls.append(dict(d))
+        mgr.save_halt_flags(
+            paused=True, killed=False, fetch_circuit_tripped=True, manual_pause=False,
+        )
+        assert single_calls == []
+        assert len(batch_calls) == 1
+        assert batch_calls[0]["halt_paused"] == "1"
+        assert batch_calls[0]["halt_fetch_circuit"] == "1"
+
+    def test_save_circuit_breaker_uses_set_state_many(self):
+        db = _make_db()
+        mgr = StateManager(db)
+        single_calls = []
+        batch_calls = []
+        db.set_state = lambda k, v: single_calls.append((k, v))
+        db.set_state_many = lambda d: batch_calls.append(dict(d))
+        mgr.save_circuit_breaker(
+            stop_loss_times=[datetime(2026, 4, 23, 10, 0)],
+            cooldown_until=datetime(2026, 4, 23, 11, 0),
+        )
+        assert single_calls == []
+        assert len(batch_calls) == 1
+        assert "cb_stop_loss_times" in batch_calls[0]
+        assert "cb_cooldown_until" in batch_calls[0]

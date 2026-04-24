@@ -90,3 +90,32 @@ class TestPromotionGate:
         assert "details" in result
         assert "median_sharpe" in result["details"]
         assert "folds_profitable_count" in result["details"]
+
+    def test_profitable_folds_threshold_is_ratio_not_absolute(self):
+        """If fold count grows beyond 7, the gate must scale by ratio.
+        5/7 ≈ 71% pass-rate. With 9 folds, only 5 profitable (55%) must FAIL."""
+        metrics = []
+        for i in range(9):
+            m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
+                 "win_rate": 0.55, "payoff_ratio": 2.0, "profit_factor": 1.5,
+                 "num_trades": 20, "test_year": 2013 + i * 2}
+            if i < 4:  # 4 unprofitable, 5 profitable → 5/9 = 55%
+                m["net_return"] = -0.01
+            metrics.append(m)
+        result = run_promotion_gate(metrics, self._passing_shap())
+        assert result["criteria"]["folds_profitable"] is False, (
+            "5 profitable out of 9 folds (55%) is below the original 5/7 (71%) bar"
+        )
+
+    def test_profitable_folds_passes_at_ratio_with_more_folds(self):
+        """7/9 (78%) clears the 71% bar."""
+        metrics = []
+        for i in range(9):
+            m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
+                 "win_rate": 0.55, "payoff_ratio": 2.0, "profit_factor": 1.5,
+                 "num_trades": 20, "test_year": 2013 + i * 2}
+            if i < 2:
+                m["net_return"] = -0.01
+            metrics.append(m)
+        result = run_promotion_gate(metrics, self._passing_shap())
+        assert result["criteria"]["folds_profitable"] is True

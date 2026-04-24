@@ -152,6 +152,41 @@ class TestMarketCalendarHelpers:
         assert is_trading_day(date_t(2026, 12, 25)) is False  # Christmas
         assert is_trading_day(date_t(2026, 4, 15)) is True
 
+    def test_past_coverage_horizon_raises(self):
+        """Once the calendar table runs out, silent fall-through would
+        misclassify holidays as trading days. Fail-closed instead."""
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import (
+            CalendarExpiredError, effective_close, is_trading_day,
+        )
+
+        far_future = date_t(2099, 6, 1)
+        with pytest.raises(CalendarExpiredError):
+            is_trading_day(far_future)
+        with pytest.raises(CalendarExpiredError):
+            effective_close(far_future, "16:00")
+
+    def test_coverage_status_warns_within_horizon(self):
+        """A coverage-status helper lets the live loop alert before silent expiry."""
+        from datetime import date as date_t
+
+        from src.broker.market_calendar import LAST_COVERED_DATE, coverage_status
+
+        ok_status = coverage_status(date_t(2026, 1, 1))
+        assert ok_status.expired is False
+        assert ok_status.warning is False
+
+        # Within 180 days of LAST_COVERED_DATE → warn.
+        warn_day = LAST_COVERED_DATE.replace(month=max(1, LAST_COVERED_DATE.month - 5))
+        warn_status = coverage_status(warn_day)
+        assert warn_status.expired is False
+        assert warn_status.warning is True
+
+        from datetime import timedelta
+        expired_status = coverage_status(LAST_COVERED_DATE + timedelta(days=1))
+        assert expired_status.expired is True
+
     def test_calendar_covers_2028_through_2030(self):
         """Guard against the 2028+ cliff where NYSE holidays were previously open."""
         from datetime import date as date_t
@@ -1267,8 +1302,12 @@ class TestFetchCircuitBreaker:
         assert loop._fetch_circuit_tripped is False
 
     def test_resume_command_clears_tripped_flag(self):
-        """_cmd_resume clears pause AND the stale circuit flag so downstream gates
-        do not remain armed after the operator has verified data health."""
+        """_cmd_resume with a healthy probe clears pause AND the stale circuit flag
+        so downstream gates do not remain armed once data is healthy.
+
+        Probe-based gating (Fix #9) means a no-arg resume must actually verify
+        the fetcher returns data; we use force=true here to express "operator
+        has out-of-band evidence" without touching live yfinance."""
         from src.broker.control_bus import Command
 
         config = _make_config()
@@ -1277,7 +1316,7 @@ class TestFetchCircuitBreaker:
         loop._paused = True
 
         result = loop._cmd_resume(Command(
-            id=0, command="resume", args={}, status="pending",
+            id=0, command="resume", args={"force": True}, status="pending",
             created_at=datetime(2026, 4, 18, 10, 0), created_by="test",
         ))
         assert result == "resumed"
@@ -2443,3 +2482,129 @@ class TestPhantomExitAccounting:
         tlog = loop._engine.trade_log[0]
         assert tlog["exit_reason"] == "partial_fill_flatten"
         assert tlog["size"] == pytest.approx(5 * 470.0 / 100_000.0)
+
+
+class TestRepeatedFailureEscalation:
+    """A throttled alert can hide a recurring degraded state. The escalation
+    counter must surface "this is broken N times now" even when per-event
+    alerts are suppressed."""
+
+    def _make_loop(self) -> LiveTradingLoop:
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=_make_config(),
+            broker=MockAdapter(equity=100_000),
+            engine=MagicMock(trade_log=[], position=None, _last_trade_time=None),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_first_failure_sends_alert(self):
+        loop = self._make_loop()
+        loop._notifier.send_error = MagicMock()
+        loop._track_repeated_failure("calendar_refresh", "boom")
+        loop._notifier.send_error.assert_called_once()
+
+    def test_subsequent_failures_within_window_are_throttled(self):
+        loop = self._make_loop()
+        loop._notifier.send_error = MagicMock()
+        loop._track_repeated_failure("calendar_refresh", "boom")
+        for _ in range(3):
+            loop._track_repeated_failure("calendar_refresh", "boom")
+        # Still only one alert
+        assert loop._notifier.send_error.call_count == 1
+
+    def test_escalation_at_threshold_sends_summary_alert(self):
+        """After the configured escalation count, a summary alert fires that
+        includes the failure count — even though per-event alerts are throttled."""
+        loop = self._make_loop()
+        loop._notifier.send_error = MagicMock()
+        for _ in range(5):  # default escalate_at = 5
+            loop._track_repeated_failure("calendar_refresh", "boom")
+        # 1 first-failure alert + 1 escalation alert at the 5th = 2 total
+        assert loop._notifier.send_error.call_count == 2
+        last_call = loop._notifier.send_error.call_args_list[-1]
+        msg = last_call.args[0]
+        assert "5" in msg
+        assert "calendar_refresh" in msg.lower() or last_call.kwargs.get("context") == "calendar_refresh_escalation"
+
+    def test_recovery_resets_counter(self):
+        loop = self._make_loop()
+        loop._notifier.send_error = MagicMock()
+        for _ in range(3):
+            loop._track_repeated_failure("daily_summary", "x")
+        loop._clear_repeated_failure("daily_summary")
+        # New failure after clear should fire a fresh first-failure alert
+        loop._track_repeated_failure("daily_summary", "y")
+        # First-failure alert (1) + post-clear first-failure alert (2) = 2
+        assert loop._notifier.send_error.call_count == 2
+
+
+class TestDailySummaryAccountWeighted:
+    """Daily summary P&L must be account-weighted (raw_pnl * size), not raw."""
+
+    def _make_loop(self, trade_log: list) -> LiveTradingLoop:
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        engine_mock = MagicMock()
+        engine_mock.trade_log = trade_log
+        engine_mock.position = None
+        engine_mock._last_trade_time = None
+        rm = MagicMock()
+        rm._cumulative_pnl = 0.0
+        rm._daily_pnl = 0.0
+        rm._unrealized_pnl = 0.0
+        rm._stop_loss_times = []
+        rm._circuit_breaker_until = None
+        engine_mock._risk_manager = rm
+        return LiveTradingLoop(
+            config=_make_config(),
+            broker=MockAdapter(equity=100_000),
+            engine=engine_mock,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_total_pnl_is_account_weighted(self):
+        today = datetime(2026, 4, 23, 16, 15)
+        # Trade A: +2% raw return on 10% of equity → +0.20% account
+        # Trade B: -1% raw return on 5%  of equity → -0.05% account
+        # Account-weighted total: +0.15%. Naive raw sum: +1.0%.
+        trade_log = [
+            {"pnl": 0.02, "size": 0.10, "exit_time": today, "exit_reason": "tp"},
+            {"pnl": -0.01, "size": 0.05, "exit_time": today, "exit_reason": "sl"},
+        ]
+        loop = self._make_loop(trade_log)
+        loop._now = lambda: today  # so date filter matches
+
+        with patch.object(loop._notifier, "send_daily_summary") as mock_send:
+            loop._send_daily_summary()
+
+        payload = mock_send.call_args.args[0]
+        assert payload["total_pnl"] == pytest.approx(0.0015, abs=1e-9)
+        assert payload["num_trades"] == 2
+
+    def test_win_rate_uses_account_weighted_sign(self):
+        """A trade with raw_pnl > 0 but size 0 contributes nothing — still a 'win' or not?
+        Account-weighted: zero-size trades shouldn't count as wins."""
+        today = datetime(2026, 4, 23, 16, 15)
+        trade_log = [
+            {"pnl": 0.02, "size": 0.10, "exit_time": today, "exit_reason": "tp"},   # win
+            {"pnl": -0.01, "size": 0.05, "exit_time": today, "exit_reason": "sl"},  # loss
+            {"pnl": -0.005, "size": 0.08, "exit_time": today, "exit_reason": "ts"}, # loss
+        ]
+        loop = self._make_loop(trade_log)
+        loop._now = lambda: today
+
+        with patch.object(loop._notifier, "send_daily_summary") as mock_send:
+            loop._send_daily_summary()
+
+        payload = mock_send.call_args.args[0]
+        assert payload["win_rate"] == pytest.approx(1 / 3)

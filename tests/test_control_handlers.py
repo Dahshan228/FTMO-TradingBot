@@ -144,6 +144,73 @@ class TestPauseResume:
         assert len(adapter.order_history) == 1
 
 
+class TestResumeHealthGate:
+    """Operator resume must not silently clear a tripped fetch circuit unless
+    upstream is actually healthy — otherwise the loop happily resumes trading
+    on whatever the (still-broken) fetcher serves next tick."""
+
+    def test_resume_with_tripped_circuit_probes_fetcher(self, loop_with_bus):
+        loop, bus, _, _ = loop_with_bus
+        loop._paused = True
+        loop._fetch_circuit_tripped = True
+        loop._fetcher = MagicMock()
+        loop._fetcher.fetch.return_value = {"SPY": object()}  # truthy = healthy
+
+        cid = bus.submit("resume")
+        loop._poll_control()
+
+        loop._fetcher.fetch.assert_called_once()
+        assert loop._fetch_circuit_tripped is False
+        assert loop._paused is False
+        assert bus.get(cid).status == "completed"
+
+    def test_resume_with_failing_probe_keeps_circuit_tripped(self, loop_with_bus):
+        loop, bus, _, _ = loop_with_bus
+        loop._paused = True
+        loop._fetch_circuit_tripped = True
+        loop._fetcher = MagicMock()
+        loop._fetcher.fetch.return_value = {}  # empty = unhealthy
+
+        cid = bus.submit("resume")
+        loop._poll_control()
+
+        # Circuit stays tripped + still paused — operator must investigate.
+        assert loop._fetch_circuit_tripped is True
+        assert loop._paused is True
+        cmd = bus.get(cid)
+        assert cmd.status == "failed"
+        assert "fetch" in cmd.result.lower() or "probe" in cmd.result.lower()
+
+    def test_resume_force_overrides_failing_probe(self, loop_with_bus):
+        """Operator can force-clear with explicit args={'force': true} when
+        they have out-of-band evidence the data path is healthy."""
+        loop, bus, _, _ = loop_with_bus
+        loop._paused = True
+        loop._fetch_circuit_tripped = True
+        loop._fetcher = MagicMock()
+        loop._fetcher.fetch.return_value = {}
+
+        cid = bus.submit("resume", args={"force": True})
+        loop._poll_control()
+
+        assert loop._fetch_circuit_tripped is False
+        assert loop._paused is False
+        assert bus.get(cid).status == "completed"
+
+    def test_resume_without_tripped_circuit_skips_probe(self, loop_with_bus):
+        """If the circuit was never tripped, no probe is needed."""
+        loop, bus, _, _ = loop_with_bus
+        loop._paused = True
+        loop._fetch_circuit_tripped = False
+        loop._fetcher = MagicMock()
+
+        cid = bus.submit("resume")
+        loop._poll_control()
+
+        loop._fetcher.fetch.assert_not_called()
+        assert loop._paused is False
+
+
 class TestKillSwitch:
     def test_kill_switch_flattens_and_pauses(self, loop_with_bus):
         loop, bus, adapter, _ = loop_with_bus
@@ -308,6 +375,71 @@ class TestReloadModel:
         cmd = bus.get(cid)
         assert cmd.status == "failed"
         assert "not found" in cmd.result.lower()
+
+
+class TestManualCloseBooksPnL:
+    """Manual close / kill switch must route through engine._close_position so
+    the risk manager and trade log see the realized P&L. Without this, daily
+    loss limits / cumulative drawdown drift from reality after operator action."""
+
+    def _seed_engine_position(self, loop, side: str = "long", entry: float = 470.0):
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        stop = StopState.from_entry(
+            side=side, entry_price=entry, atr=2.0,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side=side, entry_price=entry, entry_bar=0,
+            entry_time=datetime(2026, 4, 16, 10, 30), size=0.08, stop_state=stop,
+        )
+
+    def test_close_position_books_pnl_through_engine(self, loop_with_bus):
+        loop, bus, adapter, _ = loop_with_bus
+        # Broker fills at 469 — long entry 470 → -0.21% raw, -0.017% account
+        adapter.fill_price = 469.0
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=470.0, current_price=469.0, unrealized_pnl=-10.0,
+        )
+        self._seed_engine_position(loop, side="long", entry=470.0)
+
+        cid = bus.submit("close_position")
+        loop._poll_control()
+
+        assert bus.get(cid).status == "completed"
+        # Engine is flat
+        assert loop._engine.position is None
+        # Trade log got a manual_close entry
+        assert len(loop._engine.trade_log) == 1
+        t = loop._engine.trade_log[0]
+        assert t["exit_reason"] == "manual_close"
+        # Risk manager saw the loss (account-weighted, so small but negative)
+        rm = loop._engine._risk_manager
+        assert rm._daily_pnl < 0
+        assert rm._cumulative_pnl < 0
+
+    def test_kill_switch_books_pnl_through_engine(self, loop_with_bus):
+        loop, bus, adapter, _ = loop_with_bus
+        adapter.fill_price = 465.0
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=10, side="long",
+            avg_entry_price=470.0, current_price=465.0, unrealized_pnl=-50.0,
+        )
+        self._seed_engine_position(loop, side="long", entry=470.0)
+
+        cid = bus.submit("kill_switch")
+        loop._poll_control()
+
+        assert bus.get(cid).status == "completed"
+        assert loop._paused is True
+        assert loop._engine.position is None
+        assert len(loop._engine.trade_log) == 1
+        assert loop._engine.trade_log[0]["exit_reason"] == "manual_kill_switch"
+        rm = loop._engine._risk_manager
+        assert rm._daily_pnl < 0
 
 
 class TestShutdown:

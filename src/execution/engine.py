@@ -69,7 +69,15 @@ class TradeProposal:
 class ExecutionEngine:
     """Orchestrates entry/exit decisions on each bar."""
 
-    def __init__(self, config: dict, win_rate: float, avg_win: float, avg_loss: float) -> None:
+    def __init__(
+        self,
+        config: dict,
+        win_rate: float,
+        avg_win: float,
+        avg_loss: float,
+        *,
+        daily_bar_mode: bool = False,
+    ) -> None:
         exec_cfg = config["execution"]
         model_cfg = config["model"]
         risk_cfg = config["risk"]
@@ -104,6 +112,12 @@ class ExecutionEngine:
         self._win_rate = win_rate
         self._avg_win = avg_win
         self._avg_loss = avg_loss
+
+        # daily_bar_mode tightens trailing-stop accounting in check_stops so
+        # backtests on daily OHLC don't credit "activate AND fire same bar"
+        # exits that the underlying intraday path may not have hit. Live
+        # execution uses 15-min bars and leaves this False.
+        self._daily_bar_mode = daily_bar_mode
 
         # State
         self.position: Optional[Position] = None
@@ -219,7 +233,10 @@ class ExecutionEngine:
 
         # 2. Stop checks on a trial copy of stop_state — check_stops mutates.
         trial_state = copy.copy(pos.stop_state)
-        result = check_stops(trial_state, bar_idx, high, low, close)
+        result = check_stops(
+            trial_state, bar_idx, high, low, close,
+            daily_bar_mode=self._daily_bar_mode,
+        )
 
         if result is None:
             # Apply benign bookkeeping (trailing tracker etc.) — no exit fires,

@@ -111,6 +111,27 @@ class Database:
         )
         self.conn.commit()
 
+    def set_state_many(self, items: dict[str, str]) -> None:
+        """Atomically write a batch of key/value pairs in a single transaction.
+
+        Multi-key state (risk pnl pair, halt flags, circuit breaker pair) needs
+        this so a crash mid-batch can't leave half-written state on restart.
+        On any error the whole batch rolls back; pre-existing keys are
+        unaffected.
+        """
+        if not items:
+            return
+        try:
+            with self.conn:  # implicit BEGIN/COMMIT, ROLLBACK on exception
+                self.conn.executemany(
+                    "INSERT INTO state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    list(items.items()),
+                )
+        except Exception:
+            # `with self.conn` rolled back; re-raise so caller sees the failure.
+            raise
+
     def get_state(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None

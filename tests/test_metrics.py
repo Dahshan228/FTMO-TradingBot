@@ -190,6 +190,78 @@ class TestSignalDistribution:
         assert dist["mean"] == 0.0
 
 
+class TestStopAttribution:
+    """Counts of exit reasons over a window — surfaces "trailing dominates"
+    or "time stop is dragging" patterns the dashboard should highlight."""
+
+    def test_attribution_counts_by_reason(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        base = datetime.now() - timedelta(days=2)
+        for reason in ["take_profit", "take_profit", "stop_loss", "trailing_stop", "time_stop"]:
+            metrics.record_exit(
+                timestamp=base, symbol="SPY", side="sell",
+                expected_price=500.0, fill_price=500.0, qty=10,
+                exit_reason=reason, pnl_pct=0.01,
+            )
+            base += timedelta(minutes=15)
+        attribution = metrics.stop_attribution(n_days=7)
+        assert attribution["take_profit"] == 2
+        assert attribution["stop_loss"] == 1
+        assert attribution["trailing_stop"] == 1
+        assert attribution["time_stop"] == 1
+
+    def test_attribution_empty_window(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        assert metrics.stop_attribution(n_days=7) == {}
+
+
+class TestRegimeKPIs:
+    """Per-VIX-bucket expectancy lets us see if edge concentrates in one regime."""
+
+    def test_expectancy_by_vix_bucket(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        base = datetime.now() - timedelta(days=2)
+        # Low-VIX trades: small wins
+        for _ in range(3):
+            metrics.record_exit(
+                timestamp=base, symbol="SPY", side="sell",
+                expected_price=500.0, fill_price=500.0, qty=10,
+                exit_reason="take_profit", pnl_pct=0.005, vix_close=12.0,
+            )
+            base += timedelta(minutes=15)
+        # High-VIX trades: big losses
+        for _ in range(2):
+            metrics.record_exit(
+                timestamp=base, symbol="SPY", side="sell",
+                expected_price=500.0, fill_price=500.0, qty=10,
+                exit_reason="stop_loss", pnl_pct=-0.02, vix_close=32.0,
+            )
+            base += timedelta(minutes=15)
+
+        kpis = metrics.regime_kpis(n_days=7)
+        assert "low" in kpis and "high" in kpis
+        assert kpis["low"]["n"] == 3
+        assert kpis["low"]["expectancy"] == pytest.approx(0.005)
+        assert kpis["high"]["n"] == 2
+        assert kpis["high"]["expectancy"] == pytest.approx(-0.02)
+
+    def test_regime_kpis_skips_exits_without_vix(self):
+        """Old rows missing vix_close shouldn't poison the per-bucket math."""
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        metrics.record_exit(
+            timestamp=datetime.now(), symbol="SPY", side="sell",
+            expected_price=500.0, fill_price=500.0, qty=10,
+            exit_reason="take_profit", pnl_pct=0.01,
+        )
+        kpis = metrics.regime_kpis(n_days=7)
+        # No buckets reported when no exit has vix_close
+        assert all(b["n"] == 0 for b in kpis.values())
+
+
 class TestBacktestDivergence:
     def test_reports_backtest_comparison(self):
         db = _make_db()

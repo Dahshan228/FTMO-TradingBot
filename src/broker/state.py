@@ -94,8 +94,11 @@ class StateManager:
         )
 
     def save_risk_state(self, cumulative_pnl: float, daily_pnl: float) -> None:
-        self._db.set_state("risk_cumulative_pnl", str(cumulative_pnl))
-        self._db.set_state("risk_daily_pnl", str(daily_pnl))
+        # Atomic so a crash between the two writes can't restore mixed state.
+        self._db.set_state_many({
+            "risk_cumulative_pnl": str(cumulative_pnl),
+            "risk_daily_pnl": str(daily_pnl),
+        })
 
     def load_risk_state(self) -> tuple[float, float]:
         cum_raw = self._db.get_state("risk_cumulative_pnl")
@@ -153,10 +156,12 @@ class StateManager:
         Without it, the daily reset can't tell the difference and either leaves
         manual pauses stuck forever or clears them unintentionally.
         """
-        self._db.set_state("halt_paused", "1" if paused else "0")
-        self._db.set_state("halt_killed", "1" if killed else "0")
-        self._db.set_state("halt_fetch_circuit", "1" if fetch_circuit_tripped else "0")
-        self._db.set_state("halt_manual_pause", "1" if manual_pause else "0")
+        self._db.set_state_many({
+            "halt_paused": "1" if paused else "0",
+            "halt_killed": "1" if killed else "0",
+            "halt_fetch_circuit": "1" if fetch_circuit_tripped else "0",
+            "halt_manual_pause": "1" if manual_pause else "0",
+        })
 
     def load_halt_flags(self) -> tuple[bool, bool, bool, bool]:
         """Load (paused, killed, fetch_circuit_tripped, manual_pause). Missing → False."""
@@ -173,9 +178,10 @@ class StateManager:
     def save_circuit_breaker(self, stop_loss_times: list[datetime],
                              cooldown_until: datetime | None) -> None:
         times_iso = [t.isoformat() for t in stop_loss_times]
-        self._db.set_state("cb_stop_loss_times", json.dumps(times_iso))
-        self._db.set_state("cb_cooldown_until",
-                           cooldown_until.isoformat() if cooldown_until else "")
+        self._db.set_state_many({
+            "cb_stop_loss_times": json.dumps(times_iso),
+            "cb_cooldown_until": cooldown_until.isoformat() if cooldown_until else "",
+        })
 
     def load_circuit_breaker(self) -> tuple[list[datetime], datetime | None]:
         raw_times = self._db.get_state("cb_stop_loss_times")

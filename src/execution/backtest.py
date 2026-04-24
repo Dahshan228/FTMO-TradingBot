@@ -29,6 +29,7 @@ def run_backtest(
     avg_loss: float = 0.015,
     cost_bps: float = 10.0,
     slippage_bps: float = 2.0,
+    daily_bar_mode: bool = False,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -57,7 +58,10 @@ def run_backtest(
         Kelly/Sharpe must account for this — live trading pays it whether or
         not we model it, and silently understating cost inflates sizing.
     """
-    engine = ExecutionEngine(config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss)
+    engine = ExecutionEngine(
+        config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss,
+        daily_bar_mode=daily_bar_mode,
+    )
 
     equity = initial_equity
     equity_values: list[float] = []

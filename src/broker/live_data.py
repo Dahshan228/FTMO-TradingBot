@@ -47,6 +47,10 @@ class MultiTickerFetcher:
     _cache: dict[str, pd.DataFrame] = field(default_factory=dict, init=False, repr=False)
     _cache_dates: dict[str, date] = field(default_factory=dict, init=False, repr=False)
     _cached_on: date | None = field(default=None, init=False, repr=False)
+    # Tickers served from stale cache on the most recent fetch (ticker -> age days).
+    # Empty when every secondary returned fresh data. Lets the live loop alert
+    # before silent edge degradation builds up.
+    last_stale_tickers: dict[str, int] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def _primary(self) -> str | None:
@@ -95,6 +99,7 @@ class MultiTickerFetcher:
         primary = self._primary
 
         bars: dict[str, pd.DataFrame] = {}
+        stale_this_run: dict[str, int] = {}
         for ticker in self.tickers:
             is_primary = ticker == primary
             attempts = self.primary_max_attempts if is_primary else 1
@@ -113,6 +118,7 @@ class MultiTickerFetcher:
                         f"Reusing cached {ticker} (age={cached_age}d) — fetch returned empty"
                     )
                     bars[ticker] = cached
+                    stale_this_run[ticker] = cached_age
                     continue
                 logger.error(
                     f"Ticker {ticker} fetch failed and cache too stale "
@@ -125,6 +131,7 @@ class MultiTickerFetcher:
             self._cache_dates[ticker] = today
 
         self._cached_on = today
+        self.last_stale_tickers = stale_this_run
         return bars
 
     def _cached_copy(self, ticker: str, today: date) -> tuple[pd.DataFrame | None, int]:

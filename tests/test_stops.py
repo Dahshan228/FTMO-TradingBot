@@ -271,3 +271,107 @@ class TestStopPriority:
         assert result is not None
         assert result.reason == "stop_loss"
         assert result.exit_price == pytest.approx(97.0)
+
+
+class TestDailyBarConservativeOrdering:
+    """Daily-bar backtests can't see whether the trailing stop activated
+    before or after the bar's low. The conservative assumption is "no" —
+    don't grant a same-bar trailing exit because intraday it might never
+    have been triggered. Without this gate, daily backtest Sharpe is
+    overstated relative to live 15-min execution."""
+
+    def test_intraday_mode_allows_same_bar_activation_and_fire(self):
+        """Default behavior (intraday) preserved: trail can activate AND fire
+        in one bar — a 15-min bar reasonably approximates the price path."""
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.02,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,
+            time_stop_bars=100,
+        )
+        # high=104.5 activates (gain=4.5% >= 4%); trail=104.5*0.98=102.41
+        # low=101.5 < 102.41 → trailing fires same bar
+        result = check_stops(state, bar_idx=1, high=104.5, low=101.5, close=102.0)
+        assert result is not None
+        assert result.reason == "trailing_stop"
+
+    def test_daily_bar_mode_blocks_same_bar_activation_and_fire(self):
+        """Daily mode: even if low would trigger trail post-activation, defer
+        the fire to the next bar. Intraday the high might come AFTER the low,
+        in which case the trail never triggers."""
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.02,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,
+            time_stop_bars=100,
+        )
+        result = check_stops(
+            state, bar_idx=1, high=104.5, low=101.5, close=102.0,
+            daily_bar_mode=True,
+        )
+        # Trail activates but does NOT fire this bar
+        assert result is None
+        assert state.trailing_active is True
+
+        # Next bar still under trail price → fires now
+        result2 = check_stops(
+            state, bar_idx=2, high=103.0, low=101.0, close=101.5,
+            daily_bar_mode=True,
+        )
+        assert result2 is not None
+        assert result2.reason == "trailing_stop"
+
+    def test_daily_bar_mode_short_blocks_same_bar_activation_and_fire(self):
+        state = _make_state(
+            side="short",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.02,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,
+            time_stop_bars=100,
+        )
+        # low=95.5 → gain=(100-95.5)/100 = 4.5% >= 4% activation
+        # trail = 95.5 * 1.02 = 97.41; high=98.5 > 97.41 → would fire
+        result = check_stops(
+            state, bar_idx=1, high=98.5, low=95.5, close=98.0,
+            daily_bar_mode=True,
+        )
+        assert result is None
+        assert state.trailing_active is True
+
+    def test_daily_bar_mode_already_active_still_fires(self):
+        """If the trail was already active from a prior bar, today's exit fires
+        normally — the deferral only protects the activation bar itself."""
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.02,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.50,
+            time_stop_bars=100,
+        )
+        # Activate on bar 1 in daily mode (defer fire)
+        check_stops(state, bar_idx=1, high=104.5, low=104.0, close=104.0,
+                    daily_bar_mode=True)
+        assert state.trailing_active is True
+        # Bar 2 in daily mode: trail price = 104.5*0.98 = 102.41; low=102 fires
+        result = check_stops(state, bar_idx=2, high=104.0, low=102.0, close=102.5,
+                             daily_bar_mode=True)
+        assert result is not None
+        assert result.reason == "trailing_stop"

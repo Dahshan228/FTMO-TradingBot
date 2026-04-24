@@ -7,9 +7,15 @@ table over `pandas_market_calendars` keeps the dependency surface tight and
 the schedule reproducible from source.
 
 Half-days: market closes at 13:00 ET the day before or after a major holiday.
+
+Past the table's last covered date the helpers fail-closed with
+``CalendarExpiredError`` rather than silently treating holidays as trading
+days. Use ``coverage_status(today)`` at startup to surface "approaching
+expiry" warnings before that day arrives.
 """
 
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, timedelta
 
 # Full-day closures (observed).
 NYSE_HOLIDAYS: frozenset[date] = frozenset({
@@ -123,9 +129,48 @@ NYSE_EARLY_CLOSE_DAYS: frozenset[date] = frozenset({
 
 EARLY_CLOSE_TIME = "13:00"
 
+# Last calendar date covered by the static tables. Update both this constant
+# and the table contents when extending coverage.
+LAST_COVERED_DATE: date = date(2030, 12, 31)
+COVERAGE_WARNING_DAYS: int = 180
+
+
+class CalendarExpiredError(RuntimeError):
+    """Raised when the requested date is past the static coverage horizon."""
+
+
+@dataclass(frozen=True)
+class CoverageStatus:
+    """Coverage state for a given date relative to the static table."""
+    expired: bool
+    warning: bool
+    last_covered: date
+    days_remaining: int
+
+
+def coverage_status(today: date) -> CoverageStatus:
+    """Report whether the calendar table still covers ``today`` safely."""
+    days_remaining = (LAST_COVERED_DATE - today).days
+    return CoverageStatus(
+        expired=days_remaining < 0,
+        warning=0 <= days_remaining <= COVERAGE_WARNING_DAYS,
+        last_covered=LAST_COVERED_DATE,
+        days_remaining=days_remaining,
+    )
+
+
+def _ensure_in_coverage(d: date) -> None:
+    if d > LAST_COVERED_DATE:
+        raise CalendarExpiredError(
+            f"date {d.isoformat()} is past calendar coverage "
+            f"(last covered: {LAST_COVERED_DATE.isoformat()}). "
+            "Extend src/broker/market_calendar.py before trading on this date."
+        )
+
 
 def is_trading_day(d: date) -> bool:
     """Return False on weekends and NYSE full-day holidays."""
+    _ensure_in_coverage(d)
     if d.weekday() >= 5:
         return False
     return d not in NYSE_HOLIDAYS
@@ -139,6 +184,7 @@ def effective_close(d: date, default_close: str) -> str:
     MUST go through this helper, or they will sit in "we have time" mode past
     the actual bell on half-days and carry risk overnight.
     """
+    _ensure_in_coverage(d)
     if d in NYSE_EARLY_CLOSE_DAYS:
         return EARLY_CLOSE_TIME
     return default_close
