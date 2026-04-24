@@ -112,10 +112,13 @@ def run_backtest(
             atr=atr_val,
         )
 
-        # Process any new trade_log entries (full closes only; partial profits
-        # don't produce a trade_log entry in the current engine implementation).
-        # Each closed trade pays round-trip cost — promotion gate must see
-        # after-cost metrics so kelly sizing and pass/fail reflect reality.
+        # Process any new trade_log entries. Both full and partial closes log
+        # an entry (see ExecutionEngine._apply_close). Each entry subtracts
+        # cost_fraction from pnl at the price-return level, then multiplies
+        # by ``trade["size"]`` (= close_equity_frac, scaled down for partials)
+        # for the dollar impact. A partial(S₁) + remaining(S₂) sequence
+        # therefore pays cost_fraction × (S₁ + S₂) × equity = one round-trip
+        # on the full position notional — not double-charged.
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
             trade["pnl"] -= cost_fraction

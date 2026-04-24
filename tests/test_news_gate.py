@@ -89,10 +89,42 @@ class TestNewsGateEdgeCases:
         blocked, event = gate.should_block(ts)
         assert blocked is False
 
-    def test_missing_calendar_file(self):
+    def test_missing_calendar_file_fails_closed(self):
+        """Missing calendar must block entries, not silently fail open.
+        Rationale: a missing calendar file previously let the bot trade
+        through FOMC/CPI with only a log warning."""
         gate = NewsGate("/nonexistent/path.json", block_before_min=30, block_after_min=15)
+        assert gate.is_loaded is False
+        assert gate.load_error != ""
         ts = datetime(2026, 5, 7, 14, 0)
         blocked, event = gate.should_block(ts)
+        assert blocked is True
+        assert event == "calendar_unavailable"
+
+    def test_corrupt_calendar_file_fails_closed(self):
+        """Malformed JSON must block entries for the same reason."""
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
+        tmp.write("{not valid json")
+        tmp.close()
+        gate = NewsGate(tmp.name, block_before_min=30, block_after_min=15)
+        assert gate.is_loaded is False
+        blocked, event = gate.should_block(datetime(2026, 5, 7, 14, 0))
+        assert blocked is True
+        assert event == "calendar_unavailable"
+
+    def test_reload_recovers_from_failure(self):
+        """After a failed load, a successful reload flips back to normal
+        operation. Matches the dashboard 'refresh_calendar' workflow."""
+        gate = NewsGate("/nonexistent/path.json", block_before_min=30, block_after_min=15)
+        assert gate.is_loaded is False
+
+        path = _write_calendar(SAMPLE_EVENTS)
+        gate._calendar_path = path
+        gate.reload()
+        assert gate.is_loaded is True
+        # Now outside windows → not blocked.
+        ts = datetime(2026, 5, 7, 12, 0)
+        blocked, _ = gate.should_block(ts)
         assert blocked is False
 
     def test_multiple_events_same_day(self):

@@ -190,6 +190,12 @@ class LiveTradingLoop:
         # engine.commit doesn't nil out a position the broker still holds.
         self._pending_close_fill_fraction: float | None = None
 
+        # Actual share count that cleared on the last close order. Feeds
+        # TradeProposal.close_qty so engine.Position.qty decrements exactly
+        # match the broker — keeps startup reconciliation stable across
+        # restarts mid-trade (partial-profit already fired, etc.).
+        self._last_close_qty: int | None = None
+
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
 
@@ -1050,6 +1056,10 @@ class LiveTradingLoop:
                         )
                     return None
                 fill_price = final.filled_avg_price if final.filled_avg_price else current_price
+                # Stash actual cleared qty so _adjust_proposal_to_fill can
+                # thread it into TradeProposal.close_qty for an exact
+                # Position.qty decrement.
+                self._last_close_qty = int(final.filled_qty) if final.filled_qty else close_qty
                 pnl_pct = (
                     (fill_price - pos.avg_entry_price) / pos.avg_entry_price
                     if pos.side == "long"
@@ -1102,12 +1112,14 @@ class LiveTradingLoop:
             # Kelly fraction overstates what actually cleared. Risk manager P&L
             # = raw_pnl * size, so an inflated size inflates kill-switch math.
             actual_size = old.size
+            actual_qty = 0
             if (
                 self._last_fill_qty is not None
                 and self._last_fill_equity is not None
                 and self._last_fill_equity > 0
             ):
                 actual_size = (self._last_fill_qty * fill_price) / self._last_fill_equity
+                actual_qty = int(self._last_fill_qty)
             stop_state = StopState.from_entry(
                 side=old.side,
                 entry_price=fill_price,
@@ -1126,6 +1138,7 @@ class LiveTradingLoop:
                 entry_bar=old.entry_bar,
                 entry_time=old.entry_time,
                 size=actual_size,
+                qty=actual_qty,
                 stop_state=stop_state,
             )
             p.action.price = fill_price
@@ -1154,6 +1167,13 @@ class LiveTradingLoop:
                 p.close_equity_frac = pending * pos.size
                 p.exit_reason = p.exit_reason or "partial_fill_residual"
                 p.new_stop_state = pos.stop_state
+
+            # Thread actual cleared share count into the proposal so the
+            # engine decrements Position.qty by exactly what the broker
+            # filled — not a fraction × pos.qty approximation.
+            if self._last_close_qty is not None:
+                p.close_qty = self._last_close_qty
+                self._last_close_qty = None
 
     def _update_unrealized_pnl(self, current_price: float) -> None:
         """Push current unrealized P&L into the risk manager for MTM gating.

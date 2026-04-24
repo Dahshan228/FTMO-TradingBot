@@ -29,6 +29,10 @@ model:
   type: lightgbm
   path: models/fold_7.lgb
   signal_threshold: 0.3
+  # Walk-forward stride between consecutive test folds. 1 = every year tested
+  # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
+  # in-sample only; overstates robustness on promotion).
+  walk_forward_stride: 1
   # ATR-scaled flat-zone at entry: widens the effective signal threshold in
   # high-vol regimes so the execution gate mirrors the training label's
   # adaptive flat zone (labels.py). When current ATR% > ref, required signal

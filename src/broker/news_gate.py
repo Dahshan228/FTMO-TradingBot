@@ -22,20 +22,43 @@ class NewsGate:
         self._block_after = timedelta(minutes=block_after_min)
         self._tz = tz or _DEFAULT_TZ
         self._calendar_path = calendar_path
+        self._is_loaded: bool = False
+        self._load_error: str = ""
+        self._events: list[tuple[datetime, str]] = []
         self._events = self._load_calendar(calendar_path)
 
+    @property
+    def is_loaded(self) -> bool:
+        """True iff the calendar file was parsed successfully on the most
+        recent load attempt. An empty but well-formed file counts as loaded."""
+        return self._is_loaded
+
+    @property
+    def load_error(self) -> str:
+        """Last load error message (empty when loaded successfully)."""
+        return self._load_error
+
     def reload(self) -> None:
-        """Re-read the calendar file from disk."""
+        """Re-read the calendar file from disk. Updates ``is_loaded``."""
         self._events = self._load_calendar(self._calendar_path)
 
     def should_block(self, timestamp: datetime) -> tuple[bool, str]:
         """Check if trading should be blocked at this timestamp.
 
         Returns (blocked, event_name). event_name is '' if not blocked.
-        Only high-impact events trigger blocks.
+
+        Fail-closed on load failure: if the calendar file is missing or
+        corrupt, ``should_block`` returns ``(True, "calendar_unavailable")``
+        so the bot does not silently trade through CPI/FOMC when news
+        gating is enabled. Operator must refresh the calendar (via dashboard
+        or ``calendar_updater``) to unblock entries.
+
         Handles both tz-aware and naive timestamps by normalising to the
         configured trading timezone.
         """
+        if not self._is_loaded:
+            return True, "calendar_unavailable"
+
         if timestamp.tzinfo is None:
             ts = timestamp.replace(tzinfo=self._tz)
         else:
@@ -52,13 +75,17 @@ class NewsGate:
         """Load and parse the calendar JSON file.
 
         Returns list of (event_datetime, event_name) for high-impact events only.
-        Returns empty list if file is missing or malformed (fail open).
+        On missing/corrupt file, sets ``_is_loaded=False`` and returns empty —
+        ``should_block`` then fails closed.
         """
         try:
             text = Path(path).read_text()
             raw = json.loads(text)
         except (FileNotFoundError, json.JSONDecodeError) as e:
-            logger.warning(f"Could not load economic calendar from {path}: {e}")
+            msg = f"Could not load economic calendar from {path}: {e}"
+            logger.error(msg)
+            self._is_loaded = False
+            self._load_error = str(e)
             return []
 
         events = []
@@ -71,4 +98,6 @@ class NewsGate:
                 events.append((dt, entry["event"]))
             except (KeyError, ValueError) as e:
                 logger.warning(f"Skipping malformed calendar entry: {entry} — {e}")
+        self._is_loaded = True
+        self._load_error = ""
         return events

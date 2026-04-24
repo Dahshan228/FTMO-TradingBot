@@ -14,19 +14,31 @@ from src.model.predict import signal_score_from_proba
 
 logger = logging.getLogger(__name__)
 
-# Walk-forward fold base: stride-2 scheme where test years are every other year
-# starting at FIRST_TEST_YEAR. Historic fallback kept in case data is sparse;
-# real fold list is derived from the data via generate_fold_defs() so newly
-# ingested years (2026+) are always covered.
+# Walk-forward fold base: expanding-window scheme starting at FIRST_TEST_YEAR.
+# Default stride is 1 so every year after first_test_year gets tested OOS.
+# The prior stride-2 scheme left even years only in training sets, which could
+# overstate robustness on promotion runs (half the historical regimes were
+# never evaluated out-of-sample). Pass stride=2 to generate_fold_defs for
+# legacy reproducibility.
 FIRST_TEST_YEAR = 2013
+DEFAULT_WALK_FORWARD_STRIDE = 1
 
+# Historic fallback kept in case data is sparse; real fold list is derived
+# from the data via generate_fold_defs() so newly ingested years (2026+) are
+# always covered.
 FOLD_DEFS = [
     (2012, 2013),
+    (2013, 2014),
     (2014, 2015),
+    (2015, 2016),
     (2016, 2017),
+    (2017, 2018),
     (2018, 2019),
+    (2019, 2020),
     (2020, 2021),
+    (2021, 2022),
     (2022, 2023),
+    (2023, 2024),
     (2024, 2025),
 ]
 
@@ -36,16 +48,23 @@ EMBARGO_DAYS = 5  # trading days between train and test
 def generate_fold_defs(
     data_end_year: int,
     first_test_year: int = FIRST_TEST_YEAR,
+    stride: int = DEFAULT_WALK_FORWARD_STRIDE,
 ) -> list[tuple[int, int]]:
-    """Build (train_end_year, test_year) pairs covering every odd year from
-    first_test_year up to data_end_year. Stride-2 preserves the original
-    expanding-window cadence: test 2013, 2015, … and train always ends the
-    year before the test year."""
+    """Build (train_end_year, test_year) pairs covering years from
+    first_test_year up to data_end_year.
+
+    stride=1 (default) produces consecutive-year folds so every historical
+    year gets direct OOS evaluation. stride=2 reproduces the original
+    every-other-year scheme for back-compat. Train always ends the year
+    before the test year.
+    """
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}")
     pairs: list[tuple[int, int]] = []
     test_year = first_test_year
     while test_year <= data_end_year:
         pairs.append((test_year - 1, test_year))
-        test_year += 2
+        test_year += stride
     return pairs
 
 LABEL_MAP = {"DOWN": 0, "FLAT": 1, "UP": 2}
@@ -73,6 +92,7 @@ def walk_forward_splits(
     labels: pd.Series,
     embargo_days: int = EMBARGO_DAYS,
     fold_defs: list[tuple[int, int]] | None = None,
+    stride: int = DEFAULT_WALK_FORWARD_STRIDE,
 ) -> list[dict]:
     """Generate purged walk-forward CV splits.
 
@@ -82,6 +102,9 @@ def walk_forward_splits(
         embargo_days: Trading days to skip between train and test.
         fold_defs: Explicit (train_end_year, test_year) list. When None,
             derived from the data so 2026+ data extends folds automatically.
+        stride: Year step between consecutive test folds when fold_defs is
+            auto-derived. Default 1 (every year OOS); pass 2 for the legacy
+            every-other-year scheme.
 
     Returns:
         List of fold dicts, each with:
@@ -100,7 +123,7 @@ def walk_forward_splits(
             data_end_year = int(years_with_dec.max())
         else:
             data_end_year = int(ts.dt.year.max())
-        fold_defs = generate_fold_defs(data_end_year=data_end_year)
+        fold_defs = generate_fold_defs(data_end_year=data_end_year, stride=stride)
 
     folds = []
     for train_end_year, test_year in fold_defs:
@@ -177,6 +200,7 @@ def run_walk_forward(
     save_dir: str | None = None,
     signal_threshold: float = 0.3,
     cost_bps: float = 10,
+    stride: int = DEFAULT_WALK_FORWARD_STRIDE,
 ) -> dict:
     """Run full walk-forward CV: train each fold, backtest, collect metrics.
 
@@ -188,6 +212,8 @@ def run_walk_forward(
         save_dir: Directory to save models and results (optional).
         signal_threshold: Entry/exit threshold for backtester.
         cost_bps: Round-trip cost in basis points.
+        stride: Year step between consecutive test folds (default 1 for
+            every-year OOS coverage; pass 2 for legacy stride-2 scheme).
 
     Returns:
         Dict with:
@@ -196,7 +222,7 @@ def run_walk_forward(
             fold_predictions: list of signal score arrays
     """
     prices = prices.reset_index(drop=True)
-    folds = walk_forward_splits(features_df, labels)
+    folds = walk_forward_splits(features_df, labels, stride=stride)
     ts = pd.to_datetime(features_df["timestamp"])
 
     fold_metrics = []
@@ -258,6 +284,7 @@ def run_walk_forward_exec_engine(
     config: dict,
     params: dict | None = None,
     save_dir: str | None = None,
+    stride: int = DEFAULT_WALK_FORWARD_STRIDE,
 ) -> dict:
     """Walk-forward CV using the real ExecutionEngine (stops, cooldown, sizing).
 
@@ -274,10 +301,12 @@ def run_walk_forward_exec_engine(
         config: Full trading config dict — used by ExecutionEngine.
         params: LightGBM parameters (optional).
         save_dir: Directory to save models + metrics (optional).
+        stride: Year step between consecutive test folds (default 1 for
+            every-year OOS coverage).
     """
     ohlc_df = ohlc_df.reset_index(drop=True)
     atr = atr.reset_index(drop=True)
-    folds = walk_forward_splits(features_df, labels)
+    folds = walk_forward_splits(features_df, labels, stride=stride)
     ts = pd.to_datetime(features_df["timestamp"])
     valid_labels = labels.notna()
 

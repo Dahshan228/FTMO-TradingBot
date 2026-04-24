@@ -73,6 +73,36 @@ class TestPositionPersistence:
         loaded = mgr.load_position()
         assert loaded is None
 
+    def test_qty_round_trips(self):
+        # qty drives reconcile_startup's MTM-insensitive path; must survive
+        # save/load cleanly.
+        db = _make_db()
+        mgr = StateManager(db)
+        pos = _make_position()
+        pos.qty = 17
+        mgr.save_position(pos)
+        loaded = mgr.load_position()
+        assert loaded is not None
+        assert loaded.qty == 17
+
+    def test_qty_defaults_to_zero_for_legacy_rows(self):
+        # Legacy rows written before the qty field was added have no "qty"
+        # key — load must default to 0 so reconcile falls back to the equity
+        # formula instead of crashing.
+        import json
+        db = _make_db()
+        mgr = StateManager(db)
+        pos = _make_position()
+        mgr.save_position(pos)
+        # Strip qty from the persisted JSON to simulate a legacy row.
+        raw = db.get_state("open_position")
+        data = json.loads(raw)
+        data.pop("qty", None)
+        db.set_state("open_position", json.dumps(data))
+        loaded = mgr.load_position()
+        assert loaded is not None
+        assert loaded.qty == 0
+
 
 class TestRiskStatePersistence:
     def test_save_and_load_risk_state(self):

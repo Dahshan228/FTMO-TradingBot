@@ -30,13 +30,19 @@ def _make_stop_state(side: str, entry_price: float) -> StopState:
     )
 
 
-def _make_saved_pos(side: str = "long", entry_price: float = 470.0, size: float = 0.08) -> Position:
+def _make_saved_pos(
+    side: str = "long",
+    entry_price: float = 470.0,
+    size: float = 0.08,
+    qty: int = 0,
+) -> Position:
     return Position(
         side=side,
         entry_price=entry_price,
         entry_bar=0,
         entry_time=datetime(2026, 4, 16, 10, 30, tzinfo=ZoneInfo("US/Eastern")),
         size=size,
+        qty=qty,
         stop_state=_make_stop_state(side, entry_price),
     )
 
@@ -141,6 +147,49 @@ class TestReconcileStartup:
             saved_pos=_make_saved_pos(side="long", entry_price=470.0, size=0.08),
             broker_pos=_make_broker_pos(side="long", qty=10, avg_entry_price=470.0),
             sizing_equity=None,
+        )
+        assert status == "ok"
+
+    def test_saved_qty_path_insensitive_to_equity_drift(self):
+        # With Position.qty persisted, reconciliation compares directly to the
+        # stored count and does not drift with MTM-changed equity. Previously,
+        # size × current_equity / entry_price could false-halt on a large
+        # unrealized move; the direct qty comparison is the intended fix.
+        saved = _make_saved_pos(
+            side="long", entry_price=470.0, size=0.08, qty=17,
+        )
+        broker = _make_broker_pos(side="long", qty=17, avg_entry_price=470.0)
+        # Equity up 25% from entry — equity-formula path would expect ~21
+        # shares and false-halt. Direct-qty path stays green.
+        status, _ = reconcile_startup(
+            saved_pos=saved, broker_pos=broker, sizing_equity=125_000.0,
+        )
+        assert status == "ok"
+
+    def test_saved_qty_path_detects_real_qty_drift(self):
+        # Direct-qty path should still catch actual mismatch (e.g. manual
+        # broker-side adjustment).
+        saved = _make_saved_pos(
+            side="long", entry_price=470.0, size=0.08, qty=17,
+        )
+        broker = _make_broker_pos(side="long", qty=10, avg_entry_price=470.0)
+        status, msg = reconcile_startup(
+            saved_pos=saved, broker_pos=broker, sizing_equity=100_000.0,
+        )
+        assert status == "halt"
+        assert "Qty mismatch" in msg
+        assert "Position.qty" in msg
+
+    def test_legacy_zero_qty_falls_back_to_equity_formula(self):
+        # Legacy saved positions (pre-qty-field) must still reconcile via the
+        # equity formula so rolling out the change doesn't brick existing DB
+        # state on upgrade.
+        saved = _make_saved_pos(
+            side="long", entry_price=470.0, size=0.08, qty=0,
+        )
+        broker = _make_broker_pos(side="long", qty=17, avg_entry_price=470.0)
+        status, _ = reconcile_startup(
+            saved_pos=saved, broker_pos=broker, sizing_equity=100_000.0,
         )
         assert status == "ok"
 

@@ -38,6 +38,7 @@ class StateManager:
             "entry_bar": position.entry_bar,
             "entry_time": position.entry_time.isoformat(),
             "size": position.size,
+            "qty": position.qty,
             "stop_state": {
                 "side": position.stop_state.side,
                 "entry_price": position.stop_state.entry_price,
@@ -90,6 +91,7 @@ class StateManager:
             entry_bar=data["entry_bar"],
             entry_time=datetime.fromisoformat(data["entry_time"]),
             size=data["size"],
+            qty=int(data.get("qty", 0)),
             stop_state=stop_state,
         )
 

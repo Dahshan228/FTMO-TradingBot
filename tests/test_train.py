@@ -118,10 +118,19 @@ class TestWalkForwardSplits:
         )
         return df, labels
 
-    def test_returns_7_folds(self):
-        """Should generate exactly 7 folds."""
+    def test_default_stride_one_covers_every_year(self):
+        """stride=1 default produces a fold for every year 2013..2025
+        (13 folds for 2006..2025 data), so every historical year is OOS."""
         df, labels = self._make_features()
         folds = walk_forward_splits(df, labels)
+        assert len(folds) == 13
+        test_years = [f["test_year"] for f in folds]
+        assert test_years == list(range(2013, 2026))
+
+    def test_stride_two_preserves_legacy_count(self):
+        """Legacy callers can opt into the stride=2 every-other-year scheme."""
+        df, labels = self._make_features()
+        folds = walk_forward_splits(df, labels, stride=2)
         assert len(folds) == 7
 
     def test_embargo_gap(self):
@@ -159,13 +168,15 @@ class TestWalkForwardSplits:
             assert len(fold["X_test"]) == len(fold["y_test"])
 
     def test_extends_dynamically_when_data_spans_new_years(self):
-        """Adding 2027 data (full December) should add an 8th fold."""
+        """Adding 2027 data (full December) should add new folds for 2026
+        and 2027 under the stride=1 default."""
         df, labels = self._make_features(start="2006-01-03", end="2027-12-31")
         folds = walk_forward_splits(df, labels)
-        # Original 7 folds plus new (2026, 2027) pair.
-        assert len(folds) == 8
+        # stride=1: 2013..2027 inclusive = 15 folds.
+        assert len(folds) == 15
         assert folds[-1]["test_year"] == 2027
         assert folds[-1]["train_end_year"] == 2026
+        assert folds[-2]["test_year"] == 2026
 
     def test_partial_current_year_excluded(self):
         """A partial year without December data must not become a test fold."""
@@ -183,20 +194,38 @@ class TestWalkForwardSplits:
 
 
 class TestGenerateFoldDefs:
-    def test_produces_7_folds_through_2025(self):
+    def test_default_stride_one_covers_every_year_through_2025(self):
+        # stride=1 (default) produces consecutive-year folds so every historical
+        # year gets direct OOS evaluation. The prior stride=2 scheme left
+        # even years only in training sets.
         assert generate_fold_defs(data_end_year=2025) == [
-            (2012, 2013), (2014, 2015), (2016, 2017), (2018, 2019),
-            (2020, 2021), (2022, 2023), (2024, 2025),
+            (2012, 2013), (2013, 2014), (2014, 2015), (2015, 2016),
+            (2016, 2017), (2017, 2018), (2018, 2019), (2019, 2020),
+            (2020, 2021), (2021, 2022), (2022, 2023), (2023, 2024),
+            (2024, 2025),
         ]
 
     def test_extends_to_2027(self):
         defs = generate_fold_defs(data_end_year=2027)
+        # Both 2026 and 2027 must be present under stride=1.
+        assert (2025, 2026) in defs
         assert (2026, 2027) in defs
 
-    def test_caps_at_last_complete_odd_year(self):
-        # 2026 is even; last odd year ≤ 2026 is 2025.
+    def test_caps_at_data_end_year(self):
         defs = generate_fold_defs(data_end_year=2026)
-        assert defs[-1] == (2024, 2025)
+        assert defs[-1] == (2025, 2026)
+
+    def test_stride_two_preserves_legacy_scheme(self):
+        # Back-compat: stride=2 reproduces the original every-other-year folds
+        # so anyone wanting to reproduce prior training runs can opt in.
+        assert generate_fold_defs(data_end_year=2025, stride=2) == [
+            (2012, 2013), (2014, 2015), (2016, 2017), (2018, 2019),
+            (2020, 2021), (2022, 2023), (2024, 2025),
+        ]
+
+    def test_rejects_stride_zero(self):
+        with pytest.raises(ValueError):
+            generate_fold_defs(data_end_year=2025, stride=0)
 
 
 class TestTrainFold:

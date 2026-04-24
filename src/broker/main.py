@@ -90,19 +90,33 @@ def reconcile_startup(
             f"engine={saved_pos.side}. Halting startup — reconcile manually."
         )
 
-    # saved_pos.size is equity fraction. Convert to share count via
-    # notional = size * equity / entry_price, then compare to broker qty.
-    if sizing_equity is not None and saved_pos.entry_price > 0:
+    # Preferred path: saved_pos.qty is the exact share count at entry (minus
+    # any filled partial closes), updated in lockstep with the broker. It is
+    # stable across restarts regardless of MTM, so compare it directly.
+    # Legacy DB rows without qty (or engine-only/backtest positions) fall back
+    # to the equity-derived formula — which is MTM-sensitive and only
+    # approximate, but preserves backwards compat.
+    if saved_pos.qty > 0:
+        expected_qty = saved_pos.qty
+        mismatch_detail = (
+            f"engine expected qty={expected_qty} (from saved Position.qty)"
+        )
+    elif sizing_equity is not None and saved_pos.entry_price > 0:
         expected_qty = int(saved_pos.size * sizing_equity / saved_pos.entry_price)
+        mismatch_detail = (
+            f"engine expected ≈{expected_qty} (size={saved_pos.size}, "
+            f"entry={saved_pos.entry_price}, derived from current equity — "
+            f"MTM-sensitive)"
+        )
     else:
         expected_qty = None
+        mismatch_detail = ""
 
     if expected_qty is not None and abs(broker_pos.qty - expected_qty) > qty_tolerance:
         return "halt", (
-            f"Qty mismatch: broker={broker_pos.qty}, engine expected "
-            f"≈{expected_qty} (size={saved_pos.size}, entry={saved_pos.entry_price}). "
-            "Likely partial fill or manual adjustment — halting so Kelly sizing "
-            "is not applied to an unknown position."
+            f"Qty mismatch: broker={broker_pos.qty}, {mismatch_detail}. "
+            "Likely partial fill or manual adjustment — halting so Kelly "
+            "sizing is not applied to an unknown position."
         )
 
     if saved_pos.entry_price > 0:
@@ -185,6 +199,20 @@ def main() -> None:
     )
 
     notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))
+
+    # Fail-closed surface: when news gating is enabled but the calendar did
+    # not parse, all entries will be blocked with reason "calendar_unavailable"
+    # until an operator refreshes. Surface this prominently at startup so it
+    # doesn't look like a silent no-trade day.
+    if news_cfg.get("enabled", False) and not news_gate.is_loaded:
+        msg = (
+            f"News gating is enabled but calendar failed to load "
+            f"({news_gate.load_error}). Entries will be BLOCKED until "
+            f"refreshed — run the dashboard refresh_calendar command or "
+            f"`python -m src.broker.update_calendar`."
+        )
+        logger.error(msg)
+        notifier.send_error(msg, context="news_gate_startup")
 
     state_manager = StateManager(db)
     metrics = TradeMetrics(db)

@@ -174,7 +174,10 @@ def main():
     # 4. Run walk-forward using the real ExecutionEngine so the promotion gate
     #    reflects live stops / cooldown / sizing, not the simplified signal
     #    backtester.
-    logger.info("Running walk-forward CV (execution engine)...")
+    wf_stride = int(config.get("model", {}).get("walk_forward_stride", 1))
+    logger.info(
+        f"Running walk-forward CV (execution engine, stride={wf_stride})..."
+    )
     result = run_walk_forward_exec_engine(
         features_df=features_df,
         labels=labels,
@@ -183,12 +186,13 @@ def main():
         config=backtest_config,
         params=params,
         save_dir=save_dir,
+        stride=wf_stride,
     )
 
     # 5. SHAP audit
     logger.info("Running SHAP stability audit...")
     feature_cols = [c for c in features_df.columns if c != "timestamp"]
-    folds = walk_forward_splits(features_df, labels)
+    folds = walk_forward_splits(features_df, labels, stride=wf_stride)
     per_fold_shap = []
     for i, (model, fold) in enumerate(zip(result["fold_models"], folds)):
         X_test = fold["X_test"][feature_cols]

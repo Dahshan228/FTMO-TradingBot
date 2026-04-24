@@ -44,6 +44,14 @@ class Position:
     entry_time: datetime
     size: float
     stop_state: StopState
+    # Actual share count held — set by the live loop's fill adjuster and
+    # decremented on partial closes. Stable across restarts so startup
+    # reconciliation can compare broker qty directly instead of reconstructing
+    # via ``size × current_equity / entry_price`` (which drifts with MTM).
+    # Default 0 preserves backwards compat with legacy DB rows / tests that
+    # don't populate it; reconcile_startup falls back to the equity formula
+    # when qty is 0.
+    qty: int = 0
 
 
 @dataclass
@@ -64,6 +72,10 @@ class TradeProposal:
     close_equity_frac: float = 0.0    # absolute fraction of equity closed
     partial_fraction: float = 0.0     # fraction of current position closed (partial only)
     new_stop_state: Optional[StopState] = None  # updated stop state (partial close only)
+    # Actual share count closed by this proposal — set by live loop before
+    # commit so engine decrements Position.qty in lockstep with the broker.
+    # 0 means "derive from partial_fraction" (engine-only path / backtest).
+    close_qty: int = 0
 
 
 class ExecutionEngine:
@@ -225,33 +237,37 @@ class ExecutionEngine:
         pos = self.position
         assert pos is not None
 
-        # 1. Signal reversal — threshold flip (not sign flip) to avoid noise churn
-        if pos.side == "long" and signal < -self._signal_threshold:
-            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
-        if pos.side == "short" and signal > self._signal_threshold:
-            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
-
-        # 2. Stop checks on a trial copy of stop_state — check_stops mutates.
+        # 1. Stop checks (intrabar high/low triggers) take priority over signal
+        #    reversal so SL/TP/trailing firing within the bar exits at the stop
+        #    price, not the bar close. Reversing this order would let a same-bar
+        #    signal flip mask a real stop hit and distort realized risk.
         trial_state = copy.copy(pos.stop_state)
         result = check_stops(
             trial_state, bar_idx, high, low, close,
             daily_bar_mode=self._daily_bar_mode,
         )
 
-        if result is None:
-            # Apply benign bookkeeping (trailing tracker etc.) — no exit fires,
-            # so this is not reversed on broker failure.
-            pos.stop_state = trial_state
-            return None
-
-        if result.reason == "partial_profit":
-            prop = self._make_partial_close_proposal(
-                bar_idx, timestamp, result.exit_price, result.close_fraction
+        if result is not None:
+            if result.reason == "partial_profit":
+                prop = self._make_partial_close_proposal(
+                    bar_idx, timestamp, result.exit_price, result.close_fraction
+                )
+                prop.new_stop_state = trial_state
+                return prop
+            return self._make_full_close_proposal(
+                bar_idx, timestamp, result.exit_price, result.reason
             )
-            prop.new_stop_state = trial_state
-            return prop
 
-        return self._make_full_close_proposal(bar_idx, timestamp, result.exit_price, result.reason)
+        # No stop fired — benign bookkeeping (trailing tracker etc.) sticks.
+        pos.stop_state = trial_state
+
+        # 2. Signal reversal — threshold flip (not sign flip) to avoid noise churn.
+        if pos.side == "long" and signal < -self._signal_threshold:
+            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
+        if pos.side == "short" and signal > self._signal_threshold:
+            return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
+
+        return None
 
     def _decide_entry(
         self,
@@ -436,6 +452,14 @@ class ExecutionEngine:
             if p.new_stop_state is not None:
                 pos.stop_state = p.new_stop_state
             pos.size -= p.close_equity_frac
+            # Mirror the broker's share-count decrement. Prefer the
+            # authoritative close_qty set by the live loop (exact fill count);
+            # otherwise derive from partial_fraction using the same rounding
+            # the live loop uses (int(fraction * qty)), so backtest and live
+            # stay in sync.
+            if pos.qty > 0:
+                closed = p.close_qty if p.close_qty > 0 else int(p.partial_fraction * pos.qty)
+                pos.qty = max(0, pos.qty - closed)
 
     # ------------------------------------------------------------------
     # Back-compat helper used by the live loop's force-close path.

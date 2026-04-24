@@ -230,6 +230,27 @@ class TestExits:
         buy_actions = [a for a in actions if a.action == "buy"]
         assert buy_actions == []
 
+    def test_stop_wins_over_signal_reversal_on_same_bar(self):
+        """When SL is hit intrabar AND signal reverses on the same bar, the
+        stop must win — exit at the stop price, not the bar close. Otherwise
+        backtest risk accounting drifts from live reality."""
+        engine = _make_engine()
+        t0 = datetime(2024, 1, 2, 9, 30)
+
+        # Enter long at 100. ATR=2, SL_mult=1.5 → stop at 97.
+        engine.on_bar(0, t0, 100.0, 101.0, 99.0, 100.0, 0.6, 2.0)
+        assert engine.position is not None
+
+        # Bar gaps down through stop (low=96) AND signal has reversed below
+        # -signal_threshold. Stop must fire at 97, not close at 96.5.
+        t1 = t0 + timedelta(minutes=15)
+        actions = engine.on_bar(1, t1, 97.0, 98.0, 96.0, 96.5, -0.5, 2.0)
+        close_actions = [a for a in actions if a.action == "close"]
+        assert len(close_actions) == 1
+        assert close_actions[0].reason == "stop_loss"
+        assert close_actions[0].price == 97.0
+        assert engine.position is None
+
 
 # ===========================================================================
 # TestTradeLog
@@ -243,9 +264,11 @@ class TestTradeLog:
         # Enter long at 100
         engine.on_bar(0, t0, 100.0, 101.0, 99.0, 100.0, 0.6, 2.0)
 
-        # Close via reversal at bar 1 (price 102)
+        # Close via reversal at bar 1. Bar range stays inside the SL/TP/trailing
+        # envelope (gain < 2×trailing_stop_pct so trailing never activates; low
+        # well above SL=97) so the exit fires cleanly on signal reversal.
         t1 = t0 + timedelta(minutes=15)
-        engine.on_bar(1, t1, 102.0, 103.0, 101.0, 102.0, -0.5, 2.0)
+        engine.on_bar(1, t1, 100.0, 100.5, 99.5, 100.2, -0.5, 2.0)
 
         assert len(engine.trade_log) == 1
         log = engine.trade_log[0]
