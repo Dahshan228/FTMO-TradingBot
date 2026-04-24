@@ -332,6 +332,120 @@ def _render_drift_card(db: Database) -> None:
                f"{Path(baseline.get('model_path', '?')).name}")
 
 
+def _render_confirmation_flow(bus: ControlBus) -> None:
+    """Shared confirmation prompt for destructive commands (kill/shutdown).
+
+    Reads ``st.session_state.confirm_action`` set by either Basic or Advanced
+    view and renders an inline 'Type YES' input. Used by both views so the
+    safety prompt is identical regardless of where the operator clicked
+    KILL SWITCH from.
+    """
+    if "confirm_action" not in st.session_state:
+        st.session_state.confirm_action = None
+
+    confirming = st.session_state.confirm_action
+    if confirming not in ("kill_switch", "shutdown"):
+        return
+
+    with st.container(border=True):
+        st.warning(f"Type **YES** to confirm `{confirming}` (or click Cancel).")
+        cc1, cc2 = st.columns([3, 1])
+        with cc1:
+            typed = st.text_input("Confirm", key=f"confirm_input_{confirming}",
+                                  label_visibility="collapsed")
+        with cc2:
+            cancelled = st.button("Cancel", key="confirm_cancel",
+                                  use_container_width=True)
+        if typed == "YES":
+            cid = bus.submit(confirming, created_by="dashboard")
+            st.success(f"Submitted {confirming} (#{cid})")
+            st.session_state.confirm_action = None
+        elif cancelled:
+            st.session_state.confirm_action = None
+
+
+def _render_bot_process_card(jm: JobManager, *, is_live_mode: bool) -> None:
+    """Bot supervisor controls — Start / Stop / Restart with status header."""
+    sup = jm.supervisor_status()
+    st.subheader("Bot Process")
+    st.caption(
+        f"Supervisor: **{'RUNNING' if sup['running'] else 'STOPPED'}** · "
+        f"PID {sup['pid'] or '—'} · restarts {sup['restart_count']}"
+    )
+    if st.button("Start", use_container_width=True,
+                 disabled=sup["running"], key="bot_start"):
+        try:
+            jm.start_supervisor(live=is_live_mode)
+            st.success("Supervisor started"); st.rerun()
+        except Exception as exc:
+            st.error(f"Start failed: {exc}")
+    if st.button("Stop", use_container_width=True,
+                 disabled=not sup["running"], key="bot_stop"):
+        try:
+            jm.stop_supervisor()
+            st.success("Stop requested"); st.rerun()
+        except Exception as exc:
+            st.error(f"Stop failed: {exc}")
+    if st.button("Restart", use_container_width=True, key="bot_restart"):
+        try:
+            jm.restart_supervisor(live=is_live_mode)
+            st.success("Restart requested"); st.rerun()
+        except Exception as exc:
+            st.error(f"Restart failed: {exc}")
+
+
+def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:
+    """Trading-side controls — Pause / Resume / Close Position."""
+    st.subheader("Trading")
+    st.caption("Pause/resume the loop's entry decisions, or flatten now.")
+    if st.button("Pause", use_container_width=True, key="trade_pause"):
+        cid = bus.submit("pause"); st.success(f"Pause submitted (#{cid})")
+    if st.button("Resume", use_container_width=True, key="trade_resume"):
+        cid = bus.submit("resume"); st.success(f"Resume submitted (#{cid})")
+    if st.button("Close Position", use_container_width=True,
+                 disabled=not has_position, key="trade_close"):
+        cid = bus.submit("close_position"); st.success(f"Close submitted (#{cid})")
+
+
+def _render_danger_card() -> None:
+    """Kill switch + shutdown — both gated through the confirmation flow."""
+    st.subheader("Danger Zone")
+    st.caption("Both require typing **YES** to confirm.")
+    if st.button("KILL SWITCH", type="primary",
+                 use_container_width=True, key="danger_kill"):
+        st.session_state.confirm_action = "kill_switch"; st.rerun()
+    if st.button("Shutdown Loop", use_container_width=True,
+                 key="danger_shutdown"):
+        st.session_state.confirm_action = "shutdown"; st.rerun()
+
+
+def _render_basic_actions(
+    db: Database,
+    bus: ControlBus,
+    jm: JobManager,
+    *,
+    has_position: bool,
+    is_live_mode: bool,
+) -> None:
+    """Three-card row for Basic view: Bot · Trading · Danger.
+
+    Excludes Ops (Reload Model / Refresh Calendar / Reconcile) and
+    Maintenance Jobs (Retrain / Baseline) — those are only surfaced in
+    Advanced view since they're rarely needed during normal operation.
+    """
+    _render_confirmation_flow(bus)
+    g1, g2, g3 = st.columns(3)
+    with g1:
+        with st.container(border=True):
+            _render_bot_process_card(jm, is_live_mode=is_live_mode)
+    with g2:
+        with st.container(border=True):
+            _render_trading_card(bus, has_position=has_position)
+    with g3:
+        with st.container(border=True):
+            _render_danger_card()
+
+
 def _render_action_panel(
     db: Database,
     bus: ControlBus,
@@ -346,72 +460,17 @@ def _render_action_panel(
     refreshes), Danger (kill/shutdown), Maintenance Jobs (long-running).
     Confirmation flow for kill/shutdown is preserved.
     """
-    if "confirm_action" not in st.session_state:
-        st.session_state.confirm_action = None
+    _render_confirmation_flow(bus)
 
-    confirming = st.session_state.confirm_action
-    if confirming in ("kill_switch", "shutdown"):
-        with st.container(border=True):
-            st.warning(f"Type **YES** to confirm `{confirming}` (or click Cancel).")
-            cc1, cc2 = st.columns([3, 1])
-            with cc1:
-                typed = st.text_input("Confirm", key=f"confirm_input_{confirming}",
-                                      label_visibility="collapsed")
-            with cc2:
-                cancelled = st.button("Cancel", key="confirm_cancel",
-                                      use_container_width=True)
-            if typed == "YES":
-                cid = bus.submit(confirming, created_by="dashboard")
-                st.success(f"Submitted {confirming} (#{cid})")
-                st.session_state.confirm_action = None
-            elif cancelled:
-                st.session_state.confirm_action = None
-
-    sup = jm.supervisor_status()
-
-    # Row 1 — four action groups side by side.
+    # Row 1 — four action groups side by side. Cards reused from Basic view
+    # so button keys + behavior stay identical.
     g1, g2, g3, g4 = st.columns(4)
-
     with g1:
         with st.container(border=True):
-            st.subheader("Bot Process")
-            st.caption(
-                f"Supervisor: **{'RUNNING' if sup['running'] else 'STOPPED'}** · "
-                f"PID {sup['pid'] or '—'} · restarts {sup['restart_count']}"
-            )
-            if st.button("Start", use_container_width=True,
-                         disabled=sup["running"], key="bot_start"):
-                try:
-                    jm.start_supervisor(live=is_live_mode)
-                    st.success("Supervisor started"); st.rerun()
-                except Exception as exc:
-                    st.error(f"Start failed: {exc}")
-            if st.button("Stop", use_container_width=True,
-                         disabled=not sup["running"], key="bot_stop"):
-                try:
-                    jm.stop_supervisor()
-                    st.success("Stop requested"); st.rerun()
-                except Exception as exc:
-                    st.error(f"Stop failed: {exc}")
-            if st.button("Restart", use_container_width=True, key="bot_restart"):
-                try:
-                    jm.restart_supervisor(live=is_live_mode)
-                    st.success("Restart requested"); st.rerun()
-                except Exception as exc:
-                    st.error(f"Restart failed: {exc}")
-
+            _render_bot_process_card(jm, is_live_mode=is_live_mode)
     with g2:
         with st.container(border=True):
-            st.subheader("Trading")
-            st.caption("Pause/resume the loop's entry decisions, or flatten now.")
-            if st.button("Pause", use_container_width=True, key="trade_pause"):
-                cid = bus.submit("pause"); st.success(f"Pause submitted (#{cid})")
-            if st.button("Resume", use_container_width=True, key="trade_resume"):
-                cid = bus.submit("resume"); st.success(f"Resume submitted (#{cid})")
-            if st.button("Close Position", use_container_width=True,
-                         disabled=not has_position, key="trade_close"):
-                cid = bus.submit("close_position"); st.success(f"Close submitted (#{cid})")
-
+            _render_trading_card(bus, has_position=has_position)
     with g3:
         with st.container(border=True):
             st.subheader("Ops")
@@ -422,17 +481,9 @@ def _render_action_panel(
                 cid = bus.submit("refresh_calendar"); st.success(f"Refresh submitted (#{cid})")
             if st.button("Reconcile", use_container_width=True, key="ops_reconcile"):
                 cid = bus.submit("reconcile"); st.success(f"Reconcile submitted (#{cid})")
-
     with g4:
         with st.container(border=True):
-            st.subheader("Danger Zone")
-            st.caption("Both require typing **YES** to confirm.")
-            if st.button("KILL SWITCH", type="primary",
-                         use_container_width=True, key="danger_kill"):
-                st.session_state.confirm_action = "kill_switch"; st.rerun()
-            if st.button("Shutdown Loop", use_container_width=True,
-                         key="danger_shutdown"):
-                st.session_state.confirm_action = "shutdown"; st.rerun()
+            _render_danger_card()
 
     # Row 2 — maintenance jobs (separate; long-running, full width).
     with st.container(border=True):
@@ -571,6 +622,94 @@ def _render_log_tail(log_path: str, n: int = LOG_TAIL_LINES) -> None:
     st.code("".join(lines), language="log")
 
 
+def _render_basic_view(
+    db: Database,
+    bus: ControlBus,
+    jm: JobManager,
+    config: dict,
+    *,
+    status: dict,
+    pos: dict | None,
+    is_live_mode: bool,
+    starting_equity: float,
+) -> None:
+    """Minimal day-to-day operator view: status, money, position, controls.
+
+    No drift, no slippage, no autonomy panel, no ops/maintenance buttons,
+    no log tail. Operator can: see if the bot is alive and making money,
+    see the open position, start/stop/restart the bot, pause/close
+    trading, hit the kill switch.
+    """
+    _render_header(config, status)
+    _render_hero_kpis(db, starting_equity=starting_equity)
+    _render_equity_curve(db, starting_equity=starting_equity)
+
+    with st.container(border=True):
+        _render_position_card(db)
+
+    st.markdown("###")
+    _render_basic_actions(db, bus, jm,
+                         has_position=pos is not None,
+                         is_live_mode=is_live_mode)
+
+
+def _render_advanced_view(
+    db: Database,
+    bus: ControlBus,
+    jm: JobManager,
+    config: dict,
+    *,
+    status: dict,
+    autonomy: dict,
+    env: dict,
+    pos: dict | None,
+    is_live_mode: bool,
+    starting_equity: float,
+    log_path: str,
+) -> None:
+    """Full diagnostic view: everything from Basic plus health strip,
+    drift card, ops + maintenance buttons, signal/slippage charts, all
+    reference tables, and the live log tail."""
+    _render_header(config, status)
+    _render_hero_kpis(db, starting_equity=starting_equity)
+    _render_health_strip(status, autonomy, env)
+    _render_equity_curve(db, starting_equity=starting_equity)
+
+    pcol, dcol = st.columns(2)
+    with pcol:
+        with st.container(border=True):
+            _render_position_card(db)
+    with dcol:
+        with st.container(border=True):
+            _render_drift_card(db)
+
+    st.markdown("###")
+    _render_action_panel(db, bus, jm, has_position=pos is not None,
+                         is_live_mode=is_live_mode)
+
+    st.markdown("###")
+    sigcol, slipcol = st.columns(2)
+    with sigcol:
+        with st.container(border=True):
+            _render_signal_chart(db)
+    with slipcol:
+        with st.container(border=True):
+            _render_slippage_chart(db)
+
+    st.markdown("###")
+    st.markdown("##### Reference")
+    with st.expander("Recent Trades", expanded=False):
+        _render_recent_trades_table(db)
+    with st.expander("Order/Fill Events", expanded=False):
+        _render_orders_table(db)
+    with st.expander("Command Audit Log", expanded=False):
+        _render_commands_table(db)
+    with st.expander("Job History", expanded=False):
+        _render_jobs_table(jm)
+    with st.expander(f"Live Log Tail ({LOG_TAIL_LINES} lines)", expanded=False):
+        _render_log_tail(log_path)
+
+
 def main() -> None:
     args = _parse_args()
 
@@ -598,49 +737,29 @@ def main() -> None:
     pos = open_position_summary(db)
     is_live_mode = "paper" not in config["broker"].get("base_url", "")
 
-    # ─── Above the fold ─────────────────────────────────────────────────────
-    _render_header(config, status)
-    _render_hero_kpis(db, starting_equity=args.starting_equity)
-    _render_health_strip(status, autonomy, env)
+    # View selector — defaults to Basic. Persists across auto-refreshes
+    # via the radio's session_state key so the operator's choice sticks.
+    view = st.radio(
+        "View", ["Basic", "Advanced"],
+        horizontal=True,
+        key="dashboard_view",
+        label_visibility="collapsed",
+    )
 
-    _render_equity_curve(db, starting_equity=args.starting_equity)
-
-    pcol, dcol = st.columns(2)
-    with pcol:
-        with st.container(border=True):
-            _render_position_card(db)
-    with dcol:
-        with st.container(border=True):
-            _render_drift_card(db)
-
-    # ─── Action panel ───────────────────────────────────────────────────────
-    st.markdown("###")  # small spacer
-    _render_action_panel(db, bus, jm, has_position=pos is not None,
-                         is_live_mode=is_live_mode)
-
-    # ─── Charts ─────────────────────────────────────────────────────────────
-    st.markdown("###")
-    sigcol, slipcol = st.columns(2)
-    with sigcol:
-        with st.container(border=True):
-            _render_signal_chart(db)
-    with slipcol:
-        with st.container(border=True):
-            _render_slippage_chart(db)
-
-    # ─── Reference tables (collapsed) ──────────────────────────────────────
-    st.markdown("###")
-    st.markdown("##### Reference")
-    with st.expander("Recent Trades", expanded=False):
-        _render_recent_trades_table(db)
-    with st.expander("Order/Fill Events", expanded=False):
-        _render_orders_table(db)
-    with st.expander("Command Audit Log", expanded=False):
-        _render_commands_table(db)
-    with st.expander("Job History", expanded=False):
-        _render_jobs_table(jm)
-    with st.expander(f"Live Log Tail ({LOG_TAIL_LINES} lines)", expanded=False):
-        _render_log_tail(args.log_path)
+    if view == "Basic":
+        _render_basic_view(
+            db, bus, jm, config,
+            status=status, pos=pos, is_live_mode=is_live_mode,
+            starting_equity=args.starting_equity,
+        )
+    else:
+        _render_advanced_view(
+            db, bus, jm, config,
+            status=status, autonomy=autonomy, env=env, pos=pos,
+            is_live_mode=is_live_mode,
+            starting_equity=args.starting_equity,
+            log_path=args.log_path,
+        )
 
     # Auto-refresh — preserves scroll position via sessionStorage round-trip.
     st.markdown(
