@@ -16,7 +16,11 @@ MIN_PROFITABLE_FOLDS_RATIO = 5 / 7
 MIN_PROFITABLE_FOLDS_ABS = 5
 MIN_SHARPE = 0.4
 MAX_DRAWDOWN = 0.15
-MIN_EDGE = 1.0  # win_rate * payoff_ratio
+# Edge = win_rate * payoff_ratio. 1.0 only means nominal positive expectancy
+# before realized variance. A 20% cushion keeps us from promoting models that
+# only work in the training cost regime — any negative shock in real slippage
+# or spread pushes edge=1.0 models into the red immediately.
+MIN_EDGE = 1.2
 MIN_PROFIT_FACTOR = 1.2
 
 

@@ -60,7 +60,7 @@ def run_backtest(
     cost_bps: float = 10.0,
     slippage_bps: float = 2.0,
     daily_bar_mode: bool = False,
-    slippage_atr_scale: float = 0.0,
+    slippage_atr_scale: float = 1.0,
     slippage_atr_ref_pct: float = 0.01,
     slippage_max_multiplier: float = 5.0,
 ) -> BacktestResult:

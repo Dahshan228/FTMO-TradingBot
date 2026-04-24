@@ -69,6 +69,12 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     macd = MACD(spy["close"])
     features["macd_signal"] = macd.macd() - macd.macd_signal()
 
+    # Clamp infinities to NaN before returning. Division-by-zero in any rolling
+    # denominator (volume_change, rv_iv_spread, etc.) produces ±inf which
+    # dropna() does NOT catch — the model would then receive junk input and
+    # extrapolate wildly. Replacing with NaN lets callers' dropna filter them.
+    features = features.replace([np.inf, -np.inf], np.nan)
+
     features = features.reset_index().rename(columns={"index": "timestamp"})
     return features
 

@@ -184,6 +184,26 @@ def main() -> None:
         f"avg_win={stats['avg_win']:.4f}, avg_loss={stats['avg_loss']:.4f})"
     )
 
+    # Honor a tuned signal_threshold from the last training run. settings.yaml
+    # carries the default; the Optuna search may have found a better cutoff
+    # for the currently deployed model. File is written by run_training when
+    # --tune is used; missing file keeps the config default.
+    threshold_path = Path(
+        config.get("model", {}).get("signal_threshold_path",
+                                    "models/signal_threshold.json")
+    )
+    if threshold_path.exists():
+        try:
+            import json as _json
+            with open(threshold_path) as f:
+                tuned = _json.load(f)
+            if isinstance(tuned, dict) and "signal_threshold" in tuned:
+                tuned_val = float(tuned["signal_threshold"])
+                config.setdefault("model", {})["signal_threshold"] = tuned_val
+                logger.info(f"Loaded tuned signal_threshold: {tuned_val:.3f}")
+        except Exception as exc:
+            logger.warning(f"Could not parse {threshold_path}: {exc}")
+
     engine = ExecutionEngine(
         config,
         win_rate=stats["win_rate"],
@@ -213,6 +233,17 @@ def main() -> None:
         )
         logger.error(msg)
         notifier.send_error(msg, context="news_gate_startup")
+    elif news_cfg.get("enabled", False) and news_gate.is_stale():
+        # Loaded but has no events for the next two weeks — likely stale.
+        # Alert without halting since a genuinely quiet stretch is possible.
+        msg = (
+            "News calendar loaded but appears stale: no high-impact events "
+            f"within next {news_gate.STALE_HORIZON_DAYS} days. Refresh via "
+            "dashboard or `python -m src.broker.update_calendar` if you "
+            "expect upcoming CPI/FOMC/NFP prints."
+        )
+        logger.warning(msg)
+        notifier.send_error(msg, context="news_gate_stale")
 
     state_manager = StateManager(db)
     metrics = TradeMetrics(db)
@@ -266,6 +297,15 @@ def main() -> None:
     if last_trade_time is not None:
         engine._last_trade_time = last_trade_time
         logger.info(f"Restored last trade time: {last_trade_time}")
+
+    # Restore last_trade_bar so the bar-distance cooldown check remains
+    # honored after a restart. Without this, cooldown_bars resets to
+    # effectively-infinity post-reboot and only cooldown_minutes guards
+    # against rapid re-entry.
+    last_trade_bar = state_manager.load_last_trade_bar()
+    if last_trade_bar != -999999:
+        engine._last_trade_bar = last_trade_bar
+        logger.info(f"Restored last trade bar: {last_trade_bar}")
 
     if cb_times:
         engine._risk_manager._stop_loss_times = cb_times

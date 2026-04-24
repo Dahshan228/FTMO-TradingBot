@@ -255,13 +255,16 @@ class TestTrainFold:
 class TestSizingStats:
     """Trade-weighted aggregation of fold metrics to Kelly inputs."""
 
-    def test_returns_defaults_when_no_trades(self):
-        stats = aggregate_sizing_stats([{"num_trades": 0, "win_rate": 0.0,
-                                         "avg_win": 0.0, "avg_loss": 0.0}])
-        assert stats["num_trades"] == 0
-        assert stats["win_rate"] == 0.55
-        assert stats["avg_win"] == 0.02
-        assert stats["avg_loss"] == 0.015
+    def test_raises_when_no_trades(self):
+        """No trades in any fold must raise, not silently return hardcoded
+        defaults — otherwise a broken model gets Kelly-sized with fake stats.
+        """
+        import pytest as _pytest
+        from src.model.train import NoWalkForwardTradesError
+
+        with _pytest.raises(NoWalkForwardTradesError):
+            aggregate_sizing_stats([{"num_trades": 0, "win_rate": 0.0,
+                                     "avg_win": 0.0, "avg_loss": 0.0}])
 
     def test_trade_weighted_across_folds(self):
         folds = [

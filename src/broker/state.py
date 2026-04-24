@@ -138,6 +138,28 @@ class StateManager:
             logger.warning(f"Corrupt bar_count in DB: {raw}")
             return 0
 
+    def save_last_trade_bar(self, last_trade_bar: int) -> None:
+        """Persist the bar index of the last exit for cooldown continuity.
+
+        The engine's cooldown check compares bar distance. last_trade_time
+        already survives restart; without last_trade_bar, bars_elapsed resets
+        to a large value after reboot and a fresh entry can fire immediately
+        even though only minutes have passed since the last exit. The
+        minutes-based cooldown covers most cases but doesn't protect against
+        a clock-slew reboot where bar_count lags wall-clock time.
+        """
+        self._db.set_state("last_trade_bar", str(last_trade_bar))
+
+    def load_last_trade_bar(self) -> int:
+        raw = self._db.get_state("last_trade_bar")
+        if not raw:
+            return -999999  # matches ExecutionEngine's "never traded" sentinel
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning(f"Corrupt last_trade_bar in DB: {raw}")
+            return -999999
+
     def save_halt_flags(
         self,
         *,

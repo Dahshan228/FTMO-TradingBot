@@ -10,7 +10,7 @@ class TestPromotionGate:
         """Fold metrics that should pass the gate."""
         return [
             {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
-             "win_rate": 0.55, "payoff_ratio": 2.0, "profit_factor": 1.5,
+             "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
              "num_trades": 20, "test_year": 2013 + i * 2}
             for i in range(7)
         ]
@@ -56,11 +56,11 @@ class TestPromotionGate:
         assert result["criteria"]["drawdown_acceptable"] is False
 
     def test_fail_negative_edge(self):
-        """Win rate x payoff ratio <= 1.0 should fail."""
+        """Win rate x payoff ratio below MIN_EDGE (1.2) should fail."""
         metrics = self._passing_metrics()
         for m in metrics:
-            m["win_rate"] = 0.4
-            m["payoff_ratio"] = 1.0  # 0.4 * 1.0 = 0.4 < 1.0
+            m["win_rate"] = 0.55
+            m["payoff_ratio"] = 2.0  # 0.55 * 2.0 = 1.10 < 1.20 cushion
         result = run_promotion_gate(metrics, self._passing_shap())
         assert result["passed"] is False
         assert result["criteria"]["positive_edge"] is False
@@ -97,7 +97,7 @@ class TestPromotionGate:
         metrics = []
         for i in range(9):
             m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
-                 "win_rate": 0.55, "payoff_ratio": 2.0, "profit_factor": 1.5,
+                 "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
                  "num_trades": 20, "test_year": 2013 + i * 2}
             if i < 4:  # 4 unprofitable, 5 profitable → 5/9 = 55%
                 m["net_return"] = -0.01
@@ -112,7 +112,7 @@ class TestPromotionGate:
         metrics = []
         for i in range(9):
             m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
-                 "win_rate": 0.55, "payoff_ratio": 2.0, "profit_factor": 1.5,
+                 "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
                  "num_trades": 20, "test_year": 2013 + i * 2}
             if i < 2:
                 m["net_return"] = -0.01

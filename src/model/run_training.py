@@ -16,9 +16,11 @@ import pandas as pd
 
 from src.config import load_config
 from src.data.database import Database
+from src.data.fetcher import fetch_ex_dividend_dates
 from src.features.engine import compute_features
 from src.features.labels import generate_labels
 from src.model.train import (
+    NoWalkForwardTradesError,
     aggregate_sizing_stats,
     run_walk_forward,
     run_walk_forward_exec_engine,
@@ -118,8 +120,17 @@ def main():
     logger.info("Computing features...")
     features_df = compute_features(bars)
     spy_bars = bars["SPY"]
-    labels = generate_labels(spy_bars, lookahead=config["model"]["lookahead_bars"],
-                             flat_zone_bps=config["model"]["flat_zone_bps"])
+    # SPY ex-dividend days produce fake DOWN labels on raw (unadjusted) closes.
+    # Pull the ex-date list and let generate_labels null the tainted windows.
+    ex_div_dates = fetch_ex_dividend_dates("SPY")
+    if ex_div_dates:
+        logger.info(f"Excluding {len(ex_div_dates)} SPY ex-dividend dates from labels")
+    labels = generate_labels(
+        spy_bars,
+        lookahead=config["model"]["lookahead_bars"],
+        flat_zone_bps=config["model"]["flat_zone_bps"],
+        ex_dividend_dates=ex_div_dates,
+    )
     prices = spy_bars["close"].reset_index(drop=True)
 
     # OHLC view used by the execution-engine-based promotion backtest
@@ -158,7 +169,7 @@ def main():
     params = None
     if args.tune:
         logger.info(f"Tuning hyperparameters ({args.n_trials} trials)...")
-        params = tune_hyperparameters(
+        best = tune_hyperparameters(
             features_df=features_df,
             labels=labels,
             ohlc_df=ohlc_df,
@@ -166,10 +177,23 @@ def main():
             config=backtest_config,
             n_trials=args.n_trials,
         )
-        logger.info(f"Best params: {params}")
+        # signal_threshold is searched alongside LGB params — split it out so
+        # only LGB params go to the booster. Also mutate both config objects so
+        # the walk-forward uses the tuned threshold and live run_training save
+        # emits it into signal_threshold.json for main.py to load at startup.
+        signal_threshold = best.pop("signal_threshold", None)
+        params = best
+        if signal_threshold is not None:
+            backtest_config.setdefault("model", {})["signal_threshold"] = signal_threshold
+            config.setdefault("model", {})["signal_threshold"] = signal_threshold
+            logger.info(f"Tuned signal_threshold: {signal_threshold:.3f}")
+        logger.info(f"Best LGB params: {params}")
         Path(save_dir).mkdir(parents=True, exist_ok=True)
         with open(Path(save_dir) / "best_params.json", "w") as f:
             json.dump(params, f, indent=2)
+        if signal_threshold is not None:
+            with open(Path(save_dir) / "signal_threshold.json", "w") as f:
+                json.dump({"signal_threshold": float(signal_threshold)}, f, indent=2)
 
     # 4. Run walk-forward using the real ExecutionEngine so the promotion gate
     #    reflects live stops / cooldown / sizing, not the simplified signal
@@ -220,14 +244,21 @@ def main():
     save_promotion_result(gate, save_dir)
 
     # 6b. Sizing stats — aggregated win_rate/avg_win/avg_loss for live Kelly.
-    sizing_stats = aggregate_sizing_stats(result["fold_metrics"])
-    save_sizing_stats(sizing_stats, save_dir)
-    logger.info(
-        f"Sizing stats: win_rate={sizing_stats['win_rate']:.3f}, "
-        f"avg_win={sizing_stats['avg_win']:.4f}, "
-        f"avg_loss={sizing_stats['avg_loss']:.4f}, "
-        f"n={sizing_stats['num_trades']}"
-    )
+    # A failed aggregation means zero trades across all folds — force the gate
+    # to fail so we don't promote a model whose Kelly inputs are pure defaults.
+    try:
+        sizing_stats = aggregate_sizing_stats(result["fold_metrics"])
+        save_sizing_stats(sizing_stats, save_dir)
+        logger.info(
+            f"Sizing stats: win_rate={sizing_stats['win_rate']:.3f}, "
+            f"avg_win={sizing_stats['avg_win']:.4f}, "
+            f"avg_loss={sizing_stats['avg_loss']:.4f}, "
+            f"n={sizing_stats['num_trades']}"
+        )
+    except NoWalkForwardTradesError as exc:
+        logger.error(f"Sizing stats unavailable: {exc}")
+        gate["passed"] = False
+        gate["criteria"]["sizing_stats_available"] = False
 
     if gate["passed"]:
         logger.info("=== PROMOTION GATE: PASSED ===")

@@ -19,7 +19,11 @@ from src.broker.calendar_updater import CalendarUpdater
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
-from src.broker.market_calendar import effective_close, is_trading_day
+from src.broker.market_calendar import (
+    effective_close,
+    is_trading_day,
+    trading_days_between,
+)
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
 from src.broker.order_stream import OrderEvent, OrderEventStore, OrderStream
@@ -306,6 +310,15 @@ class LiveTradingLoop:
                 IntervalTrigger(seconds=5),
                 id="shutdown_check",
             )
+
+        # Periodic drift check between engine and broker. Runs every 30 min so
+        # partial-fill or manual-adjustment drift surfaces as an alert long
+        # before the next Kelly entry can stack on top of a mis-sized state.
+        scheduler.add_job(
+            self._auto_reconcile,
+            IntervalTrigger(minutes=30),
+            id="auto_reconcile",
+        )
 
         def _signal_handler(sig, frame):
             logger.info(f"Received signal {sig}, shutting down...")
@@ -891,7 +904,13 @@ class LiveTradingLoop:
                 self._last_valid_daily_atr is not None
                 and self._last_valid_daily_atr_date is not None
             ):
-                age_days = (today - self._last_valid_daily_atr_date).days
+                # Count trading-day distance, not calendar days. A Monday
+                # after a Friday outage is 3 calendar days but 0 trading
+                # days — calendar-day math would wrongly block entries
+                # past the weekend.
+                age_days = trading_days_between(
+                    self._last_valid_daily_atr_date, today
+                )
                 if self._atr_max_staleness_days <= 0 or age_days <= self._atr_max_staleness_days:
                     logger.error(
                         f"Daily ATR fail-closed: {reason}. Using last known good "
@@ -960,8 +979,10 @@ class LiveTradingLoop:
             return
         age_days: int | None = None
         if self._last_valid_daily_atr_date is not None:
-            age_days = (self._now().date() - self._last_valid_daily_atr_date).days
-        age_str = f" (cached age={age_days}d)" if age_days is not None else ""
+            age_days = trading_days_between(
+                self._last_valid_daily_atr_date, self._now().date()
+            )
+        age_str = f" (cached age={age_days}td)" if age_days is not None else ""
         severity = "BLOCKED" if used_atr <= 0 else "DEGRADED"
         try:
             self._notifier.send_error(
@@ -1916,6 +1937,7 @@ class LiveTradingLoop:
         rm = self._engine._risk_manager
         self._state.save_risk_state(rm._cumulative_pnl, rm._daily_pnl)
         self._state.save_last_trade_time(self._engine._last_trade_time)
+        self._state.save_last_trade_bar(self._engine._last_trade_bar)
         self._state.save_circuit_breaker(rm._stop_loss_times, rm._circuit_breaker_until)
         self._state.save_bar_count(self._bar_count)
 
@@ -2121,10 +2143,19 @@ class LiveTradingLoop:
                 "atr_fallback_active", "1" if self._atr_fallback_active else "0"
             )
             if self._last_valid_daily_atr_date is not None:
-                age = (self._now().date() - self._last_valid_daily_atr_date).days
+                age = trading_days_between(
+                    self._last_valid_daily_atr_date, self._now().date()
+                )
                 self._state.set_state("atr_staleness_age_days", str(age))
             else:
                 self._state.set_state("atr_staleness_age_days", "")
+            if self._metrics is not None:
+                self._state.set_state(
+                    "metrics_write_failures", str(self._metrics.write_failures)
+                )
+                self._state.set_state(
+                    "metrics_last_write_error", self._metrics.last_write_error or ""
+                )
             self._save_halt_flags()
             self._clear_repeated_failure("heartbeat")
         except Exception as e:
@@ -2361,18 +2392,17 @@ class LiveTradingLoop:
         self._signal_cache_date = None
         return f"model reloaded: {self._model_path or 'none'}"
 
-    def _cmd_reconcile(self, cmd: Command) -> str:
-        """Compare broker vs engine position across side, qty, and entry price.
+    def _reconcile_status(
+        self,
+        *,
+        qty_tolerance: int = 0,
+        price_tolerance_bps: float = 25.0,
+    ) -> tuple[bool, str]:
+        """Compare broker vs engine across side, qty, and entry price.
 
-        Mirrors the startup reconcile in ``src.broker.main.reconcile_startup``
-        so a dashboard-triggered check catches the same partial-fill or manual-
-        adjustment drift that startup would halt on. A side-only match that
-        differs in qty or entry price would silently keep an inflated Kelly
-        sizing assumption alive.
-
-        Tolerances come from optional command args:
-            qty_tolerance (int, default 0)
-            price_tolerance_bps (float, default 25.0)
+        Returns (in_sync, message). ``in_sync=False`` means at least one of
+        side / qty / entry price deviates beyond tolerance — caller decides
+        whether to alert, halt, or auto-flatten.
         """
         try:
             broker_pos = self._broker.get_position(self._symbol)
@@ -2382,18 +2412,19 @@ class LiveTradingLoop:
             ) from exc
         engine_pos = self._engine.position
         if broker_pos is None and engine_pos is None:
-            return "in sync (no position)"
+            return True, "in sync (no position)"
         if broker_pos is not None and engine_pos is None:
-            return f"broker has {broker_pos.side} {broker_pos.qty} shares, engine has none"
+            return False, (
+                f"broker has {broker_pos.side} {broker_pos.qty} shares, "
+                f"engine has none"
+            )
         if broker_pos is None and engine_pos is not None:
-            return f"engine has {engine_pos.side} position, broker has none"
-
-        # Both sides hold a position.
-        qty_tolerance = int(cmd.args.get("qty_tolerance", 0))
-        price_tolerance_bps = float(cmd.args.get("price_tolerance_bps", 25.0))
+            return False, (
+                f"engine has {engine_pos.side} position, broker has none"
+            )
 
         if broker_pos.side != engine_pos.side:
-            return (
+            return False, (
                 f"side mismatch: broker={broker_pos.side} {broker_pos.qty} shares, "
                 f"engine={engine_pos.side}"
             )
@@ -2418,8 +2449,56 @@ class LiveTradingLoop:
                 )
 
         if issues:
-            return "; ".join(issues)
-        return f"in sync ({broker_pos.side} {broker_pos.qty} shares @ {broker_pos.avg_entry_price})"
+            return False, "; ".join(issues)
+        return True, (
+            f"in sync ({broker_pos.side} {broker_pos.qty} shares "
+            f"@ {broker_pos.avg_entry_price})"
+        )
+
+    def _cmd_reconcile(self, cmd: Command) -> str:
+        """Compare broker vs engine position across side, qty, and entry price.
+
+        Mirrors the startup reconcile in ``src.broker.main.reconcile_startup``
+        so a dashboard-triggered check catches the same partial-fill or manual-
+        adjustment drift that startup would halt on. A side-only match that
+        differs in qty or entry price would silently keep an inflated Kelly
+        sizing assumption alive.
+
+        Tolerances come from optional command args:
+            qty_tolerance (int, default 0)
+            price_tolerance_bps (float, default 25.0)
+        """
+        qty_tolerance = int(cmd.args.get("qty_tolerance", 0))
+        price_tolerance_bps = float(cmd.args.get("price_tolerance_bps", 25.0))
+        _, msg = self._reconcile_status(
+            qty_tolerance=qty_tolerance,
+            price_tolerance_bps=price_tolerance_bps,
+        )
+        return msg
+
+    def _auto_reconcile(self) -> None:
+        """Periodic parity check — alerts on drift without halting the loop.
+
+        Runs every ~30 min. Halting on every transient mismatch would starve
+        valid trading during partial-fill windows; an alert lets the operator
+        investigate while the loop's own fill-reconciliation logic attempts
+        a clean recovery. Repeated-failure escalation kicks in if drift
+        persists across multiple ticks.
+        """
+        try:
+            in_sync, msg = self._reconcile_status(
+                qty_tolerance=0,
+                price_tolerance_bps=50.0,
+            )
+        except Exception as exc:
+            logger.exception("auto_reconcile failed")
+            self._track_repeated_failure("auto_reconcile", str(exc))
+            return
+        if in_sync:
+            self._clear_repeated_failure("auto_reconcile_drift")
+            return
+        logger.warning(f"auto_reconcile drift: {msg}")
+        self._track_repeated_failure("auto_reconcile_drift", msg)
 
     def _cmd_shutdown(self, cmd: Command) -> str:
         self._stop_requested = True

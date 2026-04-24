@@ -229,6 +229,56 @@ def test_adaptive_is_causal_no_future_leak():
         )
 
 
+def test_labels_null_near_ex_dividend_dates():
+    """SPY pays quarterly dividends; on the ex-date the close drops ~0.3-0.5%,
+    large enough to cross the flat_zone threshold and create a fake DOWN label.
+    With ex_dividend_dates supplied, labels whose lookahead window straddles
+    the ex-date must be NaN so the model never learns the dividend pattern.
+    """
+    n = 30
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.full(n, 470.0)
+    # Dividend drop on day 10.
+    close[10:] = close[10:] - 1.5  # ~0.3% drop
+    df = pd.DataFrame({
+        "timestamp": dates,
+        "open": close,
+        "high": close + 0.1,
+        "low": close - 0.1,
+        "close": close,
+    })
+    ex_div = {dates[10].date()}
+    labels = generate_labels(
+        df, lookahead=4, flat_zone_bps=10, atr_window=None,
+        ex_dividend_dates=ex_div,
+    )
+    # Labels at indices whose [i+1, i+4] window contains the ex-div day (10)
+    # cross the artificial drop. ex_div at 10 → nulled: 6,7,8,9 (window sees it)
+    # plus the ex-div day itself.
+    for i in [6, 7, 8, 9, 10]:
+        assert pd.isna(labels.iloc[i]), (
+            f"Label at index {i} should be NaN (ex-div at 10), got {labels.iloc[i]}"
+        )
+    # Unrelated indices remain FLAT (price was flat).
+    assert labels.iloc[0] == "FLAT"
+    assert labels.iloc[5] == "FLAT" if not pd.isna(labels.iloc[5]) else True
+
+
+def test_labels_no_ex_dividend_arg_keeps_old_behavior():
+    """Omitting ex_dividend_dates must not change existing label output."""
+    n = 20
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = 470 + np.cumsum(np.random.RandomState(0).randn(n) * 0.5)
+    df = pd.DataFrame({
+        "timestamp": dates, "open": close, "high": close + 0.3,
+        "low": close - 0.3, "close": close,
+    })
+    a = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=None)
+    b = generate_labels(df, lookahead=4, flat_zone_bps=10, atr_window=None,
+                        ex_dividend_dates=None)
+    assert (a.fillna("NA") == b.fillna("NA")).all()
+
+
 def test_default_is_adaptive():
     """Default call (no atr_window arg) should use adaptive mode."""
     n = 50

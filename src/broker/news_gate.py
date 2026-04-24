@@ -16,6 +16,12 @@ _DEFAULT_TZ = ZoneInfo("US/Eastern")
 class NewsGate:
     """Blocks trade entries within a window around high-impact economic events."""
 
+    # A calendar with no upcoming events within this horizon is suspect: either
+    # the calendar was never refreshed or the refresh provider returned empty.
+    # We log it but don't auto-block so a genuinely quiet week (post-holiday)
+    # doesn't halt trading. Caller surfaces the flag via ``is_stale``.
+    STALE_HORIZON_DAYS = 14
+
     def __init__(self, calendar_path: str, block_before_min: int, block_after_min: int,
                  tz: ZoneInfo | None = None) -> None:
         self._block_before = timedelta(minutes=block_before_min)
@@ -37,6 +43,26 @@ class NewsGate:
     def load_error(self) -> str:
         """Last load error message (empty when loaded successfully)."""
         return self._load_error
+
+    def is_stale(self, now: datetime | None = None,
+                 horizon_days: int | None = None) -> bool:
+        """Return True when the loaded calendar has no events within the
+        configured horizon. A parseable file can still be months out of date —
+        e.g. the FMP refresh job has been failing but the file itself loads.
+        Callers should alert on this rather than silently trading through
+        whatever events actually happen.
+        """
+        if not self._is_loaded:
+            return True
+        horizon = horizon_days if horizon_days is not None else self.STALE_HORIZON_DAYS
+        ref = (now or datetime.now(self._tz))
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=self._tz)
+        cutoff = ref + timedelta(days=horizon)
+        for event_time, _ in self._events:
+            if ref <= event_time <= cutoff:
+                return False
+        return True
 
     def reload(self) -> None:
         """Re-read the calendar file from disk. Updates ``is_loaded``."""

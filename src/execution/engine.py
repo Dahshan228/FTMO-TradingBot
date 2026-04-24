@@ -113,6 +113,15 @@ class ExecutionEngine:
         self._flat_zone_atr_ref_pct: float | None = (
             float(ref) if ref is not None and float(ref) > 0 else None
         )
+        # Hard cap on the vol-scaled threshold multiplier. Without this, an
+        # extreme-vol regime (ATR% 5x reference) pushes required |signal| to
+        # 1.5 — unreachable — and the bot silently stops trading. 2x is the
+        # empirical ceiling: still demands meaningfully more conviction in
+        # stress, but keeps a strong signal above the gate.
+        max_scale = model_cfg.get("flat_zone_atr_max_scale", 2.0)
+        self._flat_zone_atr_max_scale: float = (
+            float(max_scale) if max_scale is not None and float(max_scale) >= 1.0 else 2.0
+        )
 
         self._risk_manager = RiskManager(
             circuit_breaker_count=risk_cfg["circuit_breaker_count"],
@@ -392,7 +401,10 @@ class ExecutionEngine:
         if self._flat_zone_atr_ref_pct is None or close <= 0 or atr <= 0:
             return base
         atr_pct = atr / close
-        scale = max(1.0, atr_pct / self._flat_zone_atr_ref_pct)
+        scale = atr_pct / self._flat_zone_atr_ref_pct
+        # Floor at 1.0 (low-vol never loosens) and cap at max_scale (high-vol
+        # never exceeds signal's ±1.0 range so bot can still trade in stress).
+        scale = max(1.0, min(scale, self._flat_zone_atr_max_scale))
         return base * scale
 
     def _make_full_close_proposal(

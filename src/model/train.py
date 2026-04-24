@@ -42,7 +42,12 @@ FOLD_DEFS = [
     (2024, 2025),
 ]
 
-EMBARGO_DAYS = 5  # trading days between train and test
+# Trading days between train and test. Must strictly exceed lookahead_bars:
+# a label at t references returns through t + lookahead, so the last
+# `lookahead` training rows overlap the test window. Default 7 covers the
+# 4-day lookahead with a 3-day margin for weekends/holidays folded into the
+# label window; overlap-driven leakage would otherwise inflate fold Sharpe.
+EMBARGO_DAYS = 7
 
 
 def generate_fold_defs(
@@ -168,14 +173,33 @@ def train_fold(
     y_train: np.ndarray,
     X_test: pd.DataFrame,
     params: dict | None = None,
+    *,
+    early_stopping_rounds: int = 50,
+    val_fraction: float = 0.15,
 ) -> tuple[lgb.Booster, np.ndarray]:
     """Train LightGBM on one fold and predict on test set.
+
+    Uses the tail ``val_fraction`` of the (time-ordered) training window as an
+    embargoed validation set and stops boosting when validation logloss fails
+    to improve for ``early_stopping_rounds``. Without early stopping, 500
+    trees on a noisy 12-feature multiclass target reliably overfit; every
+    published fold Sharpe in the audit reflected that overfit model.
+
+    The split is strictly time-ordered (last rows = validation) so we never
+    validate on data the model has memorized from earlier in the same window.
+    Validation ends at ``train_end_year`` boundary; the natural gap between
+    that boundary and the next test year plus ``EMBARGO_DAYS`` is the train /
+    test embargo.
 
     Args:
         X_train: Training features (no timestamp column).
         y_train: Training labels (0=DOWN, 1=FLAT, 2=UP).
         X_test: Test features (no timestamp column).
         params: LightGBM parameters. Defaults to DEFAULT_PARAMS.
+        early_stopping_rounds: Boosting rounds with no val-loss improvement
+            before training halts. Pass 0 to disable.
+        val_fraction: Fraction of training data used for early-stopping
+            validation. 0.15 = last 15% of (time-ordered) rows.
 
     Returns:
         (trained model, test probabilities array of shape (n_test, 3))
@@ -185,9 +209,36 @@ def train_fold(
 
     # Drop timestamp if present
     feature_cols = [c for c in X_train.columns if c != "timestamp"]
-    train_data = lgb.Dataset(X_train[feature_cols], label=y_train)
+    X = X_train[feature_cols]
+    n = len(X)
+    use_early_stop = (
+        early_stopping_rounds > 0
+        and val_fraction > 0
+        and n >= 200  # too few rows for a meaningful validation split
+    )
 
-    model = lgb.train(p, train_data, num_boost_round=n_estimators)
+    if use_early_stop:
+        split = n - max(50, int(n * val_fraction))
+        train_X = X.iloc[:split]
+        train_y = y_train[:split]
+        val_X = X.iloc[split:]
+        val_y = y_train[split:]
+        train_data = lgb.Dataset(train_X, label=train_y)
+        val_data = lgb.Dataset(val_X, label=val_y, reference=train_data)
+        callbacks = [
+            lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False),
+            lgb.log_evaluation(period=0),
+        ]
+        model = lgb.train(
+            p, train_data,
+            num_boost_round=n_estimators,
+            valid_sets=[val_data],
+            valid_names=["val"],
+            callbacks=callbacks,
+        )
+    else:
+        train_data = lgb.Dataset(X, label=y_train)
+        model = lgb.train(p, train_data, num_boost_round=n_estimators)
     proba = model.predict(X_test[feature_cols])
     return model, proba
 
@@ -331,6 +382,11 @@ def run_walk_forward_exec_engine(
         # Shift to match live T-1 behaviour — see run_walk_forward for rationale.
         signal_series = pd.Series(signals[:n_rows]).shift(1).fillna(0.0)
 
+        # Pull cost / slippage knobs from config.backtest so the promotion gate
+        # evaluates the same cost model that settings.yaml prescribes. Defaults
+        # approximate a liquid-SPY regime; vol-scaled slippage is ON so stressed
+        # fold P&L reflects widening spreads rather than a constant-bps optimism.
+        bt_cfg = config.get("backtest", {}) or {}
         result = run_backtest(
             prices=test_ohlc,
             signals=signal_series,
@@ -340,6 +396,11 @@ def run_walk_forward_exec_engine(
             # accounting so we don't credit same-bar activate+fire exits that
             # the live 15-min path may not actually hit.
             daily_bar_mode=True,
+            cost_bps=float(bt_cfg.get("cost_bps", 10.0)),
+            slippage_bps=float(bt_cfg.get("slippage_bps", 2.0)),
+            slippage_atr_scale=float(bt_cfg.get("slippage_atr_scale", 1.0)),
+            slippage_atr_ref_pct=float(bt_cfg.get("slippage_atr_ref_pct", 0.01)),
+            slippage_max_multiplier=float(bt_cfg.get("slippage_max_multiplier", 5.0)),
         )
 
         metrics = _exec_backtest_to_fold_metrics(result)
@@ -457,18 +518,35 @@ def _save_results(save_dir: str, models: list, metrics: list[dict]):
         json.dump(metrics, f, indent=2, default=str)
 
 
+class NoWalkForwardTradesError(RuntimeError):
+    """Raised when walk-forward produced zero trades across all folds.
+
+    A silent fallback to hardcoded defaults would let a completely untested
+    (or broken) model sail through promotion. Treat this as a training failure.
+    """
+
+
 def aggregate_sizing_stats(fold_metrics: list[dict]) -> dict:
     """Trade-weighted aggregation of win_rate / avg_win / avg_loss across folds.
 
     Feeds the Kelly sizer in the live ExecutionEngine so position sizing is
     calibrated to the model's actual walk-forward performance, not hardcoded
     constants. Folds with zero trades or missing avg_win/avg_loss are skipped.
+
+    Raises ``NoWalkForwardTradesError`` when every fold has zero trades —
+    promoting a model that never traded in walk-forward would apply Kelly
+    sizing to stats that don't exist. The caller must treat this as a failed
+    training run, not a permission to fall back to hardcoded defaults.
     """
     usable = [m for m in fold_metrics
               if m.get("num_trades", 0) > 0
               and "avg_win" in m and "avg_loss" in m]
     if not usable:
-        return {"win_rate": 0.55, "avg_win": 0.02, "avg_loss": 0.015, "num_trades": 0}
+        raise NoWalkForwardTradesError(
+            "aggregate_sizing_stats: every walk-forward fold produced 0 trades; "
+            "refusing to return hardcoded fallback stats. Investigate signal "
+            "threshold, feature pipeline, or promotion config."
+        )
 
     total_trades = sum(m["num_trades"] for m in usable)
     win_rate = sum(m["win_rate"] * m["num_trades"] for m in usable) / total_trades
@@ -534,11 +612,18 @@ def tune_hyperparameters(
     Returns:
         Dict of best LightGBM parameters.
     """
+    import copy as _copy
+
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     def objective(trial):
+        # signal_threshold is tuned alongside LGB params so the search finds
+        # the threshold that actually matches the model's probability scale.
+        # A fixed 0.3 couples every model to an externally chosen cutoff —
+        # small changes in class balance can then flip the net trading edge.
+        signal_threshold = trial.suggest_float("signal_threshold", 0.15, 0.5)
         params = {
             "num_leaves": trial.suggest_int("num_leaves", 15, 63),
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
@@ -550,17 +635,25 @@ def tune_hyperparameters(
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
         }
 
+        trial_config = _copy.deepcopy(config)
+        trial_config.setdefault("model", {})["signal_threshold"] = signal_threshold
         result = run_walk_forward_exec_engine(
             features_df=features_df,
             labels=labels,
             ohlc_df=ohlc_df,
             atr=atr,
-            config=config,
+            config=trial_config,
             params=params,
         )
 
         sharpes = [m["sharpe"] for m in result["fold_metrics"]]
-        return float(np.median(sharpes))
+        if not sharpes:
+            return -10.0
+        # Penalize cross-fold variance so Optuna favors regime-robust models.
+        # Median alone rewards a great-in-calm / bad-in-stress model; min is
+        # too pessimistic with a single outlier fold. median − 0.5·std strikes
+        # a balance: robust models beat lucky-median ones.
+        return float(np.median(sharpes) - 0.5 * np.std(sharpes))
 
     study = optuna.create_study(direction="maximize")
     study.optimize(objective, n_trials=n_trials)

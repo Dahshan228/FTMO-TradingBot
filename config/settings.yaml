@@ -39,6 +39,11 @@ model:
   # magnitude scales up proportionally. Set the ref to the long-run median
   # daily ATR/close for SPY (~1%). Null or 0 disables the guard.
   flat_zone_atr_ref_pct: 0.01
+  # Ceiling on the vol-scaled threshold multiplier. Without a cap, a stressed
+  # regime (ATR% ~3-5x reference) pushes required |signal| above 1.0 and the
+  # bot stops trading entirely. 2.0 keeps the bot responsive in volatility
+  # while still demanding meaningfully stronger conviction.
+  flat_zone_atr_max_scale: 2.0
   flat_zone_bps: 10
   lookback_bars: 100
   lookahead_bars: 4
@@ -72,6 +77,20 @@ execution:
   # this to a daily-bar-appropriate value (see run_training.py).
   time_stop_bars: 104
 
+backtest:
+  # Round-trip transaction cost in bps (spread + commission). SPY is ~1-2 bps
+  # spread; commission is $0 at Alpaca but keep a buffer for odd-lot fills.
+  cost_bps: 10.0
+  # Per-side execution slippage in bps. Models the gap between the bar close
+  # that triggered the engine and the actual market-order fill.
+  slippage_bps: 2.0
+  # Vol-scale slippage linearly with realized vol so high-ATR bars pay more.
+  # Without this, the promotion-gate Sharpe is calibrated to a calm-regime
+  # cost model and blows up when live fills hit a stressed session.
+  slippage_atr_scale: 1.0
+  slippage_atr_ref_pct: 0.01
+  slippage_max_multiplier: 5.0
+
 risk:
   circuit_breaker_count: 3
   circuit_breaker_window_min: 60
@@ -103,6 +122,16 @@ live:
   market_close: "16:00"
   timezone: "US/Eastern"
   feature_lookback_days: 60
+  # IMPORTANT HORIZON TRADE-OFF: model labels use a 4-day lookahead
+  # (`model.lookahead_bars`) but force_close_eod=true flattens every day at
+  # the bell. Effective hold is capped at 1 day — much shorter than the
+  # horizon the model was trained for. Two coherent configurations exist:
+  #   (A) Keep force_close_eod=true and retrain with lookahead_bars=1 so
+  #       labels match live behaviour. Defensive; no overnight gap risk.
+  #   (B) Set force_close_eod=false and let time_stop_bars=104 hold trades
+  #       up to 4 days. Matches training horizon; exposed to opening gaps
+  #       — kill-switch/daily-loss protect the tail.
+  # Current default is (A). Flip with eyes open; don't run mixed intent.
   force_close_eod: true
   websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
   websocket_feed: "iex"         # "iex" (free) or "sip" (paid)
@@ -122,7 +151,13 @@ live:
   # require the cached score to have moved by reentry_signal_delta before
   # a second entry is allowed.
   max_entries_per_day: 1
-  reentry_signal_delta: 0.0
+  # Minimum |Δ signal_score| required for a same-day re-entry. Signal is
+  # cached per trading day so without this gate a stop-out + cooldown can
+  # re-enter off the identical score — doubling exposure to a call the model
+  # only made once. 0.15 = roughly half a "confident" signal step, aligns
+  # with the 0.3 signal_threshold so re-entry needs a noticeably stronger
+  # call than the original entry.
+  reentry_signal_delta: 0.15
   # Rolling Kelly recalibration — see RollingKelly in live_loop.py. When
   # set, after every ``kelly_recalibrate_every`` closed trades the sizer
   # picks up win_rate / avg_win / avg_loss computed from the last

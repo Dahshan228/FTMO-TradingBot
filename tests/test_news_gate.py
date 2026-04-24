@@ -27,6 +27,28 @@ SAMPLE_EVENTS = [
 ]
 
 
+class TestNewsGateStaleness:
+    def test_stale_when_no_events_in_horizon(self):
+        # All events in SAMPLE_EVENTS are in May 2026. Probe 'now' in June
+        # 2026 — nothing within the 14-day horizon.
+        path = _write_calendar(SAMPLE_EVENTS)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        now = datetime(2026, 6, 1, 12, 0)
+        assert gate.is_stale(now=now) is True
+
+    def test_not_stale_when_future_event_in_horizon(self):
+        path = _write_calendar(SAMPLE_EVENTS)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        now = datetime(2026, 5, 1, 12, 0)  # May 7 FOMC is within 14 days
+        assert gate.is_stale(now=now) is False
+
+    def test_stale_when_calendar_fails_to_load(self, tmp_path):
+        missing = tmp_path / "nope.json"
+        gate = NewsGate(str(missing), block_before_min=30, block_after_min=15)
+        assert gate.is_loaded is False
+        assert gate.is_stale() is True
+
+
 class TestNewsGateBlocking:
     def test_blocks_before_high_impact_event(self):
         path = _write_calendar(SAMPLE_EVENTS)

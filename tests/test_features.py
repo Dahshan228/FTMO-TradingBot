@@ -159,6 +159,26 @@ class TestFeatureCompleteness:
         for col in numeric_cols:
             assert not np.isinf(features[col]).any(), f"Inf found in {col}"
 
+    def test_zero_volume_does_not_produce_inf(self, multi_ticker_bars):
+        """A zero-volume window divides by zero in volume_change. Must clamp
+        to NaN so the downstream dropna filters it, not inf which silently
+        passes through.
+        """
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+        spy = bars["SPY"].copy()
+        # Zero out 20 consecutive SPY volumes — rolling(20).mean will be 0.
+        spy.loc[0:19, "volume"] = 0
+        bars["SPY"] = spy
+
+        features = compute_features(bars)
+        vc = features["volume_change"]
+        # No infs anywhere.
+        assert not np.isinf(vc.fillna(0)).any(), (
+            f"Inf leaked into volume_change: {vc[np.isinf(vc.fillna(0))]}"
+        )
+
 
 class TestHolidayGapHandling:
     """Satellite series (VIX, TLT, HYG, LQD, DXY) occasionally miss bars when

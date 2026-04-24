@@ -158,9 +158,15 @@ def test_costs_reduce_trade_pnl():
 
 
 def test_default_cost_bps_is_applied():
-    """Default cost_bps (10) + default slippage_bps (2/side) applied when caller omits both."""
+    """Default cost_bps (10) + default slippage_bps (2/side) applied when caller omits both.
+
+    Disables vol-scaling (slippage_atr_scale=0) so the assertion on a fixed
+    14 bps is deterministic regardless of ATR/close ratio. The default for
+    production is scale=1.0 — regression coverage for that is below.
+    """
     prices, signals, atr = _trending_up_data()
-    result = run_backtest(prices, signals, atr, _make_config())
+    result = run_backtest(prices, signals, atr, _make_config(),
+                          slippage_atr_scale=0.0)
     assert len(result.trades) > 0
     # Total round-trip = 10 bps fees + 2 * 2 bps slippage = 14 bps.
     for t in result.trades:
@@ -170,8 +176,12 @@ def test_default_cost_bps_is_applied():
 def test_slippage_bps_stacks_on_cost_bps():
     """slippage_bps is per-side and applied on both entry and exit."""
     prices, signals, atr = _trending_up_data()
-    no_slip = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0, slippage_bps=0.0)
-    with_slip = run_backtest(prices, signals, atr, _make_config(), cost_bps=10.0, slippage_bps=3.0)
+    no_slip = run_backtest(prices, signals, atr, _make_config(),
+                           cost_bps=10.0, slippage_bps=0.0,
+                           slippage_atr_scale=0.0)
+    with_slip = run_backtest(prices, signals, atr, _make_config(),
+                             cost_bps=10.0, slippage_bps=3.0,
+                             slippage_atr_scale=0.0)
 
     assert len(no_slip.trades) == len(with_slip.trades) > 0
     # 10 bps round-trip vs 10 + 2*3 = 16 bps round-trip.

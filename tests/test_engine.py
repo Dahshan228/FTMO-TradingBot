@@ -134,6 +134,21 @@ class TestAtrScaledFlatZone:
                        high=104.0, low=96.0)
         assert len(actions) == 1 and actions[0].action == "buy"
 
+    def test_max_scale_cap_prevents_lockout(self):
+        """A hard cap on the vol-scaled multiplier keeps the bot trade-able in
+        stress regimes. Without a cap, ATR% = 5x ref → threshold = 1.5, which
+        is unreachable since |signal| ≤ 1.0 — bot stops trading entirely.
+        """
+        engine = _make_engine(**{
+            "model.flat_zone_atr_ref_pct": 0.01,
+            "model.flat_zone_atr_max_scale": 2.0,
+        })
+        # atr/close = 5/100 = 0.05 — would be 5x without cap. Capped at 2x →
+        # effective threshold = 0.3 * 2 = 0.6. Signal 0.7 clears the cap.
+        actions = _bar(engine, 0, signal=0.7, atr=5.0, close=100.0,
+                       high=105.0, low=95.0)
+        assert len(actions) == 1 and actions[0].action == "buy"
+
 
 # ===========================================================================
 # TestCooldown

@@ -24,7 +24,28 @@ class TradeMetrics:
     db: Database
 
     def __post_init__(self) -> None:
+        # Running count of write failures. Swallowing SQLite errors is the
+        # safer default (metrics must never block trading), but we still need
+        # to surface persistent failure — otherwise rolling Kelly, regime
+        # KPIs, and backtest-divergence all silently drift from reality.
+        self._write_failures: int = 0
+        self._last_write_error: str = ""
         self._ensure_tables()
+
+    @property
+    def write_failures(self) -> int:
+        """Cumulative count of failed metric writes since construction."""
+        return self._write_failures
+
+    @property
+    def last_write_error(self) -> str:
+        """Last write-failure error message, empty if none."""
+        return self._last_write_error
+
+    def _record_failure(self, fn_name: str, exc: Exception) -> None:
+        self._write_failures += 1
+        self._last_write_error = f"{fn_name}: {type(exc).__name__}: {exc}"
+        logger.warning(self._last_write_error)
 
     def _ensure_tables(self) -> None:
         self.db.conn.executescript(
@@ -102,7 +123,7 @@ class TradeMetrics:
             )
             self.db.conn.commit()
         except Exception as e:
-            logger.warning(f"record_entry failed: {e}")
+            self._record_failure("record_entry", e)
 
     def record_exit(
         self,
@@ -129,7 +150,7 @@ class TradeMetrics:
             )
             self.db.conn.commit()
         except Exception as e:
-            logger.warning(f"record_exit failed: {e}")
+            self._record_failure("record_exit", e)
 
     def record_signal(self, timestamp: datetime, score: float) -> None:
         try:
@@ -139,7 +160,7 @@ class TradeMetrics:
             )
             self.db.conn.commit()
         except Exception as e:
-            logger.warning(f"record_signal failed: {e}")
+            self._record_failure("record_signal", e)
 
     def daily_summary(self, day: date | None = None) -> dict:
         target = day or date.today()

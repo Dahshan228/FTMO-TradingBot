@@ -60,3 +60,25 @@ def fetch_all_historical(
     for ticker in tickers:
         results[ticker] = fetch_historical(ticker, start=start, end=end, auto_adjust=auto_adjust)
     return results
+
+
+def fetch_ex_dividend_dates(ticker: str = "SPY") -> set:
+    """Return the set of ex-dividend dates for ``ticker`` from yfinance.
+
+    Labels use raw (unadjusted) prices so ex-div days create artificial ~0.3%
+    DOWN moves that a trend-reading model would mis-learn as bearish signal.
+    Passing this set into ``generate_labels`` nulls the labels whose lookahead
+    window straddles an ex-date.
+
+    Returns an empty set on any error — the caller must tolerate a missing
+    dividend calendar (e.g. network failure during training prep) rather than
+    fail the whole pipeline.
+    """
+    try:
+        divs = yf.Ticker(ticker).dividends
+    except Exception as e:
+        logger.warning(f"Could not fetch dividend history for {ticker}: {e}")
+        return set()
+    if divs is None or len(divs) == 0:
+        return set()
+    return {ts.date() for ts in divs.index}

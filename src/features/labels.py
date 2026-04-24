@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import date as _date
+
 import numpy as np
 import pandas as pd
 
@@ -7,6 +12,7 @@ def generate_labels(
     lookahead: int = 4,
     flat_zone_bps: float = 10,
     atr_window: int | None = 20,
+    ex_dividend_dates: Iterable[_date] | None = None,
 ) -> pd.Series:
     """Generate UP/FLAT/DOWN labels based on forward-looking returns.
 
@@ -30,6 +36,13 @@ def generate_labels(
         flat_zone_bps: Base flat-zone threshold in basis points.
         atr_window: Rolling ATR window for adaptive threshold.
                     ``None`` disables adaptive mode (fixed threshold).
+        ex_dividend_dates: Optional iterable of SPY ex-dividend dates.
+            Raw (unadjusted) SPY prices drop ~0.3-0.5% on the ex-date —
+            large enough to breach ``flat_zone_bps`` and produce a fake
+            DOWN label the model would then learn as a bearish signal.
+            Labels at the ex-date itself AND at any bar whose lookahead
+            window crosses the ex-date are nulled so the dividend
+            signature is never in the training set.
 
     Returns:
         Series of labels ("UP", "FLAT", "DOWN") with NaN for last
@@ -46,7 +59,26 @@ def generate_labels(
     else:
         thresholds = np.full(n, base_threshold)
 
+    # Map each ex-div date to bar indices whose label must be nulled. Labels at
+    # bar i use close[i+1..i+lookahead]; any i where that window crosses an
+    # ex-date has its forward return contaminated by the dividend drop. We
+    # also null the ex-date itself — its close is the post-drop price.
+    ex_div_indices: set[int] = set()
+    if ex_dividend_dates:
+        ex_set = {d for d in ex_dividend_dates}
+        if "timestamp" in bars.columns:
+            bar_dates = pd.to_datetime(bars["timestamp"]).dt.date.values
+            for idx, d in enumerate(bar_dates):
+                if d in ex_set:
+                    # The ex-date and the `lookahead` days immediately before.
+                    ex_div_indices.add(idx)
+                    for offset in range(1, lookahead + 1):
+                        if idx - offset >= 0:
+                            ex_div_indices.add(idx - offset)
+
     for i in range(n - lookahead):
+        if i in ex_div_indices:
+            continue  # leave as NaN — dividend-tainted lookahead window
         t = thresholds[i]
         if np.isnan(t):
             continue  # ATR warm-up period

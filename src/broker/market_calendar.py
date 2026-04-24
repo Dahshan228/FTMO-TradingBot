@@ -176,6 +176,37 @@ def is_trading_day(d: date) -> bool:
     return d not in NYSE_HOLIDAYS
 
 
+def trading_days_between(start: date, end: date) -> int:
+    """Count NYSE trading days strictly between ``start`` and ``end``.
+
+    Used for staleness checks on daily data: a Friday fetch and a Monday
+    retry are 3 calendar days apart but zero trading days apart (no session
+    happened in between). A calendar-day check would mistakenly treat the
+    Friday cache as stale on Monday and block entries.
+
+    Returns 0 when end <= start or when no trading day sits in the
+    half-open interval ``(start, end]``. Caller typically wants
+    "how many sessions did I miss since my cache was valid" — the last
+    successful fetch date is ``start`` and today is ``end``.
+    """
+    if end <= start:
+        return 0
+    count = 0
+    d = start + timedelta(days=1)
+    while d <= end:
+        # Don't raise past calendar end — fall back to weekday check so the
+        # staleness path never crashes on an expired-but-still-running loop.
+        try:
+            _ensure_in_coverage(d)
+            if d.weekday() < 5 and d not in NYSE_HOLIDAYS:
+                count += 1
+        except Exception:
+            if d.weekday() < 5:
+                count += 1
+        d += timedelta(days=1)
+    return count
+
+
 def effective_close(d: date, default_close: str) -> str:
     """Return the actual session close time for date ``d``.
 
