@@ -82,6 +82,10 @@ class DiscordNotifier:
             ]
         }
         try:
-            requests.post(self._url, json=payload, timeout=self._TIMEOUT)
+            response = requests.post(self._url, json=payload, timeout=self._TIMEOUT)
+            if not (200 <= response.status_code < 300):
+                logger.warning(
+                    f"Discord notification returned HTTP {response.status_code}: {response.text[:200]}"
+                )
         except Exception as e:
             logger.warning(f"Discord notification failed: {e}")

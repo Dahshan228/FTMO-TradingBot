@@ -6,6 +6,7 @@ import logging
 import math
 import signal
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -128,14 +129,18 @@ class LiveTradingLoop:
             self._fetcher = multi_ticker_fetcher
         else:
             tickers = config.get("data", {}).get("tickers", [])
-            lookback = live_cfg.get("feature_lookback_days", 120)
+            lookback = live_cfg.get("feature_lookback_days", 365)
             # DEFAULT_CACHE_DIR enables disk persistence so a cold restart
             # picks up the last good snapshot. Tests construct the fetcher
             # directly and leave cache_dir at its in-memory-only default.
+            # Floor at 365 calendar days (~252 trading days) so _compute_regime's
+            # SMA-200 always has enough settled bars to compute. Below this the
+            # regime classifier returns None and `regime_blocks: [crisis]`
+            # silently never fires.
             from src.broker.live_data import DEFAULT_CACHE_DIR as _CACHE_DIR
             self._fetcher = MultiTickerFetcher(
                 tickers=tickers,
-                lookback_days=max(lookback, 120),
+                lookback_days=max(lookback, 365),
                 cache_dir=_CACHE_DIR,
             ) if tickers else None
 
@@ -269,6 +274,22 @@ class LiveTradingLoop:
         self._last_drift_live_n: int = 0
         self._current_regime: str = ""
 
+        # Serializes bar-decision and halt-command paths. The websocket and
+        # the BackgroundScheduler poll thread both read/mutate _paused/_killed
+        # and call submit_order; without this lock a kill_switch firing
+        # mid-decision can produce simultaneous opposing orders. RLock so
+        # _cmd_kill_switch can call self._force_close() (which also takes the
+        # lock via _on_stream_bar's path if invoked re-entrantly).
+        self._decision_lock = threading.RLock()
+
+        # Stream stall watchdog. Updated whenever the websocket delivers a
+        # bar; a scheduled job alerts if the gap exceeds 2x bar interval
+        # while the market is open. Without this, a silent websocket disconnect
+        # leaves the heartbeat fresh and the dashboard shows "live" while
+        # zero decisions are being made.
+        self._last_bar_received_ts: datetime | None = None
+        self._stream_stall_alerted: bool = False
+
         # Adaptive threshold calibrator. Pairs with RollingKelly — when live
         # rolling Sharpe drops well below baseline, widen the gate until edge
         # recovers. None / disabled in config leaves behaviour at the static
@@ -379,6 +400,17 @@ class LiveTradingLoop:
             IntervalTrigger(minutes=30),
             id="auto_reconcile",
         )
+        # Stream stall watchdog. Only meaningful in streaming mode — a stalled
+        # websocket leaves heartbeat fresh and the dashboard "live" while zero
+        # bars arrive. Polling mode has no async producer so this isn't needed.
+        # Runs every 60s during market hours; alerts when no bar has been
+        # received for > 2x bar interval.
+        if streaming:
+            scheduler.add_job(
+                self._stream_stall_watchdog,
+                IntervalTrigger(seconds=60),
+                id="stream_stall_watchdog",
+            )
         # Signal-distribution drift auto-pause. One check per hour is enough
         # to catch a feature-pipeline regression before a full session of
         # bad signals; more frequent would burn DB reads without extra edge.
@@ -431,77 +463,100 @@ class LiveTradingLoop:
         """Handler for aggregated bars from the websocket. Runs the same tick
         logic as the polling path, but uses the bar's OHLC directly instead of
         fetching via REST.
+
+        The decision body is serialized against control-thread halt commands
+        via _decision_lock so a kill_switch firing mid-decision cannot result
+        in simultaneous opposing orders.
         """
+        # Record bar-arrival timestamp before lock acquisition so the watchdog
+        # sees fresh activity even if the lock is briefly contended.
+        self._last_bar_received_ts = self._now()
+        if self._stream_stall_alerted:
+            self._stream_stall_alerted = False
+            logger.info("Stream resumed: bars flowing again")
+
         try:
-            raw_ts = bar.timestamp
-            if raw_ts.tzinfo is None:
-                now = raw_ts.replace(tzinfo=self._tz)
-            else:
-                now = raw_ts.astimezone(self._tz)
-            if not is_market_open(now, self._market_open, self._market_close):
-                return
+            with self._decision_lock:
+                raw_ts = bar.timestamp
+                if raw_ts.tzinfo is None:
+                    now = raw_ts.replace(tzinfo=self._tz)
+                else:
+                    now = raw_ts.astimezone(self._tz)
+                if not is_market_open(now, self._market_open, self._market_close):
+                    return
 
-            # Half-days close at 13:00 ET; using self._market_close here would
-            # leave EOD force-close dormant past the bell.
-            close_str = effective_close(now.date(), self._market_close)
-            close_h, close_m = map(int, close_str.split(":"))
-            minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
-            bar_interval = self._config["live"].get("bar_interval_minutes", 15)
-            if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
-                self._force_close(now, last_close=bar.close)
-                return
+                # Half-days close at 13:00 ET; using self._market_close here would
+                # leave EOD force-close dormant past the bell.
+                close_str = effective_close(now.date(), self._market_close)
+                close_h, close_m = map(int, close_str.split(":"))
+                minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
+                bar_interval = self._config["live"].get("bar_interval_minutes", 15)
+                if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
+                    self._force_close(now, last_close=bar.close)
+                    return
 
-            # Extend the rolling buffer in-place with this bar — no REST call.
-            # Warm-up only happens on the very first tick after start.
-            self._append_stream_bar(bar)
-            bars = self._bars_buffer if self._bars_buffer is not None else pd.DataFrame()
-            if bars.empty or len(bars) < 20:
-                logger.warning("Insufficient bar data, skipping stream tick")
-                return
+                # Re-check halt flags inside the lock — a kill_switch command
+                # may have arrived between bar receipt and acquiring the lock.
+                if self._killed or self._paused:
+                    return
 
-            signal_score = self._compute_signal(bars)
-            self._last_signal_score = signal_score
-            atr = self._daily_atr(bars_fallback=bars)
+                # Extend the rolling buffer in-place with this bar — no REST call.
+                # Warm-up only happens on the very first tick after start.
+                self._append_stream_bar(bar)
+                bars = self._bars_buffer if self._bars_buffer is not None else pd.DataFrame()
+                if bars.empty or len(bars) < 20:
+                    logger.warning("Insufficient bar data, skipping stream tick")
+                    return
 
-            # Mark-to-market before decide() so can_trade() inside the engine
-            # sees current unrealized drawdown on an open position.
-            self._update_unrealized_pnl(bar.close)
-            mtm_halted = self._check_mtm_kill_switch(now)
+                signal_score = self._compute_signal(bars)
+                self._last_signal_score = signal_score
+                atr = self._daily_atr(bars_fallback=bars)
 
-            news_blocked = False
-            if self._config.get("news", {}).get("enabled", False):
-                news_blocked, event_name = self._news_gate.should_block(now)
-                if news_blocked:
-                    logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
+                # Mark-to-market before decide() so can_trade() inside the engine
+                # sees current unrealized drawdown on an open position.
+                self._update_unrealized_pnl(bar.close)
+                mtm_halted = self._check_mtm_kill_switch(now)
 
-            self._bar_count += 1
-            regime = self._compute_regime()
-            proposals = self._engine.decide(
-                bar_idx=self._bar_count,
-                timestamp=now,
-                open_=bar.open,
-                high=bar.high,
-                low=bar.low,
-                close=bar.close,
-                signal=signal_score,
-                atr=atr,
-                regime=regime,
-            )
+                news_blocked = False
+                if self._config.get("news", {}).get("enabled", False):
+                    news_blocked, event_name = self._news_gate.should_block(now)
+                    if news_blocked:
+                        logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
-            for p in proposals:
-                if news_blocked and p.action.action in ("buy", "sell"):
-                    logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
-                    continue
-                if mtm_halted and p.action.action in ("buy", "sell"):
-                    logger.info(f"MTM halt suppressed entry: {p.action.action}")
-                    continue
-                fill_price = self._execute_action(p.action, bar.close)
-                if fill_price is not None:
-                    self._adjust_proposal_to_fill(p, fill_price, atr)
-                    self._engine.commit(p)
+                self._bar_count += 1
+                regime = self._compute_regime()
+                proposals = self._engine.decide(
+                    bar_idx=self._bar_count,
+                    timestamp=now,
+                    open_=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    signal=signal_score,
+                    atr=atr,
+                    regime=regime,
+                )
 
-            self._state.save_position(self._engine.position)
-            self._persist_risk_state()
+                for p in proposals:
+                    if news_blocked and p.action.action in ("buy", "sell"):
+                        logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
+                        continue
+                    if mtm_halted and p.action.action in ("buy", "sell"):
+                        logger.info(f"MTM halt suppressed entry: {p.action.action}")
+                        continue
+                    # Final halt re-check before each individual order — the
+                    # iteration could span multiple submit calls and a halt
+                    # may arrive between them.
+                    if self._killed or self._paused:
+                        logger.info(f"Halt activated mid-iteration: skipping {p.action.action}")
+                        continue
+                    fill_price = self._execute_action(p.action, bar.close)
+                    if fill_price is not None:
+                        self._adjust_proposal_to_fill(p, fill_price, atr)
+                        self._engine.commit(p)
+
+                self._state.save_position(self._engine.position)
+                self._persist_risk_state()
 
         except Exception as e:
             logger.exception(f"Error in _on_stream_bar: {e}")
@@ -521,72 +576,83 @@ class LiveTradingLoop:
         return datetime.now(self._tz)
 
     def on_bar_tick(self) -> None:
-        """Called every 15 minutes by the scheduler."""
+        """Called every 15 minutes by the scheduler.
+
+        Serialized against control-thread halts via _decision_lock for the
+        same reason as _on_stream_bar.
+        """
         try:
-            now = self._now()
+            with self._decision_lock:
+                now = self._now()
 
-            if not is_market_open(now, self._market_open, self._market_close):
-                return
+                if not is_market_open(now, self._market_open, self._market_close):
+                    return
 
-            close_str = effective_close(now.date(), self._market_close)
-            close_h, close_m = map(int, close_str.split(":"))
-            minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
-            bar_interval = self._config["live"].get("bar_interval_minutes", 15)
-            if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
-                self._force_close(now)
-                return
+                close_str = effective_close(now.date(), self._market_close)
+                close_h, close_m = map(int, close_str.split(":"))
+                minutes_to_close = (close_h * 60 + close_m) - (now.hour * 60 + now.minute)
+                bar_interval = self._config["live"].get("bar_interval_minutes", 15)
+                if self._force_close_eod and minutes_to_close <= bar_interval and self._engine.position is not None:
+                    self._force_close(now)
+                    return
 
-            bars = self._fetch_bars()
-            if bars.empty or len(bars) < 20:
-                logger.warning("Insufficient bar data, skipping tick")
-                return
+                if self._killed or self._paused:
+                    return
 
-            close_price = float(bars.iloc[-1]["close"])
-            high = float(bars.iloc[-1]["high"])
-            low = float(bars.iloc[-1]["low"])
-            open_ = float(bars.iloc[-1]["open"])
+                bars = self._fetch_bars()
+                if bars.empty or len(bars) < 20:
+                    logger.warning("Insufficient bar data, skipping tick")
+                    return
 
-            signal_score = self._compute_signal(bars)
-            self._last_signal_score = signal_score
-            atr = self._daily_atr(bars_fallback=bars)
+                close_price = float(bars.iloc[-1]["close"])
+                high = float(bars.iloc[-1]["high"])
+                low = float(bars.iloc[-1]["low"])
+                open_ = float(bars.iloc[-1]["open"])
 
-            self._update_unrealized_pnl(close_price)
-            mtm_halted = self._check_mtm_kill_switch(now)
+                signal_score = self._compute_signal(bars)
+                self._last_signal_score = signal_score
+                atr = self._daily_atr(bars_fallback=bars)
 
-            news_blocked = False
-            if self._config.get("news", {}).get("enabled", False):
-                news_blocked, event_name = self._news_gate.should_block(now)
-                if news_blocked:
-                    logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
+                self._update_unrealized_pnl(close_price)
+                mtm_halted = self._check_mtm_kill_switch(now)
 
-            self._bar_count += 1
-            regime = self._compute_regime()
-            proposals = self._engine.decide(
-                bar_idx=self._bar_count,
-                timestamp=now,
-                open_=open_,
-                high=high,
-                low=low,
-                close=close_price,
-                signal=signal_score,
-                atr=atr,
-                regime=regime,
-            )
+                news_blocked = False
+                if self._config.get("news", {}).get("enabled", False):
+                    news_blocked, event_name = self._news_gate.should_block(now)
+                    if news_blocked:
+                        logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
-            for p in proposals:
-                if news_blocked and p.action.action in ("buy", "sell"):
-                    logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
-                    continue
-                if mtm_halted and p.action.action in ("buy", "sell"):
-                    logger.info(f"MTM halt suppressed entry: {p.action.action}")
-                    continue
-                fill_price = self._execute_action(p.action, close_price)
-                if fill_price is not None:
-                    self._adjust_proposal_to_fill(p, fill_price, atr)
-                    self._engine.commit(p)
+                self._bar_count += 1
+                regime = self._compute_regime()
+                proposals = self._engine.decide(
+                    bar_idx=self._bar_count,
+                    timestamp=now,
+                    open_=open_,
+                    high=high,
+                    low=low,
+                    close=close_price,
+                    signal=signal_score,
+                    atr=atr,
+                    regime=regime,
+                )
 
-            self._state.save_position(self._engine.position)
-            self._persist_risk_state()
+                for p in proposals:
+                    if news_blocked and p.action.action in ("buy", "sell"):
+                        logger.info(f"News gate suppressed entry: {p.action.action} ({p.action.reason})")
+                        continue
+                    if mtm_halted and p.action.action in ("buy", "sell"):
+                        logger.info(f"MTM halt suppressed entry: {p.action.action}")
+                        continue
+                    if self._killed or self._paused:
+                        logger.info(f"Halt activated mid-iteration: skipping {p.action.action}")
+                        continue
+                    fill_price = self._execute_action(p.action, close_price)
+                    if fill_price is not None:
+                        self._adjust_proposal_to_fill(p, fill_price, atr)
+                        self._engine.commit(p)
+
+                self._state.save_position(self._engine.position)
+                self._persist_risk_state()
 
         except Exception as e:
             logger.exception(f"Error in on_bar_tick: {e}")
@@ -2082,10 +2148,69 @@ class LiveTradingLoop:
         self._state.save_position(None)
         self._persist_risk_state()
 
+    def _stream_stall_watchdog(self) -> None:
+        """Alert if the websocket stream stops delivering bars during market hours.
+
+        Without this, a silent stream stall (auth expiry, connection drop that
+        doesn't raise) leaves the heartbeat fresh and the dashboard showing
+        "live" while zero decisions are made. Throttled via the existing
+        per-context alert throttle so a sustained outage pages once, not every
+        minute.
+        """
+        try:
+            now = self._now()
+            if not is_market_open(now, self._market_open, self._market_close):
+                return
+            bar_interval = int(self._config["live"].get("bar_interval_minutes", 15))
+            stall_threshold_s = bar_interval * 60 * 2
+            last = self._last_bar_received_ts
+            if last is None:
+                # No bars yet this session. If we've been "open" for more than
+                # the stall threshold without a single bar, alert.
+                # Use scheduler start time approx via _bar_count==0 + market open
+                # — simplest: only alert if market has been open > stall threshold.
+                open_h, open_m = map(int, self._market_open.split(":"))
+                open_minutes = open_h * 60 + open_m
+                cur_minutes = now.hour * 60 + now.minute
+                if (cur_minutes - open_minutes) * 60 > stall_threshold_s:
+                    if not self._stream_stall_alerted:
+                        self._stream_stall_alerted = True
+                        msg = (
+                            f"Stream stall: no bars received since market open "
+                            f"({cur_minutes - open_minutes} min ago). Bot is "
+                            f"effectively offline; investigate websocket."
+                        )
+                        logger.error(msg)
+                        self._notifier.send_error(msg, context="stream_stall")
+                return
+            elapsed_s = (now - last).total_seconds()
+            if elapsed_s > stall_threshold_s and not self._stream_stall_alerted:
+                self._stream_stall_alerted = True
+                msg = (
+                    f"Stream stall: last bar received {int(elapsed_s)}s ago "
+                    f"(threshold {stall_threshold_s}s). Websocket may be dead; "
+                    f"bot is making no decisions. Investigate."
+                )
+                logger.error(msg)
+                self._notifier.send_error(msg, context="stream_stall")
+        except Exception:
+            logger.exception("stream_stall_watchdog failed")
+
     def _persist_risk_state(self) -> None:
-        """Save risk manager state after each bar for crash recovery."""
+        """Save risk manager state after each bar for crash recovery.
+
+        Persists realized + unrealized + peak so that on restart the
+        peak-relative kill-switch reference and any in-flight unrealized
+        drawdown are restored. Without unrealized + peak, a crash mid-trade
+        could let the bot wake up below its own kill-switch threshold.
+        """
         rm = self._engine._risk_manager
-        self._state.save_risk_state(rm._cumulative_pnl, rm._daily_pnl)
+        self._state.save_risk_state(
+            rm._cumulative_pnl,
+            rm._daily_pnl,
+            unrealized_pnl=rm._unrealized_pnl,
+            peak_cumulative_pnl=rm._peak_cumulative_pnl,
+        )
         self._state.save_last_trade_time(self._engine._last_trade_time)
         self._state.save_last_trade_bar(self._engine._last_trade_bar)
         self._state.save_circuit_breaker(rm._stop_loss_times, rm._circuit_breaker_until)
@@ -2516,9 +2641,12 @@ class LiveTradingLoop:
             self._control_bus.mark_failed(cmd.id, str(e))
 
     def _cmd_pause(self, cmd: Command) -> str:
-        self._paused = True
-        self._manual_pause = True
-        self._save_halt_flags()
+        # Acquire decision lock so this can't slip in mid-decision and let
+        # an order submit go out after _paused was nominally set.
+        with self._decision_lock:
+            self._paused = True
+            self._manual_pause = True
+            self._save_halt_flags()
         return "paused"
 
     def _cmd_resume(self, cmd: Command) -> str:
@@ -2556,6 +2684,15 @@ class LiveTradingLoop:
         return "resumed"
 
     def _cmd_kill_switch(self, cmd: Command) -> str:
+        # Run the entire kill flow under the decision lock so an in-flight
+        # bar-decision can't issue an entry after halt flags are set but
+        # before the close order is submitted. The decision holders
+        # (_on_stream_bar / on_bar_tick) re-check _killed/_paused inside
+        # the lock, making this a serialization point.
+        with self._decision_lock:
+            return self._do_kill_switch()
+
+    def _do_kill_switch(self) -> str:
         self._paused = True
         self._killed = True
         self._save_halt_flags()
@@ -2625,6 +2762,13 @@ class LiveTradingLoop:
         return f"flattened {pos.qty} {self._symbol}; trading paused"
 
     def _cmd_close_position(self, cmd: Command) -> str:
+        # Run under the decision lock for the same reason as _cmd_kill_switch:
+        # an in-flight bar-decision must not issue an entry order during the
+        # window between get_position and the close fill.
+        with self._decision_lock:
+            return self._do_close_position()
+
+    def _do_close_position(self) -> str:
         try:
             pos = self._broker.get_position(self._symbol)
         except BrokerAPIError as exc:

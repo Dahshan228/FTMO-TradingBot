@@ -7,9 +7,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import logging
 import math
+import os
+import shutil
 from pathlib import Path
 
 import pandas as pd
@@ -32,6 +35,78 @@ from src.model.shap_audit import compute_fold_shap, stability_report
 from src.model.validate import run_promotion_gate, save_promotion_result
 
 logger = logging.getLogger(__name__)
+
+
+def promote_to_production(
+    save_dir: str,
+    fold_number: int,
+    fold_models: list,
+) -> dict[str, Path]:
+    """Atomically copy the latest fold's artefacts to stable production paths.
+
+    Promotion order (last replace flips the active config):
+      1. production.lgb.tmp      → production.lgb
+      2. production_sizing_stats.json.tmp → production_sizing_stats.json
+      3. production_signal_threshold.json.tmp → production_signal_threshold.json  (if present)
+      4. production_best_params.json.tmp → production_best_params.json            (if present)
+
+    The live loop's reload-model command reads ``production.lgb`` last, so a
+    partial promotion (power loss between steps 1-3) leaves the bot on the old
+    model until the final replace completes. Never touch production files
+    directly; always write a ``.tmp`` sibling and os.replace atomically.
+
+    Args:
+        save_dir: Directory containing per-fold artefacts (e.g. ``models/``).
+        fold_number: 1-based index of the latest/best fold to promote.
+        fold_models: List of trained LightGBM Boosters (indexed 0-based).
+
+    Returns:
+        Dict mapping artefact name to the Path that was promoted.
+    """
+    path = Path(save_dir)
+    promoted: dict[str, Path] = {}
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Model file — must exist (fold was just trained and saved).
+    src_lgb = path / f"fold_{fold_number}.lgb"
+    dst_lgb = path / "production.lgb"
+    tmp_lgb = path / "production.lgb.tmp"
+    shutil.copy2(src_lgb, tmp_lgb)
+    os.replace(tmp_lgb, dst_lgb)
+    promoted["model"] = dst_lgb
+
+    # 2. Sizing stats — required for Kelly; save_sizing_stats writes this.
+    src_sz = path / "sizing_stats.json"
+    if src_sz.exists():
+        dst_sz = path / "production_sizing_stats.json"
+        tmp_sz = path / "production_sizing_stats.json.tmp"
+        shutil.copy2(src_sz, tmp_sz)
+        os.replace(tmp_sz, dst_sz)
+        promoted["sizing_stats"] = dst_sz
+
+    # 3. Signal threshold — optional (written by tuning step).
+    src_thr = path / "signal_threshold.json"
+    if src_thr.exists():
+        dst_thr = path / "production_signal_threshold.json"
+        tmp_thr = path / "production_signal_threshold.json.tmp"
+        shutil.copy2(src_thr, tmp_thr)
+        os.replace(tmp_thr, dst_thr)
+        promoted["signal_threshold"] = dst_thr
+
+    # 4. Best hyperparams — optional (written by --tune step).
+    src_bp = path / "best_params.json"
+    if src_bp.exists():
+        dst_bp = path / "production_best_params.json"
+        tmp_bp = path / "production_best_params.json.tmp"
+        shutil.copy2(src_bp, tmp_bp)
+        os.replace(tmp_bp, dst_bp)
+        promoted["best_params"] = dst_bp
+
+    logger.info(
+        f"PROMOTED fold_{fold_number}.lgb → production.lgb at {ts} "
+        f"(artefacts: {list(promoted.keys())})"
+    )
+    return promoted
 
 
 def _clone_config_for_backtest(config: dict) -> dict:
@@ -262,11 +337,20 @@ def main():
 
     if gate["passed"]:
         logger.info("=== PROMOTION GATE: PASSED ===")
+        # Promote the latest fold to stable production paths.  The fold models
+        # are 0-based; save_dir/fold_N.lgb uses 1-based N matching _save_results.
+        latest_fold_number = len(result["fold_models"])
+        promote_to_production(save_dir, latest_fold_number, result["fold_models"])
     else:
         failed = [k for k, v in gate["criteria"].items() if not v]
         logger.warning(f"=== PROMOTION GATE: FAILED === ({failed})")
+        logger.warning(
+            "Production model NOT updated — existing production.lgb (if any) "
+            "remains active. Fix the failing criteria and retrain."
+        )
 
     # Print summary
+    total_folds = len(result["fold_metrics"])
     print("\n" + "=" * 60)
     print("WALK-FORWARD RESULTS")
     print("=" * 60)
@@ -279,7 +363,7 @@ def main():
               f"Trades={m['num_trades']}")
     print("-" * 60)
     d = gate["details"]
-    print(f"  Profitable folds: {d['folds_profitable_count']}/7")
+    print(f"  Profitable folds: {d['folds_profitable_count']}/{total_folds}")
     print(f"  Median Sharpe:    {d['median_sharpe']:.2f}")
     print(f"  Worst drawdown:   {d['worst_drawdown']:.2%}")
     print(f"  Edge (WR x PR):   {d['edge']:.2f}")

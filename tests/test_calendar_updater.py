@@ -204,3 +204,18 @@ class TestCalendarUpdater:
         assert n == 1
         saved = json.loads(path.read_text())
         assert saved[0]["event"] == "CPI"
+
+    def test_update_is_atomic_no_tmp_left_on_success(self, tmp_path):
+        """After a successful update the .tmp file must not remain on disk."""
+        path = tmp_path / "calendar.json"
+        provider = MagicMock()
+        provider.fetch.return_value = [
+            {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        updater = CalendarUpdater(provider, str(path))
+        updater.update(date(2026, 5, 1), date(2026, 5, 31))
+        tmp_file = path.with_suffix(".tmp")
+        assert not tmp_file.exists(), ".tmp file must be removed after atomic replace"
+        assert path.exists()
+        saved = json.loads(path.read_text())
+        assert saved[0]["event"] == "CPI"

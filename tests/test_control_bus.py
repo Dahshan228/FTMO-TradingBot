@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 
 import pytest
 
@@ -133,3 +134,49 @@ class TestGet:
     def test_returns_none_for_missing(self, db):
         bus = ControlBus(db)
         assert bus.get(999) is None
+
+
+class TestClaimPendingAtomicity:
+    def test_concurrent_claim_does_not_double_claim(self, tmp_path):
+        """Two threads calling claim_pending concurrently must not claim the
+        same command twice. The union of claimed IDs must equal the submitted
+        set with no duplicates."""
+        db_path = str(tmp_path / "test_atomic.db")
+        db1 = Database(db_path)
+        db1.create_tables()
+        bus1 = ControlBus(db1)
+
+        # Submit 5 commands
+        submitted_ids = [bus1.submit(f"cmd_{i}") for i in range(5)]
+
+        # Two separate bus instances share the same DB file (simulating two
+        # processes or threads each with their own connection).
+        db2 = Database(db_path)
+        db2.create_tables()
+        bus2 = ControlBus(db2)
+
+        results: list[list] = [[], []]
+        errors: list[Exception] = []
+
+        def claim(bus: ControlBus, slot: int) -> None:
+            try:
+                results[slot] = bus.claim_pending()
+            except Exception as e:
+                errors.append(e)
+
+        t1 = threading.Thread(target=claim, args=(bus1, 0))
+        t2 = threading.Thread(target=claim, args=(bus2, 1))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert not errors, f"Threads raised: {errors}"
+        all_claimed_ids = [c.id for c in results[0]] + [c.id for c in results[1]]
+        # No duplicates
+        assert len(all_claimed_ids) == len(set(all_claimed_ids)), "Same command claimed twice"
+        # All submitted commands claimed exactly once in total
+        assert set(all_claimed_ids) == set(submitted_ids)
+
+        db1.close()
+        db2.close()

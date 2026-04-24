@@ -80,6 +80,27 @@ class TestBarAggregator:
         assert emitted.timestamp == datetime(2026, 4, 16, 9, 30)
         assert emitted.close == 501.5
 
+    def test_drops_out_of_order_bar(self):
+        """A late bar with a timestamp earlier than the current window must be
+        silently dropped — aggregator state must be unchanged after the ignore."""
+        agg = BarAggregator(timeframe_minutes=15)
+        # Push 3 bars in the 9:30 window
+        agg.push(_bar(datetime(2026, 4, 16, 9, 30), 500, 501, 499, 500.5))
+        agg.push(_bar(datetime(2026, 4, 16, 9, 31), 501, 502, 500, 501.0))
+        agg.push(_bar(datetime(2026, 4, 16, 9, 32), 501, 503, 500, 502.0))
+        # Capture state before the stale bar
+        state_high_before = agg._high
+        state_volume_before = agg._volume
+        state_close_before = agg._close
+        # Push a bar from 9:15 (previous window — out of order)
+        result = agg.push(_bar(datetime(2026, 4, 16, 9, 15), 490, 495, 488, 492.0, v=999))
+        assert result is None, "Out-of-order bar must not trigger emission"
+        # Aggregator state must be completely unchanged
+        assert agg._high == state_high_before
+        assert agg._volume == state_volume_before
+        assert agg._close == state_close_before
+        assert agg._window_start == datetime(2026, 4, 16, 9, 30)
+
 
 class TestMockBarStream:
     def test_emit_delivers_to_handler(self):

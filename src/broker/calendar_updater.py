@@ -12,6 +12,7 @@ Fails closed: any fetch/parse error leaves the existing calendar untouched so
 
 import json
 import logging
+import os
 from abc import ABC, abstractmethod
 from datetime import date, datetime
 from pathlib import Path
@@ -159,7 +160,9 @@ class CalendarUpdater:
         existing = self._load_existing()
         merged = merge_events(existing, new, start, end)
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(merged, indent=2))
+        tmp_path = self._path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(merged, indent=2))
+        os.replace(tmp_path, self._path)
         logger.info(f"Wrote {len(merged)} events to {self._path} "
                     f"({len(new)} fetched for {start}..{end})")
         return len(merged)

@@ -8,6 +8,7 @@ swallowed so metrics can never block trading.
 """
 
 import logging
+import math
 import statistics
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -329,13 +330,25 @@ class TradeMetrics:
                 "mean_z": 0.0,
                 "std_ratio": 0.0,
             }
+        # mean_z is a true hypothesis-test z-score: (live_mean - baseline_mean)
+        # divided by the standard error of the live mean (baseline_std / sqrt(live_n)).
+        # This is a proper 1-sample z-test of whether the live distribution mean
+        # equals the training baseline mean. A threshold of 3.0 is now a genuine
+        # 3-sigma test (type-I error ~0.3%), not a loose standardized difference.
+        # With the old formula (dividing by baseline_std, not SE), the same
+        # threshold was far too permissive for small live_n values.
+        # NOTE: the drift_auto_pause_z threshold in settings.yaml (default 3.0) now
+        # has different semantics. Review and consider increasing it if you expect
+        # short live windows (n=30) where natural sampling noise can produce |z|>3.
+        live_n = live["n"]
+        se = bs / math.sqrt(live_n)
         return {
-            "live_n": live["n"],
+            "live_n": live_n,
             "live_mean": live["mean"],
             "live_std": live["std"],
             "backtest_mean": bm,
             "backtest_std": bs,
-            "mean_z": (live["mean"] - bm) / bs,
+            "mean_z": (live["mean"] - bm) / se,
             "std_ratio": live["std"] / bs,
         }
 

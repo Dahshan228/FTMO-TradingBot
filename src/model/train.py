@@ -89,6 +89,8 @@ DEFAULT_PARAMS = {
     "reg_lambda": 0.1,
     "subsample": 0.8,
     "colsample_bytree": 0.8,
+    # ATR-adaptive labels can be FLAT-dominant; balance prevents predict-FLAT-always collapse.
+    "class_weight": "balanced",
 }
 
 

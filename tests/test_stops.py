@@ -232,6 +232,77 @@ class TestPartialProfit:
         result = check_stops(state, bar_idx=1, high=103.5, low=101.0, close=103.0)
         assert result is None
 
+    def test_partial_re_anchors_stop_loss_to_breakeven_long(self):
+        """After partial profit on a long, stop_loss_price moves to entry_price (breakeven).
+
+        Verifies that (a) the SL is now at entry after partial fires and
+        (b) a subsequent bar that falls back to just above entry does NOT
+        trigger the old (lower) stop loss.
+        """
+        entry = 100.0
+        state = _make_state(
+            side="long",
+            entry_price=entry,
+            atr=2.0,
+            atr_stop_loss_mult=1.5,        # original SL = 97.0
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,  # fires at 104.0
+            time_stop_bars=100,
+        )
+        # Confirm original SL is below entry.
+        assert state.stop_loss_price == pytest.approx(97.0)
+
+        # Trigger partial profit.
+        result = check_stops(state, bar_idx=1, high=104.5, low=104.0, close=104.2)
+        assert result is not None
+        assert result.reason == "partial_profit"
+
+        # SL must now be at breakeven (entry price), not the original 97.
+        assert state.stop_loss_price == pytest.approx(entry)
+
+        # A subsequent bar that dips to 100.5 (above new SL=100) must NOT close.
+        result2 = check_stops(state, bar_idx=2, high=104.0, low=100.5, close=102.0)
+        assert result2 is None
+
+        # A bar that dips to 99.5 (below new SL=100) MUST close.
+        result3 = check_stops(state, bar_idx=3, high=101.0, low=99.5, close=100.5)
+        assert result3 is not None
+        assert result3.reason == "stop_loss"
+
+    def test_partial_re_anchors_stop_loss_to_breakeven_short(self):
+        """Same breakeven re-anchor logic for the short side."""
+        entry = 100.0
+        state = _make_state(
+            side="short",
+            entry_price=entry,
+            atr=2.0,
+            atr_stop_loss_mult=1.5,        # original SL = 103.0
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,  # fires at 96.0
+            time_stop_bars=100,
+        )
+        assert state.stop_loss_price == pytest.approx(103.0)
+
+        result = check_stops(state, bar_idx=1, high=100.0, low=95.5, close=97.0)
+        assert result is not None
+        assert result.reason == "partial_profit"
+
+        # SL re-anchored to breakeven (entry).
+        assert state.stop_loss_price == pytest.approx(entry)
+
+        # Bar that rises to 100.3 (below new SL=100) must NOT close.
+        result2 = check_stops(state, bar_idx=2, high=99.5, low=96.0, close=97.5)
+        assert result2 is None
+
+        # Bar that rises to 100.5 (above new SL=100) MUST close.
+        result3 = check_stops(state, bar_idx=3, high=100.5, low=97.0, close=99.0)
+        assert result3 is not None
+        assert result3.reason == "stop_loss"
+
     def test_partial_only_fires_once(self):
         # After first partial, same price shouldn't fire again.
         state = _make_state(

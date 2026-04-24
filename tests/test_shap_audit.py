@@ -54,6 +54,29 @@ class TestStabilityReport:
         assert report["a"]["stable"] is False
         assert report["a"]["sign_flips"] >= 2
 
+    def test_single_sign_flip_now_fails(self):
+        """A feature with exactly 1 sign flip must now be marked unstable.
+
+        Previously stable = sign_flips <= 1 let a single flip pass. The tightened
+        threshold (sign_flips == 0) closes that gap so any directional inconsistency
+        across folds is caught.
+        """
+        per_fold = [
+            {"a": 0.5, "b": -0.3},
+            {"a": -0.2, "b": -0.2},  # 'a' flips once here
+            {"a": 0.4, "b": -0.1},   # 'a' flips back — 2 flips total, but test 1-flip case below
+        ]
+        # Build a clean 1-flip case: positive then negative, no further change
+        one_flip = [
+            {"x": 0.3},
+            {"x": -0.1},  # flips sign once
+            {"x": -0.4},  # stays negative — only 1 flip total
+        ]
+        report = stability_report(one_flip)
+        assert report["x"]["sign_flips"] == 1
+        # With the tightened threshold this MUST be unstable (was passing before)
+        assert report["x"]["stable"] is False
+
     def test_report_has_mean_importance(self):
         """Report should include mean absolute SHAP importance."""
         per_fold = [

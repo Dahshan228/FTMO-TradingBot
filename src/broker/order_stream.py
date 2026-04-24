@@ -10,7 +10,7 @@ the SQLite `order_events` table.
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 from src.data.database import Database
@@ -156,7 +156,7 @@ class AlpacaOrderStream(OrderStream):
                 filled_qty=int(order.filled_qty) if order.filled_qty else 0,
                 filled_avg_price=float(order.filled_avg_price) if order.filled_avg_price else None,
                 status=str(order.status),
-                timestamp=datetime.now(),
+                timestamp=datetime.now(timezone.utc),
             )
         except Exception:
             logger.exception("Failed to parse trade update")

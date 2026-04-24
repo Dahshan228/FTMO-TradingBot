@@ -2,8 +2,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.model.run_training import _clone_config_for_backtest
+from src.model.run_training import _clone_config_for_backtest, promote_to_production
 from src.model.train import (
+    DEFAULT_PARAMS,
     aggregate_sizing_stats,
     generate_fold_defs,
     load_sizing_stats,
@@ -361,3 +362,115 @@ class TestSignalShiftLookahead:
         assert captured, "run_backtest should have been called"
         for sig in captured:
             assert sig.iloc[0] == 0.0, "first bar must have no signal (T-1 of nothing)"
+
+
+class TestDefaultParamsClassWeight:
+    """DEFAULT_PARAMS must include class_weight=balanced to prevent FLAT-collapse."""
+
+    def test_class_weight_balanced_in_default_params(self):
+        assert "class_weight" in DEFAULT_PARAMS, (
+            "class_weight missing from DEFAULT_PARAMS — ATR-adaptive labels can be "
+            "FLAT-dominant, causing LightGBM to predict FLAT everywhere and the bot "
+            "to never trade."
+        )
+        assert DEFAULT_PARAMS["class_weight"] == "balanced", (
+            f"Expected 'balanced', got {DEFAULT_PARAMS['class_weight']!r}"
+        )
+
+    def test_train_fold_accepts_class_weight(self):
+        """train_fold must not crash when class_weight=balanced is in DEFAULT_PARAMS.
+
+        This test verifies that the parameter is accepted by LightGBM without
+        error.  Asserting a specific distributional outcome on random noise data
+        is not reliable — class_weight correctness is validated by the unit test
+        above that checks the key exists in DEFAULT_PARAMS.
+        """
+        X_train = pd.DataFrame(
+            np.random.randn(200, 4), columns=[f"f{i}" for i in range(4)]
+        )
+        # Imbalanced labels: 80% FLAT (class 1) to mimic ATR-adaptive regime.
+        y_train = np.array([1] * 160 + [0] * 20 + [2] * 20)
+        X_test = pd.DataFrame(
+            np.random.randn(50, 4), columns=[f"f{i}" for i in range(4)]
+        )
+        # Must not raise even with heavily imbalanced labels.
+        model, proba = train_fold(X_train, y_train, X_test)
+        assert proba.shape == (50, 3)
+        # Probabilities must still be a valid distribution.
+        np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-6)
+
+
+class TestPromoteToProduction:
+    """promote_to_production must copy the latest fold to stable production paths."""
+
+    def _make_fake_fold(self, save_dir: "Path", fold_number: int) -> "Path":
+        """Write a minimal binary file that stands in for a real .lgb model."""
+        lgb_path = save_dir / f"fold_{fold_number}.lgb"
+        lgb_path.write_bytes(b"FAKE_LGB_MODEL_BYTES_FOLD_%d" % fold_number)
+        return lgb_path
+
+    def test_production_lgb_created(self, tmp_path):
+        fold_number = 3
+        src = self._make_fake_fold(tmp_path, fold_number)
+        promote_to_production(str(tmp_path), fold_number, [])
+        dst = tmp_path / "production.lgb"
+        assert dst.exists(), "production.lgb must exist after promotion"
+
+    def test_production_lgb_matches_source_bytes(self, tmp_path):
+        fold_number = 5
+        src = self._make_fake_fold(tmp_path, fold_number)
+        promote_to_production(str(tmp_path), fold_number, [])
+        dst = tmp_path / "production.lgb"
+        assert dst.read_bytes() == src.read_bytes(), (
+            "production.lgb content must be byte-for-byte identical to the source fold"
+        )
+
+    def test_sizing_stats_promoted(self, tmp_path):
+        fold_number = 2
+        self._make_fake_fold(tmp_path, fold_number)
+        (tmp_path / "sizing_stats.json").write_text('{"win_rate": 0.55}')
+        promote_to_production(str(tmp_path), fold_number, [])
+        dst = tmp_path / "production_sizing_stats.json"
+        assert dst.exists()
+        assert dst.read_text() == '{"win_rate": 0.55}'
+
+    def test_signal_threshold_promoted_when_present(self, tmp_path):
+        fold_number = 1
+        self._make_fake_fold(tmp_path, fold_number)
+        (tmp_path / "signal_threshold.json").write_text('{"signal_threshold": 0.28}')
+        promote_to_production(str(tmp_path), fold_number, [])
+        dst = tmp_path / "production_signal_threshold.json"
+        assert dst.exists()
+        assert dst.read_text() == '{"signal_threshold": 0.28}'
+
+    def test_signal_threshold_skipped_when_absent(self, tmp_path):
+        fold_number = 1
+        self._make_fake_fold(tmp_path, fold_number)
+        promote_to_production(str(tmp_path), fold_number, [])
+        assert not (tmp_path / "production_signal_threshold.json").exists()
+
+    def test_best_params_promoted_when_present(self, tmp_path):
+        fold_number = 4
+        self._make_fake_fold(tmp_path, fold_number)
+        (tmp_path / "best_params.json").write_text('{"num_leaves": 31}')
+        promote_to_production(str(tmp_path), fold_number, [])
+        dst = tmp_path / "production_best_params.json"
+        assert dst.exists()
+        assert dst.read_text() == '{"num_leaves": 31}'
+
+    def test_no_tmp_files_left_behind(self, tmp_path):
+        fold_number = 2
+        self._make_fake_fold(tmp_path, fold_number)
+        (tmp_path / "sizing_stats.json").write_text("{}")
+        promote_to_production(str(tmp_path), fold_number, [])
+        tmp_files = list(tmp_path.glob("*.tmp"))
+        assert tmp_files == [], f"Stale .tmp files left behind: {tmp_files}"
+
+    def test_latest_fold_promoted_not_earlier_fold(self, tmp_path):
+        """Only the designated fold_number is promoted, not fold_1."""
+        self._make_fake_fold(tmp_path, 1)
+        self._make_fake_fold(tmp_path, 13)
+        promote_to_production(str(tmp_path), 13, [])
+        dst = tmp_path / "production.lgb"
+        assert dst.read_bytes() == (tmp_path / "fold_13.lgb").read_bytes()
+        assert dst.read_bytes() != (tmp_path / "fold_1.lgb").read_bytes()

@@ -120,3 +120,29 @@ def test_shutdown_flag_stops_restart(monkeypatch):
          patch.object(run_forever, "load_config", return_value={"data": {"db_path": ":memory:"}}):
         rc = run_forever.main()
     assert rc == 0
+
+
+def test_record_restart_uses_timezone_aware_datetime(tmp_path):
+    """_record_restart must store a timezone-aware ISO timestamp (not naive utcnow)."""
+    from datetime import timezone
+    import tempfile
+    from src.data.database import Database
+
+    db_path = str(tmp_path / "sup.db")
+    db = Database(db_path)
+    db.create_tables()
+    db.close()
+
+    run_forever._record_restart(db_path, count=1, reason="test")
+
+    db2 = Database(db_path)
+    db2.create_tables()
+    raw = db2.get_state("supervisor_last_restart_iso")
+    db2.close()
+
+    assert raw is not None
+    from datetime import datetime
+    dt = datetime.fromisoformat(raw)
+    assert dt.tzinfo is not None, (
+        f"supervisor_last_restart_iso must be timezone-aware; got: {raw!r}"
+    )

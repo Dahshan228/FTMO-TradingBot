@@ -64,6 +64,7 @@ def run_backtest(
     slippage_atr_ref_pct: float = 0.01,
     slippage_max_multiplier: float = 5.0,
     regimes: pd.Series | None = None,
+    force_close_eod: bool = True,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -102,6 +103,14 @@ def run_backtest(
     slippage_max_multiplier:
         Cap on the vol-scaled slippage multiplier so a single outlier bar
         can't wipe the whole equity curve via the cost model.
+    force_close_eod: bool
+        When True, match live behaviour (``force_close_eod=true`` in config):
+        any open position is closed at the first bar of a new calendar date.
+        On daily-bar datasets every bar IS one date, so this is a no-op;
+        the flag only has an effect on intraday datasets where multiple bars
+        share the same date. The backtest auto-detects which case applies by
+        inspecting whether all bar dates are unique — if so, EOD closes are
+        suppressed as redundant.
     """
     engine = ExecutionEngine(
         config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss,
@@ -111,9 +120,24 @@ def run_backtest(
     equity = initial_equity
     equity_values: list[float] = []
     timestamps: list = []
-    # Round-trip cost_bps + both sides of slippage, expressed as PnL fraction.
+
+    # Split round-trip cost into entry and exit halves so partial-profit trades
+    # are not double-charged on entry slippage.
+    #   base_cost_fraction  = (cost_bps + 2 * slippage_bps) / 10_000  (full round-trip)
+    #   entry_cost_fraction = (cost_bps/2 + slippage_bps)  / 10_000  (entry leg only)
+    #   exit_cost_fraction  = (cost_bps/2 + slippage_bps)  / 10_000  (exit leg only)
+    # For non-partial trades, entry_cost_fraction + exit_cost_fraction = base_cost_fraction.
+    # For partial trades, entry_cost_fraction is charged once at the first close
+    # (partial) and exit_cost_fraction is charged once for each close leg,
+    # so total = entry + exit(partial) + exit(remainder) is NOT right — instead
+    # we amortise: first leg pays entry+exit(on partial size); second leg pays
+    # exit(on remaining size). Total = one full round-trip on full notional.
     base_cost_fraction = (cost_bps + 2.0 * slippage_bps) / 10_000.0
     slip_fraction = 2.0 * slippage_bps / 10_000.0  # round-trip slippage only
+    # Entry-leg cost fraction (half commission + one-side slippage).
+    entry_cost_fraction = (cost_bps / 2.0 + slippage_bps) / 10_000.0
+    # Exit-leg cost fraction (half commission + one-side slippage).
+    exit_cost_fraction = (cost_bps / 2.0 + slippage_bps) / 10_000.0
 
     prices_reset = prices.reset_index(drop=True)
     n_bars = len(prices_reset)
@@ -124,6 +148,21 @@ def run_backtest(
     # context). When supplied, must be row-aligned with ``prices``.
     regime_vals = regimes.values if regimes is not None else None
 
+    # Detect whether the dataset is intraday (multiple bars share a date).
+    # On daily-bar datasets every bar has a unique date, so EOD close is a
+    # no-op. On intraday datasets, fire when the calendar date changes.
+    bar_dates = prices_reset["timestamp"].apply(
+        lambda t: t.date() if hasattr(t, "date") else pd.Timestamp(t).date()
+    )
+    is_intraday = len(bar_dates.unique()) < n_bars  # True iff some dates repeat
+
+    # Track which open positions have already had their entry cost charged.
+    # Key: (entry_bar, entry_time) tuple matching the engine's current position.
+    # Cleared whenever the position is fully closed.
+    entry_cost_charged: bool = False
+    # Track the entry key so we reset entry_cost_charged on new entries.
+    _pos_entry_key: tuple | None = None
+
     for i in range(n_bars):
         row = prices_reset.iloc[i]
         timestamp = row["timestamp"]
@@ -133,8 +172,63 @@ def run_backtest(
         close = float(row["close"])
         signal = float(signals_vals[i])
         atr_val = float(atr_vals[i])
+        bar_date = bar_dates.iloc[i]
+
+        # --- EOD force-close (Fix 3) ---
+        # On intraday datasets, close any open position when the calendar date
+        # changes. The new bar's open is used as the fill price, matching live
+        # behaviour where the position closes on the first bar of the new day.
+        if force_close_eod and is_intraday and engine.position is not None:
+            pos_entry_date = bar_dates.iloc[engine.position.entry_bar]
+            if bar_date != pos_entry_date:
+                # Check whether the position has already been partially closed
+                # on a prior bar of the same day — still force-close remainder.
+                eod_prev_log_len = len(engine.trade_log)
+                engine._close_position(i, timestamp, open_, "eod_close")
+                eod_atr_val = atr_val
+                eod_cost_fraction = _cost_fraction_for_bar(
+                    base_cost_fraction=base_cost_fraction,
+                    slip_fraction=slip_fraction,
+                    atr_val=eod_atr_val,
+                    close=open_,
+                    atr_scale=slippage_atr_scale,
+                    atr_ref_pct=slippage_atr_ref_pct,
+                    max_multiplier=slippage_max_multiplier,
+                )
+                # Compute vol-adjusted exit-only cost for eod leg.
+                eod_exit_fraction = _cost_fraction_for_bar(
+                    base_cost_fraction=exit_cost_fraction,
+                    slip_fraction=exit_cost_fraction,
+                    atr_val=eod_atr_val,
+                    close=open_,
+                    atr_scale=slippage_atr_scale,
+                    atr_ref_pct=slippage_atr_ref_pct,
+                    max_multiplier=slippage_max_multiplier,
+                )
+                eod_new_log_len = len(engine.trade_log)
+                for trade in engine.trade_log[eod_prev_log_len:eod_new_log_len]:
+                    # Use correct cost fraction depending on whether entry was
+                    # already charged (partial fired earlier this day).
+                    if entry_cost_charged:
+                        applied = eod_exit_fraction
+                    else:
+                        applied = eod_cost_fraction
+                    trade["pnl"] -= applied
+                    trade["gross_pnl"] = trade["pnl"] + applied
+                    trade["cost"] = applied
+                    pnl_dollars = trade["pnl"] * trade["size"] * equity
+                    equity += pnl_dollars
+                # Reset entry cost tracking for next position.
+                entry_cost_charged = False
+                _pos_entry_key = None
 
         prev_log_len = len(engine.trade_log)
+
+        # Detect new position entry (before on_bar, capture key afterwards).
+        prev_pos_key = (
+            (engine.position.entry_bar, engine.position.entry_time)
+            if engine.position is not None else None
+        )
 
         # Mark-to-market any open position before on_bar so the engine's
         # can_trade() gate sees the current unrealized drawdown — matching
@@ -166,14 +260,29 @@ def run_backtest(
             regime=regime_val,
         )
 
-        # Process any new trade_log entries. Both full and partial closes log
-        # an entry (see ExecutionEngine._apply_close). Each entry subtracts
-        # cost_fraction from pnl at the price-return level, then multiplies
-        # by ``trade["size"]`` (= close_equity_frac, scaled down for partials)
-        # for the dollar impact. A partial(S₁) + remaining(S₂) sequence
-        # therefore pays cost_fraction × (S₁ + S₂) × equity = one round-trip
-        # on the full position notional — not double-charged.
-        cost_fraction = _cost_fraction_for_bar(
+        # Detect whether a new position was opened this bar (entry happened).
+        new_pos_key = (
+            (engine.position.entry_bar, engine.position.entry_time)
+            if engine.position is not None else None
+        )
+        if new_pos_key is not None and new_pos_key != prev_pos_key:
+            # Fresh entry — reset entry cost tracking.
+            entry_cost_charged = False
+            _pos_entry_key = new_pos_key
+
+        # Process any new trade_log entries.
+        #
+        # Fix 4: Split entry and exit costs to avoid double-charging entry
+        # slippage on partial-profit trades.
+        #
+        # For a non-partial full close: charge base_cost_fraction (entry + exit).
+        # For the first close of a partial sequence: charge base_cost_fraction
+        #   (entry + exit on this partial leg) and mark entry as charged.
+        # For the remainder close after partial: charge only exit_cost_fraction
+        #   (entry already paid).
+        #
+        # Vol-scaling is applied uniformly to the slip component only.
+        full_rt_cost = _cost_fraction_for_bar(
             base_cost_fraction=base_cost_fraction,
             slip_fraction=slip_fraction,
             atr_val=atr_val,
@@ -182,13 +291,37 @@ def run_backtest(
             atr_ref_pct=slippage_atr_ref_pct,
             max_multiplier=slippage_max_multiplier,
         )
+        exit_only_cost = _cost_fraction_for_bar(
+            base_cost_fraction=exit_cost_fraction,
+            slip_fraction=exit_cost_fraction,
+            atr_val=atr_val,
+            close=close,
+            atr_scale=slippage_atr_scale,
+            atr_ref_pct=slippage_atr_ref_pct,
+            max_multiplier=slippage_max_multiplier,
+        )
+
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
+            if entry_cost_charged:
+                # Entry already paid (partial fired earlier) — charge exit only.
+                cost_fraction = exit_only_cost
+            else:
+                # First close for this position — charge full round-trip and
+                # mark entry as accounted for.
+                cost_fraction = full_rt_cost
+                entry_cost_charged = True
+
             trade["pnl"] -= cost_fraction
             trade["gross_pnl"] = trade["pnl"] + cost_fraction
             trade["cost"] = cost_fraction
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
+
+        # Reset entry_cost_charged when the position is fully closed.
+        if engine.position is None and prev_pos_key is not None:
+            entry_cost_charged = False
+            _pos_entry_key = None
 
         # Mark-to-market any open position so the equity curve reflects
         # unrealized drawdowns, not just realized PnL at close time. Without
@@ -234,7 +367,7 @@ def run_backtest(
         if engine.position is not None:
             engine._close_position(n_bars, last_ts, last_close, "end_of_data")
 
-        eod_cost_fraction = _cost_fraction_for_bar(
+        eod_full_rt_cost = _cost_fraction_for_bar(
             base_cost_fraction=base_cost_fraction,
             slip_fraction=slip_fraction,
             atr_val=float(atr_vals[-1]),
@@ -243,11 +376,25 @@ def run_backtest(
             atr_ref_pct=slippage_atr_ref_pct,
             max_multiplier=slippage_max_multiplier,
         )
+        eod_exit_only_cost = _cost_fraction_for_bar(
+            base_cost_fraction=exit_cost_fraction,
+            slip_fraction=exit_cost_fraction,
+            atr_val=float(atr_vals[-1]),
+            close=last_close,
+            atr_scale=slippage_atr_scale,
+            atr_ref_pct=slippage_atr_ref_pct,
+            max_multiplier=slippage_max_multiplier,
+        )
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
-            trade["pnl"] -= eod_cost_fraction
-            trade["gross_pnl"] = trade["pnl"] + eod_cost_fraction
-            trade["cost"] = eod_cost_fraction
+            if entry_cost_charged:
+                applied = eod_exit_only_cost
+            else:
+                applied = eod_full_rt_cost
+                entry_cost_charged = True
+            trade["pnl"] -= applied
+            trade["gross_pnl"] = trade["pnl"] + applied
+            trade["cost"] = applied
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
         # Update last bar equity

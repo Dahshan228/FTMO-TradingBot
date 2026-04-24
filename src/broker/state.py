@@ -95,19 +95,44 @@ class StateManager:
             stop_state=stop_state,
         )
 
-    def save_risk_state(self, cumulative_pnl: float, daily_pnl: float) -> None:
-        # Atomic so a crash between the two writes can't restore mixed state.
+    def save_risk_state(
+        self,
+        cumulative_pnl: float,
+        daily_pnl: float,
+        unrealized_pnl: float = 0.0,
+        peak_cumulative_pnl: float = 0.0,
+    ) -> None:
+        """Persist realized and unrealized risk state atomically.
+
+        ``unrealized_pnl`` and ``peak_cumulative_pnl`` default to 0.0 so that
+        existing callers that only pass ``cumulative_pnl`` and ``daily_pnl``
+        continue to work without modification. live_loop.py should be updated
+        to pass all four values for full crash-recovery correctness.
+        """
+        # Atomic so a crash mid-batch can't restore mixed state.
         self._db.set_state_many({
             "risk_cumulative_pnl": str(cumulative_pnl),
             "risk_daily_pnl": str(daily_pnl),
+            "risk_unrealized_pnl": str(unrealized_pnl),
+            "risk_peak_cumulative_pnl": str(peak_cumulative_pnl),
         })
 
-    def load_risk_state(self) -> tuple[float, float]:
+    def load_risk_state(self) -> tuple[float, float, float, float]:
+        """Load persisted risk state.
+
+        Returns ``(cumulative_pnl, daily_pnl, unrealized_pnl, peak_cumulative_pnl)``.
+        Missing keys default to 0.0 for backwards compatibility with databases
+        written before these fields were added.
+        """
         cum_raw = self._db.get_state("risk_cumulative_pnl")
         daily_raw = self._db.get_state("risk_daily_pnl")
+        unreal_raw = self._db.get_state("risk_unrealized_pnl")
+        peak_raw = self._db.get_state("risk_peak_cumulative_pnl")
         cum = float(cum_raw) if cum_raw else 0.0
         daily = float(daily_raw) if daily_raw else 0.0
-        return cum, daily
+        unreal = float(unreal_raw) if unreal_raw else 0.0
+        peak = float(peak_raw) if peak_raw else 0.0
+        return cum, daily, unreal, peak
 
     def save_last_trade_time(self, timestamp: datetime | None) -> None:
         if timestamp is None:

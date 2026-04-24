@@ -109,16 +109,53 @@ class TestRiskStatePersistence:
         db = _make_db()
         mgr = StateManager(db)
         mgr.save_risk_state(cumulative_pnl=-0.02, daily_pnl=-0.01)
-        cum, daily = mgr.load_risk_state()
+        cum, daily, unreal, peak = mgr.load_risk_state()
         assert cum == pytest.approx(-0.02)
         assert daily == pytest.approx(-0.01)
+        # defaults when not supplied
+        assert unreal == pytest.approx(0.0)
+        assert peak == pytest.approx(0.0)
 
     def test_load_risk_state_defaults(self):
         db = _make_db()
         mgr = StateManager(db)
-        cum, daily = mgr.load_risk_state()
+        cum, daily, unreal, peak = mgr.load_risk_state()
         assert cum == 0.0
         assert daily == 0.0
+        assert unreal == 0.0
+        assert peak == 0.0
+
+    def test_all_four_values_round_trip(self):
+        """unrealized_pnl and peak_cumulative_pnl must survive save/load."""
+        db = _make_db()
+        mgr = StateManager(db)
+        mgr.save_risk_state(
+            cumulative_pnl=0.05,
+            daily_pnl=0.02,
+            unrealized_pnl=-0.03,
+            peak_cumulative_pnl=0.08,
+        )
+        cum, daily, unreal, peak = mgr.load_risk_state()
+        assert cum == pytest.approx(0.05)
+        assert daily == pytest.approx(0.02)
+        assert unreal == pytest.approx(-0.03)
+        assert peak == pytest.approx(0.08)
+
+    def test_legacy_db_missing_new_fields_defaults_to_zero(self):
+        """Databases written before unrealized/peak fields were added must load
+        without error and default both new fields to 0.0."""
+        db = _make_db()
+        mgr = StateManager(db)
+        # Simulate legacy write: only the original two fields present.
+        db.set_state_many({
+            "risk_cumulative_pnl": "-0.04",
+            "risk_daily_pnl": "-0.01",
+        })
+        cum, daily, unreal, peak = mgr.load_risk_state()
+        assert cum == pytest.approx(-0.04)
+        assert daily == pytest.approx(-0.01)
+        assert unreal == pytest.approx(0.0)
+        assert peak == pytest.approx(0.0)
 
 
 class TestLastTradeTimePersistence:
@@ -208,18 +245,25 @@ class TestAtomicMultiKeyWrites:
 
     def test_save_risk_state_uses_set_state_many(self):
         """Multi-key writes must go through set_state_many (single transaction),
-        not separate set_state calls."""
+        not separate set_state calls. All four fields must be present."""
         db = _make_db()
         mgr = StateManager(db)
         single_calls = []
         batch_calls = []
         db.set_state = lambda k, v: single_calls.append((k, v))
         db.set_state_many = lambda d: batch_calls.append(dict(d))
-        mgr.save_risk_state(cumulative_pnl=-0.05, daily_pnl=-0.02)
+        mgr.save_risk_state(
+            cumulative_pnl=-0.05,
+            daily_pnl=-0.02,
+            unrealized_pnl=-0.01,
+            peak_cumulative_pnl=0.03,
+        )
         assert single_calls == [], f"expected batched write, got {single_calls}"
         assert len(batch_calls) == 1
         assert batch_calls[0]["risk_cumulative_pnl"] == "-0.05"
         assert batch_calls[0]["risk_daily_pnl"] == "-0.02"
+        assert batch_calls[0]["risk_unrealized_pnl"] == "-0.01"
+        assert batch_calls[0]["risk_peak_cumulative_pnl"] == "0.03"
 
     def test_save_halt_flags_uses_set_state_many(self):
         db = _make_db()

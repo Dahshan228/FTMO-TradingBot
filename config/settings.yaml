@@ -27,7 +27,14 @@ data:
 
 model:
   type: lightgbm
-  path: models/fold_7.lgb
+  # run_training.py promotes the latest passing fold to this stable path atomically.
+  path: models/production.lgb
+  # Sidecar artifacts written by run_training.py's atomic promote. Live loop
+  # reads sizing_stats for Kelly init and (if present) overrides signal_threshold
+  # from the tuned value. Both default to the production_* names alongside
+  # path above.
+  sizing_stats_path: models/production_sizing_stats.json
+  signal_threshold_path: models/production_signal_threshold.json
   signal_threshold: 0.3
   # Walk-forward stride between consecutive test folds. 1 = every year tested
   # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
@@ -46,7 +53,11 @@ model:
   flat_zone_atr_max_scale: 2.0
   flat_zone_bps: 10
   lookback_bars: 100
-  lookahead_bars: 4
+  # Label horizon (trading days). Set to 1 to match live `force_close_eod=true`
+  # — the model learns 1-day forward-return patterns and the live engine
+  # realizes 1-day PnL. Switching to >1 requires also disabling force_close_eod
+  # or the model and execution disagree about how long a trade should run.
+  lookahead_bars: 1
   features:
     - vix_level
     - vix_term_structure
@@ -129,17 +140,19 @@ live:
   market_open: "09:30"
   market_close: "16:00"
   timezone: "US/Eastern"
-  feature_lookback_days: 60
-  # IMPORTANT HORIZON TRADE-OFF: model labels use a 4-day lookahead
-  # (`model.lookahead_bars`) but force_close_eod=true flattens every day at
-  # the bell. Effective hold is capped at 1 day — much shorter than the
-  # horizon the model was trained for. Two coherent configurations exist:
-  #   (A) Keep force_close_eod=true and retrain with lookahead_bars=1 so
-  #       labels match live behaviour. Defensive; no overnight gap risk.
-  #   (B) Set force_close_eod=false and let time_stop_bars=104 hold trades
-  #       up to 4 days. Matches training horizon; exposed to opening gaps
-  #       — kill-switch/daily-loss protect the tail.
-  # Current default is (A). Flip with eyes open; don't run mixed intent.
+  # Calendar days of daily history to fetch each tick. Must be large enough that
+  # MultiTickerFetcher returns >= 200 trading days so the regime classifier's
+  # SMA-200 (live_loop._compute_regime) can compute. 365 calendar days yields
+  # ~252 trading days, comfortably above the 200-bar floor with buffer for
+  # holidays/outages. live_loop.py also enforces a hard floor at this minimum.
+  feature_lookback_days: 365
+  # HORIZON DECISION: option (A) is in force.
+  # `model.lookahead_bars: 1` and `force_close_eod: true` are coherent — the
+  # model is trained on 1-day forward returns and the live engine flattens
+  # every position at the bell. No overnight gap risk; matches the
+  # conservative posture (3% daily / 6% peak-drawdown limits, tighter than
+  # FTMO). Switching to (B) [force_close_eod=false + lookahead_bars=4]
+  # requires retraining and accepting overnight gap exposure.
   force_close_eod: true
   websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
   websocket_feed: "iex"         # "iex" (free) or "sip" (paid)

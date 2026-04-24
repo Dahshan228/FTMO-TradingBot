@@ -33,6 +33,16 @@ def main() -> int:
     parser.add_argument("--config", default="config/settings.yaml")
     parser.add_argument("--model", default=None, help="Path to LightGBM model (default: model.path in config)")
     parser.add_argument("--out", default="config/signal_baseline.json")
+    parser.add_argument(
+        "--train-end-year",
+        type=int,
+        default=None,
+        help=(
+            "Last year (inclusive) of training data to include in the baseline. "
+            "Rows with date > Dec 31 of this year are excluded to prevent OOS leakage. "
+            "If omitted, defaults to data_end_year - 1 (most recent complete train fold)."
+        ),
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -62,13 +72,42 @@ def main() -> int:
         log.error("No complete feature rows available")
         return 3
 
+    # --- OOS leakage guard: restrict to training data only ---
+    # Determine the train_end_year cutoff. The most recent walk-forward fold's
+    # test year is typically the last year in the dataset; its train_end_year is
+    # one less. Default: max(year in data) - 1, so the OOS test fold is excluded.
+    timestamp_col = "timestamp" if "timestamp" in complete.columns else complete.index.name
+    if timestamp_col and timestamp_col in complete.columns:
+        years = pd.to_datetime(complete[timestamp_col]).dt.year
+    else:
+        # Index is datetime
+        years = pd.to_datetime(complete.index).year
+
+    data_end_year = int(years.max())
+    train_end_year: int = args.train_end_year if args.train_end_year is not None else data_end_year - 1
+
+    before_filter = len(complete)
+    complete = complete[years <= train_end_year]
+    after_filter = len(complete)
+    log.info(
+        f"OOS filter: train_end_year={train_end_year}, "
+        f"kept {after_filter}/{before_filter} rows (dropped {before_filter - after_filter} OOS rows)"
+    )
+
+    if complete.empty:
+        log.error(
+            f"No rows remain after filtering to train_end_year={train_end_year}. "
+            "Check that your data covers years before that cutoff, or adjust --train-end-year."
+        )
+        return 3
+
     log.info(f"Scoring {len(complete)} rows through {model_path}")
     scores = [predict_signal(model_path, complete[cols].iloc[i]) for i in range(len(complete))]
 
-    baseline = compute_baseline(scores, model_path=model_path)
+    baseline = compute_baseline(scores, model_path=model_path, train_end_year=train_end_year)
     save_baseline(args.out, baseline)
     log.info(f"Baseline saved → {args.out}: n={baseline['n']} mean={baseline['mean']:+.4f} "
-             f"std={baseline['std']:.4f}")
+             f"std={baseline['std']:.4f} train_end_year={baseline['train_end_year']}")
     return 0
 
 

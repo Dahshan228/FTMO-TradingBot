@@ -123,7 +123,11 @@ class NewsGate:
                 dt = dt.replace(tzinfo=self._tz)
                 events.append((dt, entry["event"]))
             except (KeyError, ValueError) as e:
-                logger.warning(f"Skipping malformed calendar entry: {entry} — {e}")
+                msg = f"Malformed calendar entry detected — treating calendar as unavailable: {entry} — {e}"
+                logger.error(msg)
+                self._is_loaded = False
+                self._load_error = str(e)
+                return []
         self._is_loaded = True
         self._load_error = ""
         return events

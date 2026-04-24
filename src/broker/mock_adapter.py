@@ -110,6 +110,17 @@ class MockAdapter(BrokerAdapter):
             df = df.tail(limit)
         return df.reset_index(drop=True)
 
+    def set_mark_price(self, symbol: str, price: float) -> None:
+        """Update the mark price for an existing position, recomputing unrealized_pnl."""
+        pos = self._positions.get(symbol)
+        if pos is None:
+            return
+        pos.current_price = price
+        if pos.side == "long":
+            pos.unrealized_pnl = (price - pos.avg_entry_price) * pos.qty
+        else:
+            pos.unrealized_pnl = (pos.avg_entry_price - price) * pos.qty
+
     def _update_position(self, symbol: str, side: str, qty: int, price: float) -> None:
         existing = self._positions.get(symbol)
         if existing is None:
@@ -131,6 +142,12 @@ class MockAdapter(BrokerAdapter):
                 del self._positions[symbol]
             elif is_closing:
                 existing.qty -= qty
+                # Recompute unrealized_pnl for remaining qty at last known mark price
+                mark = existing.current_price
+                if existing.side == "long":
+                    existing.unrealized_pnl = (mark - existing.avg_entry_price) * existing.qty
+                else:
+                    existing.unrealized_pnl = (existing.avg_entry_price - mark) * existing.qty
             else:
                 existing.qty += qty
                 existing.current_price = price

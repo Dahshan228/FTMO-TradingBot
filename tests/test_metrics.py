@@ -279,4 +279,75 @@ class TestBacktestDivergence:
         )
         assert "live_mean" in divergence
         assert "live_std" in divergence
-        assert "mean_z" in divergence  # (live_mean - backtest_mean) / backtest_std
+        assert "mean_z" in divergence
+
+    def test_mean_z_uses_standard_error_not_std(self):
+        """mean_z must equal (live_mean - baseline_mean) / (baseline_std / sqrt(live_n)).
+
+        This is a true 1-sample z-test, not a standardised difference.
+        With the old formula (dividing by baseline_std only) the z-score was
+        independent of sample size; with the correct SE formula the z grows as
+        sqrt(n) for a fixed observed difference.
+        """
+        import math
+
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        base = datetime.now() - timedelta(days=5)
+        live_scores = [0.05, 0.10, 0.15, 0.05, 0.10]  # live mean = 0.09
+        for s in live_scores:
+            metrics.record_signal(base, score=s)
+            base += timedelta(hours=1)
+
+        backtest_mean = 0.0
+        backtest_std = 0.30
+        n = len(live_scores)
+        import statistics as _stats
+        live_mean = _stats.fmean(live_scores)
+
+        expected_z = (live_mean - backtest_mean) / (backtest_std / math.sqrt(n))
+
+        divergence = metrics.backtest_divergence(
+            backtest_mean=backtest_mean,
+            backtest_std=backtest_std,
+            n_days=30,
+        )
+        assert divergence["live_n"] == n
+        assert divergence["mean_z"] == pytest.approx(expected_z, rel=1e-6)
+        # Sanity: SE-based z must differ from the old std-based z when n != 1
+        old_z = (live_mean - backtest_mean) / backtest_std
+        assert divergence["mean_z"] != pytest.approx(old_z, rel=1e-3)
+
+    def test_small_live_n_does_not_give_spurious_z(self):
+        """When live mean is close to baseline, z must stay near zero regardless of n.
+
+        Regression guard: the old formula could be fooled by small differences;
+        the SE formula amplifies a real shift and keeps a near-zero shift near zero.
+        """
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        base = datetime.now() - timedelta(days=5)
+        # Live scores very close to baseline mean of 0.0
+        for s in [0.001, -0.001, 0.002, -0.002]:
+            metrics.record_signal(base, score=s)
+            base += timedelta(hours=1)
+
+        divergence = metrics.backtest_divergence(
+            backtest_mean=0.0,
+            backtest_std=0.3,
+            n_days=30,
+        )
+        # z should be well below any reasonable alert threshold (e.g. 3.0)
+        assert abs(divergence["mean_z"]) < 1.0
+
+    def test_zero_live_n_returns_zero_z(self):
+        """No live signals should return mean_z=0 (not divide-by-zero)."""
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        divergence = metrics.backtest_divergence(
+            backtest_mean=0.1,
+            backtest_std=0.3,
+            n_days=30,
+        )
+        assert divergence["mean_z"] == 0.0
+        assert divergence["live_n"] == 0

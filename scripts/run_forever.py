@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.config import load_config
 from src.data.database import Database
@@ -67,7 +67,7 @@ def _record_restart(db_path: str, count: int, reason: str) -> None:
         db = Database(db_path)
         db.create_tables()
         db.set_state("supervisor_restarts", str(count))
-        db.set_state("supervisor_last_restart_iso", datetime.utcnow().isoformat())
+        db.set_state("supervisor_last_restart_iso", datetime.now(timezone.utc).isoformat())
         db.set_state("supervisor_last_reason", reason)
     except Exception as exc:
         logger.warning(f"Could not record supervisor state: {exc}")

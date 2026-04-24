@@ -180,6 +180,111 @@ class TestFeatureCompleteness:
         )
 
 
+class TestDataQualityFixes:
+    """Regression tests for the two data-hygiene bugs fixed in engine.py."""
+
+    def test_dxy_momentum_nan_during_3day_gap(self, multi_ticker_bars):
+        """dxy_momentum_5d must be NaN on days whose momentum spans a DXY data gap.
+
+        When DXY is missing for e.g. 3 consecutive trading days, the old code
+        ffilled the raw close then called pct_change(5), which returned ~0 over
+        the flat block.  The fix computes pct_change on the original DXY series
+        first; rows where the gap-filled momentum value would be more than 1 day
+        stale should be NaN.
+        """
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+        dxy = bars["DXY=F"].copy()
+
+        # Drop DXY rows 20, 21, 22 (3-day gap in the middle of the series).
+        drop_indices = [20, 21, 22]
+        dropped_ts = dxy["timestamp"].iloc[drop_indices].tolist()
+        bars["DXY=F"] = dxy.drop(index=drop_indices).reset_index(drop=True)
+
+        features = compute_features(bars)
+
+        # With max_gap=1, the 2nd and 3rd gap days should be NaN in the feature.
+        # (The first missing day may still be filled by the 1-day ffill allowance.)
+        nan_days = dropped_ts[1:]  # days 21 and 22 of the gap
+        for ts in nan_days:
+            row = features.loc[features["timestamp"] == ts]
+            assert len(row) == 1, f"Timestamp {ts} missing from features"
+            assert pd.isna(row["dxy_momentum_5d"].iloc[0]), (
+                f"Expected NaN for dxy_momentum_5d on gap day {ts}, "
+                f"got {row['dxy_momentum_5d'].iloc[0]}"
+            )
+
+    def test_vix_term_structure_nan_when_only_one_leg_missing_beyond_limit(
+        self, multi_ticker_bars
+    ):
+        """vix_term_structure goes NaN when one leg has a gap exceeding the ffill limit.
+
+        The old code ffilled each leg independently, so a stale VIX9D + fresh
+        VIX3M would still produce a (wrong) ratio.  The fix joins both legs on
+        their common dates before computing the ratio: the ratio series itself
+        has a gap wherever either leg is missing, and the standard ffill limit
+        applies to the ratio.  A gap of 4 days (> _MAX_SATELLITE_GAP_DAYS = 3)
+        in VIX9D must therefore produce NaN for the final day of the gap in the
+        feature output, regardless of VIX3M being fully present.
+        """
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+
+        # Drop VIX9D bars 15-18 (4 consecutive days) while keeping VIX3M intact.
+        vix9d = bars["^VIX9D"].copy()
+        drop_indices = [15, 16, 17, 18]
+        dropped_ts = vix9d["timestamp"].iloc[drop_indices].tolist()
+        bars["^VIX9D"] = vix9d.drop(index=drop_indices).reset_index(drop=True)
+
+        features = compute_features(bars)
+
+        # The 4th day of the gap is beyond the 3-day ffill limit; it must be NaN.
+        last_gap_ts = dropped_ts[-1]
+        row = features.loc[features["timestamp"] == last_gap_ts]
+        assert len(row) == 1, f"Timestamp {last_gap_ts} missing from features"
+        assert pd.isna(row["vix_term_structure"].iloc[0]), (
+            f"Expected NaN for vix_term_structure on day 4 of VIX9D gap "
+            f"({last_gap_ts}), got {row['vix_term_structure'].iloc[0]}"
+        )
+
+    def test_vix_term_structure_not_mixed_legs(self, multi_ticker_bars):
+        """vix_term_structure ratio is computed on dates both legs share, not mixed.
+
+        With the old independent-ffill approach, dropping VIX9D for 1 day while
+        keeping VIX3M would produce a ratio = ffilled_VIX9D / fresh_VIX3M.
+        With the new inner-join approach, the missing VIX9D day has no ratio
+        entry in the raw series; it is only recovered by ffilling the ratio
+        itself (i.e. carrying forward the previous day's ratio, which was computed
+        from both real values).  The scalar ratio that gets ffilled is therefore
+        always sourced from a day when BOTH legs were real.
+        We verify this indirectly: the feature value on the gap day must equal
+        the feature value on the preceding day (simple ffill of the ratio),
+        not a structurally different value from mixing legs.
+        """
+        from src.features.engine import compute_features
+
+        bars = {k: v.copy() for k, v in multi_ticker_bars.items()}
+
+        # Drop VIX9D bar on day index 15 only; VIX3M present.
+        vix9d = bars["^VIX9D"].copy()
+        missing_ts = vix9d["timestamp"].iloc[15]
+        prior_ts = vix9d["timestamp"].iloc[14]
+        bars["^VIX9D"] = vix9d.drop(index=15).reset_index(drop=True)
+
+        features = compute_features(bars)
+
+        gap_val = features.loc[features["timestamp"] == missing_ts, "vix_term_structure"].iloc[0]
+        prior_val = features.loc[features["timestamp"] == prior_ts, "vix_term_structure"].iloc[0]
+
+        # The gap day should carry the prior day's ratio (pure ffill of the ratio).
+        assert abs(gap_val - prior_val) < 1e-10, (
+            f"Expected gap day ratio to equal prior day ratio via ffill: "
+            f"gap={gap_val}, prior={prior_val}"
+        )
+
+
 class TestHolidayGapHandling:
     """Satellite series (VIX, TLT, HYG, LQD, DXY) occasionally miss bars when
     their venue is closed but SPY trades, or vice versa. A bare reindex leaves

@@ -74,3 +74,25 @@ class TestDiscordSending:
         notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
         notifier.send_shutdown("SIGINT received")
         mock_post.assert_called_once()
+
+    @patch("src.broker.discord.requests.post")
+    def test_rate_limit_429_logs_warning_no_exception(self, mock_post, caplog):
+        """HTTP 429 from Discord must log a warning and not raise."""
+        import logging
+        mock_post.return_value = MagicMock(status_code=429, text="rate limited")
+        notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
+        with caplog.at_level(logging.WARNING, logger="src.broker.discord"):
+            notifier.send_error("something happened")  # must not raise
+        assert any("429" in r.message for r in caplog.records), (
+            "Expected a warning log mentioning HTTP 429"
+        )
+
+    @patch("src.broker.discord.requests.post")
+    def test_400_bad_request_logs_warning_no_exception(self, mock_post, caplog):
+        """HTTP 400 from Discord must log a warning and not raise."""
+        import logging
+        mock_post.return_value = MagicMock(status_code=400, text="bad request")
+        notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
+        with caplog.at_level(logging.WARNING, logger="src.broker.discord"):
+            notifier.send_startup("paper")
+        assert any("400" in r.message for r in caplog.records)

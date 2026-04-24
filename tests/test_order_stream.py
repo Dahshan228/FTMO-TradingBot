@@ -3,11 +3,13 @@ from __future__ import annotations
 """Tests for src/broker/order_stream.py — async order/fill event stream."""
 
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.broker.order_stream import (
+    AlpacaOrderStream,
     MockOrderStream,
     OrderEvent,
     OrderEventStore,
@@ -23,6 +25,42 @@ def db():
     d.create_tables()
     yield d
     d.close()
+
+
+class TestAlpacaOrderStreamTimestamp:
+    def test_on_trade_update_produces_timezone_aware_timestamp(self):
+        """AlpacaOrderStream._on_trade_update must use datetime.now(timezone.utc)
+        so that the timestamp stored in order_events is timezone-aware."""
+        import asyncio
+
+        mock_stream = MagicMock()
+        mock_stream.subscribe_trade_updates = MagicMock()
+
+        with patch("src.broker.order_stream.AlpacaOrderStream.__init__", lambda self, *a, **kw: None):
+            stream = AlpacaOrderStream.__new__(AlpacaOrderStream)
+            stream._handlers = []
+
+        captured: list[OrderEvent] = []
+        stream._handlers.append(captured.append)
+
+        # Build a fake trade update
+        fake_order = MagicMock()
+        fake_order.id = "order-123"
+        fake_order.symbol = "SPY"
+        fake_order.side = "buy"
+        fake_order.qty = 10
+        fake_order.filled_qty = 10
+        fake_order.filled_avg_price = 470.5
+        fake_order.status = "filled"
+
+        fake_data = MagicMock()
+        fake_data.event = "fill"
+        fake_data.order = fake_order
+
+        asyncio.run(stream._on_trade_update(fake_data))
+        assert len(captured) == 1
+        ts = captured[0].timestamp
+        assert ts.tzinfo is not None, "Timestamp must be timezone-aware (got naive datetime)"
 
 
 class TestOrderEventStore:

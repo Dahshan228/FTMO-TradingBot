@@ -35,14 +35,19 @@ def kelly_size(
     -------
     float
         Position size as a fraction of account equity, in [0, max_position_pct].
+        Returns 0.0 when ``avg_loss <= 0`` (no loss data yet → no position;
+        sizing requires both win and loss history).
     """
     # Edge case: zero win rate — never bet.
     if win_rate <= 0:
         return 0.0
 
-    # Edge case: avg_loss <= 0 means unlimited upside with no defined loss.
+    # Edge case: avg_loss <= 0 means no loss history yet.  Sizing requires
+    # both win and loss history — return 0.0 (no position) rather than
+    # defaulting to the cap, which is aggressive and wrong early in live life
+    # or after a streak of pure winners.
     if avg_loss <= 0:
-        return max_position_pct
+        return 0.0
 
     r = avg_win / avg_loss
 

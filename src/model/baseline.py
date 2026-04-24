@@ -19,8 +19,20 @@ from typing import Iterable
 logger = logging.getLogger(__name__)
 
 
-def compute_baseline(scores: Iterable[float], model_path: str) -> dict:
-    """Compute mean/std/n over a set of signal scores."""
+def compute_baseline(
+    scores: Iterable[float],
+    model_path: str,
+    train_end_year: int | None = None,
+) -> dict:
+    """Compute mean/std/n over a set of signal scores.
+
+    Args:
+        scores: Signal scores from the model over training data only.
+        model_path: Path to the model file used to generate the scores.
+        train_end_year: Last calendar year (inclusive) of data used. Stored in
+            the JSON so future runs can verify the cutoff is consistent and warn
+            if the baseline was computed with a different OOS split.
+    """
     s = list(scores)
     if not s:
         raise ValueError("compute_baseline requires at least one score")
@@ -31,6 +43,7 @@ def compute_baseline(scores: Iterable[float], model_path: str) -> dict:
         "min": min(s),
         "max": max(s),
         "model_path": model_path,
+        "train_end_year": train_end_year,
         "computed_at": datetime.now().isoformat(),
     }
 

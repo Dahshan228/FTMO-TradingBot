@@ -70,20 +70,26 @@ class ControlBus:
         return int(cur.lastrowid)
 
     def claim_pending(self) -> list[Command]:
-        cur = self.db.conn.execute(
-            "SELECT id, command, args, status, created_at, created_by, executed_at, result "
-            "FROM control_commands WHERE status = 'pending' ORDER BY id ASC"
-        )
-        rows = cur.fetchall()
-        if not rows:
-            return []
-        ids = [r[0] for r in rows]
-        placeholders = ",".join("?" for _ in ids)
-        self.db.conn.execute(
-            f"UPDATE control_commands SET status = 'executing' WHERE id IN ({placeholders})",
-            ids,
-        )
-        self.db.conn.commit()
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.db.conn.execute(
+                "SELECT id, command, args, status, created_at, created_by, executed_at, result "
+                "FROM control_commands WHERE status = 'pending' ORDER BY id ASC"
+            )
+            rows = cur.fetchall()
+            if not rows:
+                self.db.conn.execute("COMMIT")
+                return []
+            ids = [r[0] for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            self.db.conn.execute(
+                f"UPDATE control_commands SET status = 'executing' WHERE id IN ({placeholders})",
+                ids,
+            )
+            self.db.conn.execute("COMMIT")
+        except Exception:
+            self.db.conn.execute("ROLLBACK")
+            raise
         return [self._row_to_command(r, status_override="executing") for r in rows]
 
     def mark_completed(self, command_id: int, result: str) -> None:

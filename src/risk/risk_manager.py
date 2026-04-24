@@ -6,8 +6,11 @@ from datetime import datetime, timedelta
 class RiskManager:
     """Stateful risk manager enforcing three independent trading halts:
 
-    - Kill switch: (realized + unrealized) cumulative loss >= kill_switch_pct
+    - Kill switch: peak-relative drawdown (realized equity) >= kill_switch_pct
       → halt permanently (only cleared by re-instantiation).
+      Peak is tracked on realized P&L only (``_peak_cumulative_pnl``); unrealized
+      spikes are deliberately excluded to avoid falsely ratcheting the peak on
+      fast intraday moves that immediately retrace.
     - Daily loss limit: (realized + unrealized) daily loss >= daily_loss_limit_pct
       → halt until reset_daily() is called.
     - Circuit breaker: N stop-loss exits within a rolling window → block for
@@ -34,6 +37,7 @@ class RiskManager:
 
         self._stop_loss_times: list[datetime] = []
         self._cumulative_pnl: float = 0.0
+        self._peak_cumulative_pnl: float = 0.0
         self._daily_pnl: float = 0.0
         self._unrealized_pnl: float = 0.0
         self._circuit_breaker_until: datetime | None = None
@@ -51,9 +55,21 @@ class RiskManager:
         Check order: kill_switch → daily_loss_limit → circuit_breaker. Both
         kill-switch and daily-loss include ``_unrealized_pnl`` so intraday
         drawdown on an open position trips limits before the stop fires.
+
+        Kill switch uses peak-relative drawdown: the threshold is measured from
+        the highest realized cumulative P&L seen since instantiation, not from
+        inception. This prevents a bot that earned +8% from absorbing -14% of
+        drawdown before halting at -6% net. The peak is tracked on realized P&L
+        only — unrealized spikes are excluded to avoid ratcheting the peak on
+        fast moves that immediately retrace.
         """
         # 1. Kill switch — permanent until re-instantiation
-        if (self._cumulative_pnl + self._unrealized_pnl) <= -abs(self._kill_switch_pct):
+        # Drawdown is measured from peak realized P&L (not from inception).
+        # Unrealized is included in the drawdown numerator so intraday losses
+        # trip the switch before the stop fires, but NOT included in the peak
+        # denominator to avoid false peak ratchets on transient spikes.
+        drawdown = (self._cumulative_pnl + self._unrealized_pnl) - self._peak_cumulative_pnl
+        if drawdown <= -abs(self._kill_switch_pct):
             return False, "kill_switch"
 
         # 2. Daily loss limit
@@ -72,13 +88,27 @@ class RiskManager:
         Only "stop_loss" exit_reason counts toward the circuit breaker.
         Unrealized P&L is cleared — the position that produced it is gone,
         and the live loop resets it to 0 anyway once engine.position is None.
+
+        The peak realized P&L is updated here (realized-only) so that transient
+        intraday unrealized spikes do not falsely ratchet the kill-switch peak.
         """
         self._cumulative_pnl += pnl
+        self._peak_cumulative_pnl = max(self._peak_cumulative_pnl, self._cumulative_pnl)
         self._daily_pnl += pnl
         self._unrealized_pnl = 0.0
 
         if exit_reason == "stop_loss":
             self._stop_loss_times.append(exit_time)
+
+    def peak_drawdown(self) -> float:
+        """Return current peak-relative drawdown as a signed fraction (<= 0).
+
+        Defined as ``(cumulative_pnl + unrealized_pnl) - peak_cumulative_pnl``.
+        A value of -0.06 means the account is 6% below its realized peak.
+        Returns 0.0 when the account is at or above peak.
+        Exposed for dashboard/metrics use.
+        """
+        return (self._cumulative_pnl + self._unrealized_pnl) - self._peak_cumulative_pnl
 
     def update_unrealized(self, pnl_fraction: float) -> None:
         """Set current unrealized P&L as account-weighted fraction.

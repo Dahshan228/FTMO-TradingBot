@@ -85,6 +85,9 @@ class BarAggregator:
 
         window = self._window_for(bar.timestamp)
 
+        if self._window_start is not None and window < self._window_start:
+            return None  # late bar; ignore
+
         if self._window_start is None:
             self._reset_with(bar)
             return None

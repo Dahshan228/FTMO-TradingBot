@@ -12,6 +12,15 @@ def compute_fold_shap(model: lgb.Booster, X_test: pd.DataFrame) -> dict[str, flo
     Uses the UP class (class 2) SHAP values — positive SHAP means
     the feature pushes the prediction toward UP.
 
+    Note on SHAP output space: ``TreeExplainer`` for LightGBM multiclass
+    returns SHAP values in **margin space** (raw log-odds before softmax),
+    not probability contributions. This is consistent across folds so sign
+    stability is still a valid stability signal; however, magnitudes should
+    not be interpreted as probability-space importances. To get
+    probability-space contributions pass ``model_output="probability"`` to
+    ``TreeExplainer`` when your SHAP version supports it (shap >= 0.40 with
+    LightGBM >= 3.x).
+
     Args:
         model: Trained LightGBM Booster.
         X_test: Test features DataFrame.
@@ -60,7 +69,7 @@ def stability_report(per_fold_shap: list[dict[str, float]]) -> dict:
         sign_flips = sum(1 for i in range(1, len(signs)) if signs[i] != signs[i - 1])
 
         mean_importance = float(np.mean([abs(v) for v in values]))
-        stable = sign_flips <= 1
+        stable = sign_flips == 0
 
         if not stable:
             all_stable = False

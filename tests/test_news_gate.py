@@ -163,3 +163,19 @@ class TestNewsGateEdgeCases:
         blocked2, event2 = gate.should_block(ts2)
         assert blocked2 is True
         assert "FOMC" in event2
+
+    def test_partial_corruption_fails_closed(self):
+        """One valid + one malformed entry: the whole calendar must be treated
+        as unavailable (fail-closed), not silently load only the valid entry."""
+        events = [
+            {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+            {"date": "BADDATE", "impact": "high"},  # missing 'time' and 'event'
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        assert gate.is_loaded is False
+        assert gate.load_error != ""
+        # Should block because calendar is unavailable
+        blocked, reason = gate.should_block(datetime(2026, 5, 13, 8, 0))
+        assert blocked is True
+        assert reason == "calendar_unavailable"

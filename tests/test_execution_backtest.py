@@ -412,3 +412,196 @@ def test_mtm_gate_blocks_new_entry_on_unrealized_drawdown():
     # assertion above (test_unrealized_pnl_feeds_risk_manager_each_bar)
     # already proves updates happen. Here we check the summary is valid.
     assert result.summary["num_trades"] >= 0
+
+
+# ---------------------------------------------------------------------------
+# Fix 3: EOD force-close on intraday datasets
+# ---------------------------------------------------------------------------
+
+def test_eod_close_fires_on_intraday_bars_spanning_two_days():
+    """Position opened on day 1 must be closed at day 2's first bar with
+    exit_reason='eod_close' when force_close_eod=True (the default) and the
+    dataset is intraday (multiple bars per calendar date).
+
+    Dataset: 8 bars, 4 per day.  Strong signal causes entry on bar 0 (day 1).
+    All stops disabled so only the EOD force-close can exit the position.
+    """
+    import pandas as pd
+    import numpy as np
+    from datetime import date, datetime, timedelta
+
+    # Build an intraday price series: 4 bars on day1, 4 bars on day2.
+    day1 = pd.Timestamp("2024-01-02")
+    day2 = pd.Timestamp("2024-01-03")
+    timestamps = [
+        day1 + pd.Timedelta(hours=9, minutes=30),
+        day1 + pd.Timedelta(hours=10),
+        day1 + pd.Timedelta(hours=10, minutes=30),
+        day1 + pd.Timedelta(hours=11),
+        day2 + pd.Timedelta(hours=9, minutes=30),
+        day2 + pd.Timedelta(hours=10),
+        day2 + pd.Timedelta(hours=10, minutes=30),
+        day2 + pd.Timedelta(hours=11),
+    ]
+    prices = pd.DataFrame({
+        "timestamp": timestamps,
+        "open":  [100.0] * 8,
+        "high":  [100.5] * 8,
+        "low":   [99.5]  * 8,
+        "close": [100.0] * 8,
+        "volume": [1_000_000] * 8,
+    })
+    signals = pd.Series([0.9] * 8)  # strong long signal every bar
+    atr = pd.Series([2.0] * 8)
+
+    cfg = _make_config()
+    # Disable all stops and cooldowns so only EOD close can end the position.
+    cfg["execution"]["atr_stop_loss_mult"] = 100.0
+    cfg["execution"]["atr_take_profit_mult"] = 100.0
+    cfg["execution"]["trailing_stop_pct"] = 1.0
+    cfg["execution"]["partial_profit_threshold"] = 10.0
+    cfg["execution"]["time_stop_bars"] = 1000
+    cfg["execution"]["cooldown_bars"] = 0
+    cfg["execution"]["cooldown_minutes"] = 0
+
+    result = run_backtest(prices, signals, atr, cfg, cost_bps=0.0, slippage_bps=0.0,
+                          force_close_eod=True)
+
+    # There must be exactly one trade (the EOD close on day 2 bar 0).
+    eod_trades = [t for t in result.trades if t.get("exit_reason") == "eod_close"]
+    assert len(eod_trades) >= 1, (
+        f"Expected at least one eod_close trade; got reasons: "
+        f"{[t['exit_reason'] for t in result.trades]}"
+    )
+    # The eod_close must have fired on a day-2 bar (bar index 4).
+    assert eod_trades[0]["exit_bar"] == 4, (
+        f"eod_close should fire on bar 4 (first bar of day 2), got {eod_trades[0]['exit_bar']}"
+    )
+
+
+def test_eod_close_noop_on_daily_bar_dataset():
+    """On a daily-bar dataset (one bar per date), force_close_eod has no effect
+    because there are no same-day bars to roll over from.  The position closes
+    only via the engine's normal stop/signal logic (or end-of-data close).
+    """
+    prices, signals, atr = _trending_up_data(n=20)
+    cfg = _make_config()
+    # Keep default stops — position will close naturally.
+    result_eod_on  = run_backtest(prices, signals, atr, cfg, force_close_eod=True)
+    result_eod_off = run_backtest(prices, signals, atr, cfg, force_close_eod=False)
+
+    # On a daily-bar dataset EOD close should be a no-op: same trade count.
+    assert result_eod_on.summary["num_trades"] == result_eod_off.summary["num_trades"]
+    # And no eod_close trades in either run.
+    for t in result_eod_on.trades:
+        assert t.get("exit_reason") != "eod_close"
+
+
+# ---------------------------------------------------------------------------
+# Fix 4: Partial-profit trades must not double-charge entry slippage
+# ---------------------------------------------------------------------------
+
+def test_partial_trade_total_cost_equals_full_close_cost():
+    """Total cost deducted across a partial+remainder sequence must equal
+    the round-trip cost of a single full close for the same notional.
+
+    We run two configs that are identical except:
+      A) partial_profit_threshold=0.02 (fires at +2%) → partial + remainder
+      B) partial_profit_threshold=10.0 (never fires)   → full close only
+
+    Both positions have the same entry_price and the costs charged should sum
+    to the same one round-trip fraction (entry + exit, no double-charge).
+
+    The test focuses on cost values in the trade log, not on pnl, so that
+    market-return differences don't affect the assertion.
+    """
+    # Build a controlled price series: enter at 100, rise to 103 (triggers
+    # 2% partial), hold flat, then close via time stop.
+    n = 40
+    dates = pd.bdate_range("2024-01-02", periods=n)
+    close = np.concatenate([
+        np.full(5, 100.0),         # entry zone
+        np.linspace(100, 103, 5),  # rise to partial threshold
+        np.full(30, 103.0),        # hold flat after partial
+    ])
+    high  = close + 0.3
+    low   = close - 0.3
+    prices = pd.DataFrame({
+        "timestamp": dates,
+        "open":   close,
+        "high":   high,
+        "low":    low,
+        "close":  close,
+        "volume": np.full(n, 1_000_000),
+    })
+    signals = pd.Series([0.9] * n, index=dates)
+    atr     = pd.Series(np.full(n, 1.5), index=dates)
+
+    cost_bps_val    = 10.0
+    slippage_bps_val = 2.0
+
+    def _base_cfg():
+        cfg = _make_config()
+        cfg["execution"]["atr_stop_loss_mult"]    = 100.0
+        cfg["execution"]["atr_take_profit_mult"]  = 100.0
+        cfg["execution"]["trailing_stop_pct"]     = 1.0
+        cfg["execution"]["cooldown_bars"]         = 0
+        cfg["execution"]["cooldown_minutes"]      = 0
+        cfg["execution"]["time_stop_bars"]        = 20  # exits after 20 bars
+        cfg["execution"]["partial_profit_pct"]    = 0.50
+        return cfg
+
+    # Config A: partial fires at +2%.
+    cfg_a = _base_cfg()
+    cfg_a["execution"]["partial_profit_threshold"] = 0.02
+
+    # Config B: partial never fires.
+    cfg_b = _base_cfg()
+    cfg_b["execution"]["partial_profit_threshold"] = 10.0
+
+    result_a = run_backtest(
+        prices, signals, atr, cfg_a,
+        cost_bps=cost_bps_val,
+        slippage_bps=slippage_bps_val,
+        slippage_atr_scale=0.0,   # disable vol-scaling for determinism
+    )
+    result_b = run_backtest(
+        prices, signals, atr, cfg_b,
+        cost_bps=cost_bps_val,
+        slippage_bps=slippage_bps_val,
+        slippage_atr_scale=0.0,
+    )
+
+    # Both runs must have produced at least one full position cycle.
+    assert len(result_a.trades) >= 1, "Config A produced no trades"
+    assert len(result_b.trades) >= 1, "Config B produced no trades"
+
+    # Sum costs over the legs that belong to the FIRST position in each run.
+    # Config A: first position = partial leg + remainder leg.
+    # Config B: first position = single full-close leg.
+    # Identify the first position by entry_bar of the first trade.
+    first_entry_bar_a = result_a.trades[0]["entry_bar"]
+    legs_a = [t for t in result_a.trades if t["entry_bar"] == first_entry_bar_a]
+
+    first_entry_bar_b = result_b.trades[0]["entry_bar"]
+    legs_b = [t for t in result_b.trades if t["entry_bar"] == first_entry_bar_b]
+
+    total_cost_a = sum(t["cost"] * t["size"] for t in legs_a)
+    total_cost_b = sum(t["cost"] * t["size"] for t in legs_b)
+
+    # The round-trip cost fraction (no vol scaling).
+    expected_rt = (cost_bps_val + 2.0 * slippage_bps_val) / 10_000.0
+    # Full position size times expected round-trip = total expected cost.
+    full_size_a = sum(t["size"] for t in legs_a)
+    full_size_b = sum(t["size"] for t in legs_b)
+
+    # Both sizes should equal each other (same Kelly params).
+    assert full_size_a == pytest.approx(full_size_b, rel=0.01), (
+        f"Position sizes differ: A={full_size_a}, B={full_size_b}"
+    )
+
+    # Total cost for partial path must equal total cost for full-close path.
+    assert total_cost_a == pytest.approx(total_cost_b, rel=0.01), (
+        f"Partial-path total cost ({total_cost_a:.6f}) != full-close cost "
+        f"({total_cost_b:.6f}). Entry slippage may be double-charged."
+    )

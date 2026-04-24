@@ -46,9 +46,17 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
     # --- Volatility features (1-4) ---
     features["vix_level"] = _reindex_ffill(vix["close"], spy.index)
-    features["vix_term_structure"] = (
-        _reindex_ffill(vix9d["close"], spy.index) / _reindex_ffill(vix3m["close"], spy.index)
+
+    # vix_term_structure: compute ratio on the raw series joined on common dates
+    # (inner join) so both legs always come from the same trading day. Ffilling
+    # independently could pair a fresh numerator with a stale denominator (or
+    # vice versa) during data outages, producing structurally wrong ratio values.
+    # After computing the ratio on real shared dates, reindex+ffill the scalar
+    # ratio to SPY's index with the standard gap limit.
+    features["vix_term_structure"] = _ratio_then_ffill(
+        vix9d["close"], vix3m["close"], spy.index
     )
+
     features["rv_iv_spread"] = _rv_iv_spread(spy, vix)
     features["atr_norm"] = _atr_norm(spy)
 
@@ -59,7 +67,16 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     features["hyg_lqd_spread"] = (
         _reindex_ffill(hyg["close"], spy.index) - _reindex_ffill(lqd["close"], spy.index)
     )
-    features["dxy_momentum_5d"] = _reindex_ffill(dxy["close"], spy.index).pct_change(5)
+
+    # dxy_momentum_5d: compute pct_change(5) on the original DXY series FIRST
+    # (before reindexing to SPY's calendar), then reindex+ffill the resulting
+    # momentum values with a tight 1-day limit.  This ensures momentum is always
+    # computed on real DXY moves; ffilling the raw close across a gap and then
+    # calling pct_change would return ~0 over the flat block, making the feature
+    # read "no DXY momentum" during exactly the macro-shock periods that caused
+    # the data gap.
+    dxy_momentum_raw = dxy["close"].pct_change(5)
+    features["dxy_momentum_5d"] = _reindex_ffill(dxy_momentum_raw, spy.index, max_gap=1)
 
     # --- Price/volume features (8-12) ---
     features["volume_change"] = spy["volume"] / spy["volume"].rolling(20).mean()
@@ -77,6 +94,27 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
     features = features.reset_index().rename(columns={"index": "timestamp"})
     return features
+
+
+def _ratio_then_ffill(
+    numerator: pd.Series,
+    denominator: pd.Series,
+    target_index: pd.Index,
+    max_gap: int = _MAX_SATELLITE_GAP_DAYS,
+) -> pd.Series:
+    """Compute numerator/denominator on their shared dates, then reindex+ffill.
+
+    Both series are aligned on their common dates via an inner join before the
+    ratio is computed.  This prevents the asymmetry that arises from ffilling
+    each leg independently: if one series is stale and the other is fresh, the
+    ratio would be structurally wrong during data outages.  The scalar ratio is
+    then reindexed to ``target_index`` with the normal ffill gap limit.
+    """
+    combined = pd.concat(
+        [numerator.rename("num"), denominator.rename("den")], axis=1, join="inner"
+    )
+    ratio = combined["num"] / combined["den"]
+    return _reindex_ffill(ratio, target_index, max_gap=max_gap)
 
 
 def _atr_norm(spy: pd.DataFrame) -> pd.Series:

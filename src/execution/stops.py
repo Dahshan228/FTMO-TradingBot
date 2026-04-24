@@ -160,6 +160,11 @@ def check_stops(
             threshold_price = state.entry_price * (1.0 + state.partial_profit_threshold)
             if high >= threshold_price:
                 state.partial_taken = True
+                # Re-anchor SL to breakeven after locking in partial profit.
+                # A winner should not be allowed to close below entry — the
+                # trailing stop still tightens further as price rises but can
+                # never loosen below this floor.
+                state.stop_loss_price = state.entry_price
                 return StopResult(
                     reason="partial_profit",
                     exit_price=threshold_price,
@@ -169,6 +174,8 @@ def check_stops(
             threshold_price = state.entry_price * (1.0 - state.partial_profit_threshold)
             if low <= threshold_price:
                 state.partial_taken = True
+                # Re-anchor SL to breakeven (entry price) for the short side.
+                state.stop_loss_price = state.entry_price
                 return StopResult(
                     reason="partial_profit",
                     exit_price=threshold_price,

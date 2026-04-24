@@ -87,6 +87,7 @@ class TestKillSwitch:
         assert reason == ""
 
     def test_blocks_at_limit(self):
+        # From inception (peak=0), losing 6% should trip the kill switch.
         rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.15)
         rm.record_exit(-0.04, "stop_loss", BASE_TIME)
         rm.record_exit(-0.03, "stop_loss", BASE_TIME + timedelta(minutes=5))
@@ -102,6 +103,62 @@ class TestKillSwitch:
         allowed, reason = rm.can_trade(BASE_TIME + timedelta(hours=24))
         assert allowed is False
         assert reason == "kill_switch"
+
+    def test_kill_switch_peak_relative_fires_after_profitable_run(self):
+        """Kill switch must fire when drawdown from peak exceeds threshold,
+        even when net cumulative P&L is still positive.
+
+        Scenario: earn +8%, then lose 7% from that peak → net is +1% but
+        drawdown from peak is 7% which exceeds the 6% kill switch.
+        Old from-inception logic would NOT fire here (net is positive).
+        """
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.50)
+        # Profitable run: peak rises to +8%
+        rm.record_exit(0.08, "take_profit", BASE_TIME)
+        assert rm._peak_cumulative_pnl == pytest.approx(0.08)
+        # Trade allowed; net is +8%, drawdown from peak = 0
+        allowed, _ = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is True
+        # Drawdown: lose 7% realized → cumulative is +1%, peak is still +8%
+        # drawdown = 0.01 - 0.08 = -0.07 which exceeds -0.06 threshold
+        rm.record_exit(-0.07, "stop_loss", BASE_TIME + timedelta(minutes=10))
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=15))
+        assert allowed is False
+        assert reason == "kill_switch"
+
+    def test_kill_switch_peak_not_ratcheted_by_unrealized_spike(self):
+        """Transient unrealized gains must NOT advance the peak used in the
+        kill-switch calculation.
+
+        Scenario: account earns +2% realized (peak = 0.02), then an open
+        position shows +10% unrealized (spike). If the spike were to set
+        peak=0.12 and then unwinds to -0.03 unrealized, the kill-switch
+        would see drawdown = (0.02 + -0.03) - 0.12 = -0.13, far exceeding
+        the 6% threshold and falsely halting the bot.
+        """
+        rm = make_manager(kill_switch_pct=0.06, daily_loss_limit_pct=0.50)
+        # Realized gain: peak should be set to 0.02
+        rm.record_exit(0.02, "take_profit", BASE_TIME)
+        assert rm._peak_cumulative_pnl == pytest.approx(0.02)
+        # Transient unrealized spike — must NOT change peak
+        rm.update_unrealized(0.10)
+        assert rm._peak_cumulative_pnl == pytest.approx(0.02), (
+            "peak must not advance due to unrealized P&L"
+        )
+        # Spike retraces to a modest unrealized loss
+        rm.update_unrealized(-0.03)
+        # drawdown = (0.02 + -0.03) - 0.02 = -0.03, within 6% threshold → allowed
+        allowed, reason = rm.can_trade(BASE_TIME + timedelta(minutes=5))
+        assert allowed is True
+        assert reason == ""
+
+    def test_peak_drawdown_method_returns_correct_value(self):
+        """peak_drawdown() must return signed fraction relative to realized peak."""
+        rm = make_manager(kill_switch_pct=0.20, daily_loss_limit_pct=0.50)
+        rm.record_exit(0.10, "take_profit", BASE_TIME)
+        rm.update_unrealized(-0.04)
+        # drawdown = (0.10 + -0.04) - 0.10 = -0.04
+        assert rm.peak_drawdown() == pytest.approx(-0.04)
 
 
 # ---------------------------------------------------------------------------

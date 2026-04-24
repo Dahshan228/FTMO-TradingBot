@@ -255,7 +255,7 @@ def main() -> None:
         logger.info(f"Restored position: {saved_pos.side} at {saved_pos.entry_price}")
         engine.position = saved_pos
 
-    cum_pnl, daily_pnl = state_manager.load_risk_state()
+    cum_pnl, daily_pnl, unrealized_pnl, peak_cum_pnl = state_manager.load_risk_state()
     last_trade_time = state_manager.load_last_trade_time()
     cb_times, cb_until = state_manager.load_circuit_breaker()
 
@@ -284,7 +284,15 @@ def main() -> None:
         daily_pnl = 0.0
         cb_times = []
         cb_until = None
-        state_manager.save_risk_state(cum_pnl, 0.0)
+        # Preserve unrealized + peak across the daily reset; they're not
+        # daily concepts. Stale unrealized is cleared by the next bar's
+        # mark-to-market anyway.
+        state_manager.save_risk_state(
+            cum_pnl,
+            0.0,
+            unrealized_pnl=unrealized_pnl,
+            peak_cumulative_pnl=peak_cum_pnl,
+        )
         state_manager.save_circuit_breaker([], None)
 
     if cum_pnl != 0.0:
@@ -293,6 +301,15 @@ def main() -> None:
     if daily_pnl != 0.0:
         engine._risk_manager._daily_pnl = daily_pnl
         logger.info(f"Restored daily P&L: {daily_pnl:.4f}")
+    if unrealized_pnl != 0.0:
+        engine._risk_manager._unrealized_pnl = unrealized_pnl
+        logger.info(f"Restored unrealized P&L: {unrealized_pnl:.4f}")
+    # Always restore peak — it may be 0.0 (cold start) or a real value.
+    # Without this, a profitable history would silently reset its peak
+    # to 0 on restart and the kill switch would become more permissive.
+    engine._risk_manager._peak_cumulative_pnl = max(peak_cum_pnl, cum_pnl)
+    if peak_cum_pnl != 0.0:
+        logger.info(f"Restored peak cumulative P&L: {peak_cum_pnl:.4f}")
 
     if last_trade_time is not None:
         engine._last_trade_time = last_trade_time

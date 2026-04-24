@@ -72,8 +72,13 @@ def test_kelly_fraction_scales_down():
     assert tenth == pytest.approx(full * 0.10)
 
 
-def test_zero_avg_loss_returns_max():
-    """avg_loss=0 with win_rate=1.0 → return max_position_pct."""
+def test_zero_avg_loss_returns_zero():
+    """avg_loss=0 means no loss history yet → return 0.0, not the cap.
+
+    Early in live life or after a winning streak avg_loss can be 0.  Sizing
+    at the cap (10%) in that situation is aggressive and wrong — we have no
+    calibrated loss estimate, so the safe fallback is no position.
+    """
     result = kelly_size(
         win_rate=1.0,
         avg_win=0.02,
@@ -81,7 +86,7 @@ def test_zero_avg_loss_returns_max():
         kelly_fraction=0.25,
         max_position_pct=0.10,
     )
-    assert result == pytest.approx(0.10)
+    assert result == pytest.approx(0.0)
 
 
 def test_zero_win_rate_returns_zero():
