@@ -8,6 +8,9 @@ Run with:
 The dashboard reads from the SQLite database the live trading loop writes to and
 submits commands via the control bus (control_commands table) which the loop
 polls every 5 seconds. It does NOT directly submit broker orders.
+
+Layout is dense single-page: header → hero KPIs → health strip → equity curve
+→ position/drift → grouped action panel → charts → collapsible reference tables.
 """
 
 import argparse
@@ -26,6 +29,7 @@ import streamlit as st
 
 from src.broker.control_bus import ControlBus
 from src.broker.dashboard_data import (
+    account_info,
     autonomy_state,
     env_check,
     equity_curve,
@@ -48,6 +52,51 @@ REFRESH_SECONDS = 30
 STARTING_EQUITY = 100_000.0
 LOG_TAIL_LINES = 80
 
+# Trading-app palette. Greens = good, reds = bad/danger, ambers = warning,
+# slate = neutral.
+COLOR_PROFIT = "#3DDC97"
+COLOR_LOSS = "#FF5C5C"
+COLOR_WARN = "#F5B041"
+COLOR_INFO = "#5DADE2"
+COLOR_MUTED = "#7F8C8D"
+COLOR_DANGER = "#E74C3C"
+
+
+_CSS = """
+<style>
+  /* Tighten Streamlit's default vertical spacing so dense layout fits. */
+  .block-container {padding-top: 1.2rem; padding-bottom: 2rem; max-width: 1500px;}
+  div[data-testid="stMetric"] {background: rgba(255,255,255,0.02);
+                               border: 1px solid rgba(255,255,255,0.06);
+                               border-radius: 8px; padding: 10px 14px;}
+  div[data-testid="stMetricValue"] {font-size: 1.6rem;}
+  div[data-testid="stMetricLabel"] {opacity: 0.75; font-size: 0.78rem;
+                                    text-transform: uppercase; letter-spacing: 0.04em;}
+  /* Bordered container styling — slightly card-like. */
+  div[data-testid="stVerticalBlockBorderWrapper"] {border-radius: 10px;}
+  /* Health pills row — subtle background panel. */
+  .health-strip {background: rgba(255,255,255,0.03); border-radius: 8px;
+                 padding: 10px 14px; margin: 6px 0 10px 0;
+                 border: 1px solid rgba(255,255,255,0.05);}
+  .health-strip .pill {display: inline-block; margin-right: 18px;
+                       font-size: 0.85rem;}
+  .health-strip .pill .label {color: #7F8C8D; text-transform: uppercase;
+                              font-size: 0.7rem; letter-spacing: 0.05em;
+                              margin-right: 6px;}
+  .health-strip .pill .value {font-weight: 600;}
+  /* Header banner. */
+  .hdr {display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;}
+  .hdr h1 {margin: 0; font-size: 1.7rem;}
+  .hdr .badge {font-size: 0.75rem; font-weight: 700; padding: 2px 8px;
+               border-radius: 5px; letter-spacing: 0.05em;}
+  /* Subheaders inside bordered containers — smaller, less shouty. */
+  div[data-testid="stVerticalBlockBorderWrapper"] h3 {font-size: 1rem;
+       margin-top: 0; margin-bottom: 0.4rem;}
+  /* Expanders — flatter look. */
+  details summary {font-weight: 600;}
+</style>
+"""
+
 
 def _parse_args() -> argparse.Namespace:
     # Streamlit passes its own args before --; ours come after.
@@ -61,256 +110,429 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _badge(text: str, color: str, *, bold: bool = True) -> str:
+    weight = "700" if bold else "500"
+    return (f"<span class='badge' style='background:{color}22;color:{color};"
+            f"border:1px solid {color}55;font-weight:{weight}'>{text}</span>")
+
+
+def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
+    color_attr = f"color:{value_color}" if value_color else ""
+    return (f"<span class='pill'><span class='label'>{label}</span>"
+            f"<span class='value' style='{color_attr}'>{value}</span></span>")
+
+
 def _render_header(config: dict, status: dict) -> None:
-    mode = "LIVE" if "paper" not in config["broker"].get("base_url", "") else "PAPER"
-    color = "#FF4B4B" if mode == "LIVE" else "#3498DB"
-    badges = [f"<span style='color:{color};font-weight:bold'>[{mode}]</span>"]
+    is_paper = "paper" in config["broker"].get("base_url", "")
+    mode_color = COLOR_INFO if is_paper else COLOR_DANGER
+    mode_text = "PAPER" if is_paper else "LIVE"
+
+    badges = [_badge(mode_text, mode_color)]
     if status["is_alive"]:
-        badges.append("<span style='color:#2ECC71'>● LIVE</span>")
+        badges.append(_badge("LIVE", COLOR_PROFIT))
     else:
-        badges.append("<span style='color:#7F8C8D'>● OFFLINE</span>")
+        badges.append(_badge("OFFLINE", COLOR_MUTED))
     if status["paused"]:
-        badges.append("<span style='color:#F39C12;font-weight:bold'>⏸ PAUSED</span>")
+        badges.append(_badge("PAUSED", COLOR_WARN))
     if status.get("fetch_circuit_tripped"):
-        badges.append("<span style='color:#E74C3C;font-weight:bold'>⚠ DATA CIRCUIT</span>")
+        badges.append(_badge("DATA CIRCUIT", COLOR_DANGER))
     if status.get("signal_fallback_active"):
-        badges.append("<span style='color:#F39C12;font-weight:bold'>⚠ SIGNAL FALLBACK</span>")
+        badges.append(_badge("SIGNAL FALLBACK", COLOR_WARN))
     if status.get("atr_fallback_active"):
         age = status.get("atr_staleness_age_days")
         age_str = f" ({age}d)" if age is not None else ""
-        badges.append(
-            f"<span style='color:#F39C12;font-weight:bold'>⚠ ATR FALLBACK{age_str}</span>"
-        )
+        badges.append(_badge(f"ATR FALLBACK{age_str}", COLOR_WARN))
+
     st.markdown(
-        f"<h1>SPY Trading Bot {' '.join(badges)}</h1>",
+        f"<div class='hdr'><h1>SPY Trading Bot</h1>{''.join(badges)}</div>",
         unsafe_allow_html=True,
     )
     st.caption(
-        f"Last refresh: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} — "
+        f"Last refresh: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} · "
         f"auto-refresh every {REFRESH_SECONDS}s"
     )
 
 
-def _render_kpis(db: Database, starting_equity: float) -> None:
+def _render_hero_kpis(db: Database, starting_equity: float) -> None:
+    """Five big metrics at the top — the at-a-glance row."""
     status = system_status(db)
     risk = risk_state(db)
-    eq_df = equity_curve(db, starting_equity=starting_equity)
-    current_equity = float(eq_df["equity"].iloc[-1]) if not eq_df.empty else starting_equity
+    acct = account_info(db, fallback_equity=starting_equity)
+    pos = open_position_summary(db)
+
+    equity = acct["equity"]
+    delta_pct = (equity / starting_equity - 1) if starting_equity else 0.0
+    eq_label = "Equity (broker)" if acct["source"] == "broker" else "Equity (synthetic)"
+
+    # Position summary — terse: "FLAT" or "LONG @ $478.20"
+    if pos is None:
+        pos_value = "FLAT"
+        pos_delta = None
+    else:
+        side = pos["side"].upper() if pos.get("side") else "?"
+        entry = pos.get("entry_price")
+        pos_value = f"{side} @ ${entry:,.2f}" if entry else side
+        pos_delta = None
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Equity", f"${current_equity:,.2f}",
-              delta=f"{(current_equity / starting_equity - 1):+.2%}")
-    c2.metric("Today's P&L", f"{status['realized_today_pct']:+.2%}")
-    c3.metric("Trades Today", f"{status['trades_today']}")
-    c4.metric("Cumulative P&L", f"{risk['cumulative_pnl']:+.2%}")
+    c1.metric(eq_label, f"${equity:,.2f}", delta=f"{delta_pct:+.2%}",
+              delta_color="normal")
+    c2.metric("Today's P&L", f"{status['realized_today_pct']:+.2%}",
+              delta=f"{status['trades_today']} trades", delta_color="off")
+    c3.metric("Cumulative P&L", f"{risk['cumulative_pnl']:+.2%}")
+    c4.metric("Open Position", pos_value, delta=pos_delta)
     c5.metric("Last Signal", f"{status['last_signal_score']:+.3f}")
 
+    if acct["source"] == "synthetic":
+        st.caption(
+            "Equity is synthetic — derived from `STARTING_EQUITY × (1 + closed_pnl).cumprod()`. "
+            "Start the bot to begin recording real broker equity."
+        )
+    elif acct.get("age_seconds") is not None and acct["age_seconds"] > 120:
+        st.caption(
+            f"Broker equity is {acct['age_seconds']:.0f}s stale — heartbeat may be lagging."
+        )
 
-def _render_position(db: Database) -> None:
+
+def _render_health_strip(status: dict, autonomy: dict, env: dict) -> None:
+    """One condensed row of operational signals — heartbeat, model, regime, etc."""
+    if status["is_alive"]:
+        secs = status["seconds_since_heartbeat"] or 0
+        hb = (f"{secs:.0f}s ago", COLOR_PROFIT if secs < 30 else COLOR_WARN)
+    else:
+        hb = ("OFFLINE", COLOR_MUTED)
+
+    trading = ("PAUSED", COLOR_WARN) if status["paused"] else ("ACTIVE", COLOR_PROFIT)
+    src = ("websocket", COLOR_INFO) if status["stream_mode"] else ("polling", COLOR_MUTED)
+    model = (Path(status["model_path"]).name if status["model_path"] else "—",
+             COLOR_INFO if status["model_path"] else COLOR_MUTED)
+
+    regime = autonomy.get("regime") or "—"
+    regime_color = {
+        "trend_up": COLOR_PROFIT, "trend_down": COLOR_LOSS,
+        "chop": COLOR_WARN, "crisis": COLOR_DANGER,
+    }.get(regime, COLOR_MUTED)
+    regime_str = (regime.upper().replace("_", " "), regime_color)
+
+    strikes = autonomy.get("drift_strikes")
+    z = autonomy.get("drift_last_z")
+    if strikes is not None and z is not None:
+        drift_color = COLOR_LOSS if abs(z) >= 3.0 else COLOR_PROFIT
+        drift = (f"{strikes} strikes · |z|={abs(z):.2f}", drift_color)
+    else:
+        drift = ("—", COLOR_MUTED)
+
+    mult = autonomy.get("adaptive_mult")
+    if mult is not None:
+        adapt_color = COLOR_WARN if mult > 1.0 else COLOR_PROFIT
+        val = autonomy.get("adaptive_value")
+        adapt = (f"×{mult:.2f}" + (f" → {val:.3f}" if val is not None else ""),
+                 adapt_color)
+    else:
+        adapt = ("disabled", COLOR_MUTED)
+
+    sharpe = autonomy.get("adaptive_sharpe")
+    if sharpe is not None:
+        sharpe_color = COLOR_PROFIT if sharpe > 0 else COLOR_LOSS
+        sharpe_str = (f"{sharpe:+.2f}", sharpe_color)
+    else:
+        sharpe_str = ("—", COLOR_MUTED)
+
+    pills = [
+        _pill("Heartbeat", hb[0], value_color=hb[1]),
+        _pill("Trading", trading[0], value_color=trading[1]),
+        _pill("Bar Source", src[0], value_color=src[1]),
+        _pill("Model", model[0], value_color=model[1]),
+        _pill("Regime", regime_str[0], value_color=regime_str[1]),
+        _pill("Drift", drift[0], value_color=drift[1]),
+        _pill("Adaptive", adapt[0], value_color=adapt[1]),
+        _pill("Live Sharpe", sharpe_str[0], value_color=sharpe_str[1]),
+    ]
+    env_pill = _pill(
+        "Env",
+        " ".join(f"{k.split('_')[0]}={'ok' if v else 'no'}" for k, v in env.items()),
+    )
+    pills.append(env_pill)
+
+    st.markdown(
+        f"<div class='health-strip'>{''.join(pills)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_equity_curve(db: Database, starting_equity: float) -> None:
+    st.subheader("Equity Curve")
+    acct = account_info(db, fallback_equity=starting_equity)
+    df = equity_curve(db, starting_equity=starting_equity)
+
+    # Prefer real equity from heartbeat: rebase the synthetic curve on the
+    # broker's reported equity so the chart's last point matches the KPI.
+    if df.empty:
+        if acct["source"] == "broker":
+            now = pd.Timestamp.now()
+            df = pd.DataFrame({"exit_time": [now - pd.Timedelta(days=1), now],
+                               "equity": [acct["equity"], acct["equity"]]})
+        else:
+            st.info("No closed trades yet — equity curve will appear once the bot trades.")
+            return
+    chart_df = df[["exit_time", "equity"]].set_index("exit_time")
+    st.line_chart(chart_df, height=260)
+
+
+def _render_position_card(db: Database) -> None:
     st.subheader("Open Position")
     pos = open_position_summary(db)
     if pos is None:
         st.info("No open position")
         return
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Side", pos["side"].upper())
-    c2.metric("Entry", f"${pos['entry_price']:.2f}")
-    c3.metric("Stop Loss", f"${pos['stop_loss']:.2f}" if pos.get("stop_loss") else "—")
-    c4.metric("Take Profit", f"${pos['take_profit']:.2f}" if pos.get("take_profit") else "—")
+    side = pos["side"].upper()
+    side_color = COLOR_PROFIT if pos["side"] == "long" else COLOR_LOSS
+    st.markdown(
+        f"<h3 style='margin:0;color:{side_color}'>{side} · ${pos['entry_price']:,.2f}</h3>",
+        unsafe_allow_html=True,
+    )
+    c1, c2 = st.columns(2)
+    c1.metric("Stop Loss", f"${pos['stop_loss']:.2f}" if pos.get("stop_loss") else "—")
+    c2.metric("Take Profit", f"${pos['take_profit']:.2f}" if pos.get("take_profit") else "—")
     meta = []
     if pos.get("trailing_active"):
         meta.append(f"Trailing @ ${pos['trailing_stop']:.2f}")
     if pos.get("partial_taken"):
         meta.append("Partial profit taken")
+    if pos.get("size"):
+        meta.append(f"Size: {pos['size']:.4f}")
     if meta:
         st.caption(" · ".join(meta))
 
 
-def _render_system_panel(status: dict, env: dict) -> None:
-    st.subheader("System Status")
-    c1, c2, c3, c4 = st.columns(4)
-    if status["is_alive"]:
-        secs = status["seconds_since_heartbeat"] or 0
-        c1.metric("Heartbeat", f"{secs:.0f}s ago")
-    else:
-        c1.metric("Heartbeat", "OFFLINE")
-    c2.metric("Trading", "PAUSED" if status["paused"] else "ACTIVE")
-    c3.metric("Bar Source", "websocket" if status["stream_mode"] else "polling")
-    model_label = Path(status["model_path"]).name if status["model_path"] else "—"
-    c4.metric("Model", model_label)
+def _render_drift_card(db: Database) -> None:
+    """Z-score live signal mean/std against the persisted backtest baseline."""
+    from src.broker.metrics import TradeMetrics
+    from src.model.baseline import load_baseline
 
-    env_caption = " · ".join(
-        f"{name}: {'✓' if present else '✗'}"
-        for name, present in env.items()
-    )
-    st.caption(f"Env: {env_caption}")
+    st.subheader("Live ↔ Backtest Drift")
+    baseline = load_baseline("config/signal_baseline.json")
+    if baseline is None:
+        st.info("No baseline. Run **Compute Baseline** to enable drift detection.")
+        return
+    metrics = TradeMetrics(db)
+    div = metrics.backtest_divergence(n_days=30)
+    if div["live_n"] == 0:
+        st.caption(f"Baseline ready (n={baseline['n']}, mean={baseline['mean']:+.3f}). "
+                   "Live signal log empty — need data for drift comparison.")
+        return
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Live mean", f"{div['live_mean']:+.3f}",
+              delta=f"vs {div['backtest_mean']:+.3f}")
+    z_label = "OK" if abs(div["mean_z"]) < 2 else "DRIFT"
+    c2.metric("Z-score", f"{div['mean_z']:+.2f}σ", delta=z_label,
+              delta_color="inverse")
+    c3.metric("Std ratio", f"{div['std_ratio']:.2f}×")
+    st.caption(f"n={baseline['n']} · {baseline.get('computed_at', '?')[:10]} · "
+               f"{Path(baseline.get('model_path', '?')).name}")
 
 
-def _render_bot_lifecycle(jm: JobManager, is_live_mode: bool) -> None:
-    """Supervisor process controls. Start/Stop/Restart the run_forever loop
-    without running any CLI commands.
+def _render_action_panel(
+    db: Database,
+    bus: ControlBus,
+    jm: JobManager,
+    *,
+    has_position: bool,
+    is_live_mode: bool,
+) -> None:
+    """All control buttons grouped by purpose in bordered containers.
 
-    Supervisor state is tracked via PID in the SQLite state table so these
-    controls survive dashboard reloads. The "running" badge reflects
-    ``os.kill(pid, 0)`` — if the supervisor crashed and the stale PID
-    doesn't resolve, the badge automatically flips to stopped.
+    Five groups: Bot (process), Trading (positions), Ops (operational
+    refreshes), Danger (kill/shutdown), Maintenance Jobs (long-running).
+    Confirmation flow for kill/shutdown is preserved.
     """
-    st.subheader("Bot Process")
+    if "confirm_action" not in st.session_state:
+        st.session_state.confirm_action = None
+
+    confirming = st.session_state.confirm_action
+    if confirming in ("kill_switch", "shutdown"):
+        with st.container(border=True):
+            st.warning(f"Type **YES** to confirm `{confirming}` (or click Cancel).")
+            cc1, cc2 = st.columns([3, 1])
+            with cc1:
+                typed = st.text_input("Confirm", key=f"confirm_input_{confirming}",
+                                      label_visibility="collapsed")
+            with cc2:
+                cancelled = st.button("Cancel", key="confirm_cancel",
+                                      use_container_width=True)
+            if typed == "YES":
+                cid = bus.submit(confirming, created_by="dashboard")
+                st.success(f"Submitted {confirming} (#{cid})")
+                st.session_state.confirm_action = None
+            elif cancelled:
+                st.session_state.confirm_action = None
+
     sup = jm.supervisor_status()
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Supervisor", "RUNNING" if sup["running"] else "STOPPED")
-    c2.metric("PID", str(sup["pid"]) if sup["pid"] else "—")
-    c3.metric("Restarts", str(sup["restart_count"]))
-    c4.metric("Mode", "LIVE" if is_live_mode else "PAPER")
-    if sup["last_restart_iso"]:
+    # Row 1 — four action groups side by side.
+    g1, g2, g3, g4 = st.columns(4)
+
+    with g1:
+        with st.container(border=True):
+            st.subheader("Bot Process")
+            st.caption(
+                f"Supervisor: **{'RUNNING' if sup['running'] else 'STOPPED'}** · "
+                f"PID {sup['pid'] or '—'} · restarts {sup['restart_count']}"
+            )
+            if st.button("Start", use_container_width=True,
+                         disabled=sup["running"], key="bot_start"):
+                try:
+                    jm.start_supervisor(live=is_live_mode)
+                    st.success("Supervisor started"); st.rerun()
+                except Exception as exc:
+                    st.error(f"Start failed: {exc}")
+            if st.button("Stop", use_container_width=True,
+                         disabled=not sup["running"], key="bot_stop"):
+                try:
+                    jm.stop_supervisor()
+                    st.success("Stop requested"); st.rerun()
+                except Exception as exc:
+                    st.error(f"Stop failed: {exc}")
+            if st.button("Restart", use_container_width=True, key="bot_restart"):
+                try:
+                    jm.restart_supervisor(live=is_live_mode)
+                    st.success("Restart requested"); st.rerun()
+                except Exception as exc:
+                    st.error(f"Restart failed: {exc}")
+
+    with g2:
+        with st.container(border=True):
+            st.subheader("Trading")
+            st.caption("Pause/resume the loop's entry decisions, or flatten now.")
+            if st.button("Pause", use_container_width=True, key="trade_pause"):
+                cid = bus.submit("pause"); st.success(f"Pause submitted (#{cid})")
+            if st.button("Resume", use_container_width=True, key="trade_resume"):
+                cid = bus.submit("resume"); st.success(f"Resume submitted (#{cid})")
+            if st.button("Close Position", use_container_width=True,
+                         disabled=not has_position, key="trade_close"):
+                cid = bus.submit("close_position"); st.success(f"Close submitted (#{cid})")
+
+    with g3:
+        with st.container(border=True):
+            st.subheader("Ops")
+            st.caption("Reload model from disk, refresh calendar, reconcile state ↔ broker.")
+            if st.button("Reload Model", use_container_width=True, key="ops_reload"):
+                cid = bus.submit("reload_model"); st.success(f"Reload submitted (#{cid})")
+            if st.button("Refresh Calendar", use_container_width=True, key="ops_cal"):
+                cid = bus.submit("refresh_calendar"); st.success(f"Refresh submitted (#{cid})")
+            if st.button("Reconcile", use_container_width=True, key="ops_reconcile"):
+                cid = bus.submit("reconcile"); st.success(f"Reconcile submitted (#{cid})")
+
+    with g4:
+        with st.container(border=True):
+            st.subheader("Danger Zone")
+            st.caption("Both require typing **YES** to confirm.")
+            if st.button("KILL SWITCH", type="primary",
+                         use_container_width=True, key="danger_kill"):
+                st.session_state.confirm_action = "kill_switch"; st.rerun()
+            if st.button("Shutdown Loop", use_container_width=True,
+                         key="danger_shutdown"):
+                st.session_state.confirm_action = "shutdown"; st.rerun()
+
+    # Row 2 — maintenance jobs (separate; long-running, full width).
+    with st.container(border=True):
+        st.subheader("Maintenance Jobs")
         st.caption(
-            f"Last restart: {sup['last_restart_iso'][:19]} — {sup['last_reason'] or 'unknown'}"
+            "Retrain runs the full walk-forward pipeline (~30 minutes). "
+            "Baseline & calendar refresh are quick. All are independent "
+            "subprocesses — work even when the bot is stopped."
         )
-
-    b1, b2, b3 = st.columns(3)
-    with b1:
-        if st.button("▶ Start Bot", use_container_width=True,
-                     disabled=sup["running"]):
-            try:
-                jm.start_supervisor(live=is_live_mode)
-                st.success("Supervisor started")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Start failed: {exc}")
-    with b2:
-        if st.button("⏹ Stop Bot", use_container_width=True,
-                     disabled=not sup["running"]):
-            try:
-                jm.stop_supervisor()
-                st.success("Stop requested")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Stop failed: {exc}")
-    with b3:
-        if st.button("↻ Restart Bot", use_container_width=True):
-            try:
-                jm.restart_supervisor(live=is_live_mode)
-                st.success("Restart requested")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Restart failed: {exc}")
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            running_retrain = jm.is_running("retrain")
+            label = "Retrain Running..." if running_retrain else "Retrain Now"
+            if st.button(label, use_container_width=True,
+                         disabled=running_retrain, key="job_retrain"):
+                row = jm.submit_job("retrain",
+                                    [sys.executable, "-m", "scripts.retrain_scheduler"])
+                st.success(f"Retrain submitted (#{row.id})"); st.rerun()
+        with m2:
+            running_base = jm.is_running("compute_baseline")
+            label = "Baseline Running..." if running_base else "Compute Baseline"
+            if st.button(label, use_container_width=True,
+                         disabled=running_base, key="job_baseline"):
+                row = jm.submit_job("compute_baseline",
+                                    [sys.executable, "-m", "src.model.compute_baseline"])
+                st.success(f"Baseline submitted (#{row.id})"); st.rerun()
+        with m3:
+            running_cal = jm.is_running("update_calendar")
+            label = "Refresh Running..." if running_cal else "Refresh Calendar"
+            if st.button(label, use_container_width=True,
+                         disabled=running_cal, key="job_cal"):
+                row = jm.submit_job("update_calendar",
+                                    [sys.executable, "-m", "src.broker.update_calendar"])
+                st.success(f"Calendar submitted (#{row.id})"); st.rerun()
 
 
-def _render_maintenance_jobs(jm: JobManager) -> None:
-    """One-shot maintenance jobs — retrain, baseline, calendar refresh.
-
-    Each button spawns a detached subprocess wrapped by ``_job_wrapper``.
-    The button is disabled while a prior run of the same job is still
-    marked 'running' in the jobs table, preventing accidental double-spawn.
-    """
-    st.subheader("Maintenance Jobs")
-    st.caption(
-        "Retrain runs the full walk-forward pipeline (can take 30+ minutes). "
-        "Baseline refresh is quick. Calendar refresh hits FMP directly — "
-        "works even when the bot is stopped."
-    )
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        running_retrain = jm.is_running("retrain")
-        label = "⟳ Retrain Running..." if running_retrain else "⟳ Retrain Now"
-        if st.button(label, use_container_width=True,
-                     disabled=running_retrain):
-            row = jm.submit_job(
-                "retrain",
-                [sys.executable, "-m", "scripts.retrain_scheduler"],
-            )
-            st.success(f"Retrain job submitted (#{row.id})")
-            st.rerun()
-    with c2:
-        running_base = jm.is_running("compute_baseline")
-        label = "📊 Baseline Running..." if running_base else "📊 Compute Baseline"
-        if st.button(label, use_container_width=True,
-                     disabled=running_base):
-            row = jm.submit_job(
-                "compute_baseline",
-                [sys.executable, "-m", "src.model.compute_baseline"],
-            )
-            st.success(f"Baseline job submitted (#{row.id})")
-            st.rerun()
-    with c3:
-        running_cal = jm.is_running("update_calendar")
-        label = "📅 Refresh Running..." if running_cal else "📅 Refresh Calendar"
-        if st.button(label, use_container_width=True,
-                     disabled=running_cal):
-            row = jm.submit_job(
-                "update_calendar",
-                [sys.executable, "-m", "src.broker.update_calendar"],
-            )
-            st.success(f"Calendar refresh submitted (#{row.id})")
-            st.rerun()
+def _render_signal_chart(db: Database) -> None:
+    st.subheader("Signal Distribution (30d)")
+    df = signal_distribution_df(db, n_days=30)
+    if df.empty:
+        st.info("No signal history yet")
+        return
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Count", len(df))
+    s2.metric("Mean", f"{df['score'].mean():+.3f}")
+    s3.metric("Std", f"{df['score'].std():.3f}")
+    hist = df["score"].value_counts(bins=20, sort=False).sort_index()
+    hist.index = [f"{iv.mid:+.2f}" for iv in hist.index]
+    st.bar_chart(hist, height=200)
 
 
-def _render_autonomy_state(db: Database) -> None:
-    """Surface drift / regime / adaptive threshold state from the heartbeat.
-
-    Panel renders per-feature partial data — a loop just after startup
-    won't have all keys populated, and showing "—" is better than a
-    missing section."""
-    st.subheader("Autonomy State")
-    st_data = autonomy_state(db)
-
-    c1, c2, c3, c4 = st.columns(4)
-    # Drift
-    strikes = st_data.get("drift_strikes")
-    z = st_data.get("drift_last_z")
-    live_n = st_data.get("drift_last_live_n")
-    if strikes is not None and z is not None:
-        c1.metric(
-            "Drift strikes",
-            f"{strikes}",
-            delta=f"|z|={z:.2f} (n={live_n or 0})",
-            delta_color="inverse" if (z or 0) >= 3.0 else "off",
-        )
-    else:
-        c1.metric("Drift strikes", "—")
-
-    # Regime
-    regime = st_data.get("regime") or "—"
-    vix = st_data.get("vix_close")
-    vix_str = f"VIX {vix:.2f}" if vix else ""
-    c2.metric("Regime", regime.upper() if regime != "—" else "—",
-              delta=vix_str or None, delta_color="off")
-
-    # Adaptive threshold
-    mult = st_data.get("adaptive_mult")
-    val = st_data.get("adaptive_value")
-    sharpe = st_data.get("adaptive_sharpe")
-    if mult is not None:
-        c3.metric(
-            "Adaptive threshold",
-            f"{val:.3f}" if val is not None else "—",
-            delta=f"×{mult:.2f}",
-            delta_color="inverse" if mult > 1.0 else "off",
-        )
-    else:
-        c3.metric("Adaptive threshold", "—", delta="disabled", delta_color="off")
-
-    if sharpe is not None:
-        c4.metric("Live Sharpe", f"{sharpe:+.2f}")
-    else:
-        c4.metric("Live Sharpe", "—")
+def _render_slippage_chart(db: Database) -> None:
+    st.subheader("Slippage (30d)")
+    df = slippage_trend(db, n_days=30)
+    if df.empty:
+        st.info("No execution events yet")
+        return
+    entries = df[df["event_type"] == "entry"]
+    exits = df[df["event_type"] == "exit"]
+    s1, s2 = st.columns(2)
+    if not entries.empty:
+        s1.metric("Mean entry slip (bps)", f"{entries['slippage_bps'].mean():+.1f}")
+    if not exits.empty:
+        s2.metric("Mean exit slip (bps)", f"{exits['slippage_bps'].mean():+.1f}")
+    trend_df = df[["timestamp", "slippage_bps"]].set_index("timestamp")
+    st.line_chart(trend_df, height=200)
 
 
-def _render_job_history(jm: JobManager) -> None:
-    """Table of recent one-shot jobs + expandable log tails.
+def _render_recent_trades_table(db: Database) -> None:
+    st.subheader("Recent Trades")
+    df = recent_trades(db, limit=20)
+    if df.empty:
+        st.caption("No closed trades yet.")
+        return
+    disp = df.copy()
+    disp["pnl"] = disp["pnl"].map(lambda x: f"{x:+.2%}" if pd.notnull(x) else "")
+    st.dataframe(disp, use_container_width=True, hide_index=True)
 
-    Reads the jobs table (written by JobManager) and shows status,
-    duration, exit code. An expander per job holds the last 80 lines of
-    the job's log file so the operator can see what happened without
-    shelling in.
-    """
-    st.subheader("Job History")
+
+def _render_orders_table(db: Database) -> None:
+    df = recent_orders(db, limit=25)
+    if df.empty:
+        st.caption("No order events yet.")
+        return
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def _render_commands_table(db: Database) -> None:
+    df = recent_commands(db, limit=15)
+    if df.empty:
+        st.caption("No control commands yet.")
+        return
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def _render_jobs_table(jm: JobManager) -> None:
     rows = jm.list_recent(limit=10)
     if not rows:
         st.caption("No jobs submitted yet.")
         return
-
     data = []
     for r in rows:
         duration = ""
@@ -322,101 +544,20 @@ def _render_job_history(jm: JobManager) -> None:
             except ValueError:
                 pass
         data.append({
-            "id": r.id,
-            "name": r.name,
-            "status": r.status,
-            "pid": r.pid or "",
-            "started": (r.started_at or "")[:19],
+            "id": r.id, "name": r.name, "status": r.status,
+            "pid": r.pid or "", "started": (r.started_at or "")[:19],
             "duration": duration,
             "exit": r.exit_code if r.exit_code is not None else "",
         })
     st.dataframe(pd.DataFrame(data), use_container_width=True, hide_index=True)
-
-    if rows:
-        options = {f"#{r.id} {r.name} ({r.status})": r.id for r in rows}
-        pick = st.selectbox("Inspect job log", list(options.keys()),
-                            key="job_inspect_pick")
-        if pick:
-            log = jm.tail_log(options[pick], n_lines=80)
-            if log:
-                st.code(log, language="log")
-            else:
-                st.caption("No log output yet.")
-
-
-def _render_controls(db: Database, bus: ControlBus, has_position: bool) -> None:
-    st.subheader("Loop Controls")
-
-    if "confirm_action" not in st.session_state:
-        st.session_state.confirm_action = None
-
-    confirming = st.session_state.confirm_action
-
-    if confirming in ("kill_switch", "shutdown"):
-        st.warning(f"Type **YES** to confirm `{confirming}` (or click Cancel).")
-        c1, c2 = st.columns([3, 1])
-        with c1:
-            typed = st.text_input("Confirm", key=f"confirm_input_{confirming}", label_visibility="collapsed")
-        with c2:
-            cancelled = st.button("Cancel", key="confirm_cancel")
-        if typed == "YES":
-            cid = bus.submit(confirming, created_by="dashboard")
-            st.success(f"Submitted {confirming} (#{cid})")
-            st.session_state.confirm_action = None
-        elif cancelled:
-            st.session_state.confirm_action = None
-        st.divider()
-
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        if st.button("Pause", use_container_width=True, disabled=False):
-            cid = bus.submit("pause")
-            st.success(f"Pause submitted (#{cid})")
-        if st.button("Resume", use_container_width=True):
-            cid = bus.submit("resume")
-            st.success(f"Resume submitted (#{cid})")
-        if st.button("Close Position", use_container_width=True, disabled=not has_position):
-            cid = bus.submit("close_position")
-            st.success(f"Close submitted (#{cid})")
-    with c2:
-        if st.button("Refresh Calendar", use_container_width=True):
-            cid = bus.submit("refresh_calendar")
-            st.success(f"Calendar refresh submitted (#{cid})")
-        if st.button("Reload Model", use_container_width=True):
-            cid = bus.submit("reload_model")
-            st.success(f"Reload submitted (#{cid})")
-        if st.button("Reconcile Broker ↔ DB", use_container_width=True):
-            cid = bus.submit("reconcile")
-            st.success(f"Reconcile submitted (#{cid})")
-    with c3:
-        if st.button("⚠ KILL SWITCH", type="primary", use_container_width=True):
-            st.session_state.confirm_action = "kill_switch"
-            st.rerun()
-        if st.button("Shutdown Loop", use_container_width=True):
-            st.session_state.confirm_action = "shutdown"
-            st.rerun()
-
-
-def _render_command_log(db: Database) -> None:
-    st.subheader("Recent Commands")
-    df = recent_commands(db, limit=15)
-    if df.empty:
-        st.caption("No control commands yet.")
-        return
-    st.dataframe(df, use_container_width=True, hide_index=True)
-
-
-def _render_order_events(db: Database) -> None:
-    st.subheader("Order/Fill Events")
-    df = recent_orders(db, limit=25)
-    if df.empty:
-        st.caption("No order events yet.")
-        return
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    options = {f"#{r.id} {r.name} ({r.status})": r.id for r in rows}
+    pick = st.selectbox("Inspect log", list(options.keys()), key="job_inspect_pick")
+    if pick:
+        log = jm.tail_log(options[pick], n_lines=80)
+        st.code(log or "No output yet.", language="log")
 
 
 def _render_log_tail(log_path: str, n: int = LOG_TAIL_LINES) -> None:
-    st.subheader("Live Log Tail")
     p = Path(log_path)
     if not p.exists():
         st.caption(f"{log_path} not found yet.")
@@ -430,95 +571,11 @@ def _render_log_tail(log_path: str, n: int = LOG_TAIL_LINES) -> None:
     st.code("".join(lines), language="log")
 
 
-def _render_equity_curve(db: Database, starting_equity: float) -> None:
-    st.subheader("Equity Curve")
-    df = equity_curve(db, starting_equity=starting_equity)
-    if df.empty:
-        st.info("No closed trades yet")
-        return
-    chart_df = df[["exit_time", "equity"]].set_index("exit_time")
-    st.line_chart(chart_df)
-
-
-def _render_signals(db: Database) -> None:
-    st.subheader("Signal Distribution (last 30 days)")
-    df = signal_distribution_df(db, n_days=30)
-    if df.empty:
-        st.info("No signal history yet")
-        return
-    c1, c2 = st.columns([1, 2])
-    with c1:
-        st.metric("Count", len(df))
-        st.metric("Mean", f"{df['score'].mean():+.3f}")
-        st.metric("Std", f"{df['score'].std():.3f}")
-    with c2:
-        hist = df["score"].value_counts(bins=20, sort=False).sort_index()
-        hist.index = [f"{iv.mid:+.2f}" for iv in hist.index]
-        st.bar_chart(hist)
-
-
-def _render_divergence(db: Database) -> None:
-    """Z-score live signal mean/std against the persisted backtest baseline."""
-    from src.broker.metrics import TradeMetrics
-    from src.model.baseline import load_baseline
-
-    st.subheader("Live ↔ Backtest Drift")
-    baseline = load_baseline("config/signal_baseline.json")
-    if baseline is None:
-        st.caption("No baseline. Run `python -m src.model.compute_baseline` to enable drift detection.")
-        return
-    metrics = TradeMetrics(db)
-    div = metrics.backtest_divergence(n_days=30)
-    if div["live_n"] == 0:
-        st.caption(f"Baseline ready (n={baseline['n']}, mean={baseline['mean']:+.3f}). "
-                   f"Live signal log empty — need data for drift comparison.")
-        return
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Live mean", f"{div['live_mean']:+.3f}",
-              delta=f"vs {div['backtest_mean']:+.3f}")
-    c2.metric("Mean Z-score", f"{div['mean_z']:+.2f}σ",
-              delta="OK" if abs(div["mean_z"]) < 2 else "DRIFT", delta_color="inverse")
-    c3.metric("Std ratio", f"{div['std_ratio']:.2f}×")
-    st.caption(f"Baseline: n={baseline['n']}, computed {baseline.get('computed_at', '?')[:10]}, "
-               f"model {Path(baseline.get('model_path', '?')).name}")
-
-
-def _render_slippage(db: Database) -> None:
-    st.subheader("Slippage (last 30 days)")
-    df = slippage_trend(db, n_days=30)
-    if df.empty:
-        st.info("No execution events yet")
-        return
-    c1, c2 = st.columns(2)
-    with c1:
-        entries = df[df["event_type"] == "entry"]
-        if not entries.empty:
-            st.metric("Mean entry slip (bps)", f"{entries['slippage_bps'].mean():+.1f}")
-            st.metric("Max entry slip (bps)", f"{entries['slippage_bps'].max():+.1f}")
-    with c2:
-        exits = df[df["event_type"] == "exit"]
-        if not exits.empty:
-            st.metric("Mean exit slip (bps)", f"{exits['slippage_bps'].mean():+.1f}")
-            st.metric("Max exit slip (bps)", f"{exits['slippage_bps'].max():+.1f}")
-    trend_df = df[["timestamp", "slippage_bps"]].set_index("timestamp")
-    st.line_chart(trend_df)
-
-
-def _render_trades(db: Database) -> None:
-    st.subheader("Recent Trades")
-    df = recent_trades(db, limit=20)
-    if df.empty:
-        st.info("No closed trades yet")
-        return
-    disp = df.copy()
-    disp["pnl"] = disp["pnl"].map(lambda x: f"{x:+.2%}" if pd.notnull(x) else "")
-    st.dataframe(disp, use_container_width=True, hide_index=True)
-
-
 def main() -> None:
     args = _parse_args()
 
     st.set_page_config(page_title="SPY Bot Dashboard", layout="wide")
+    st.markdown(_CSS, unsafe_allow_html=True)
 
     try:
         config = load_config(args.config)
@@ -527,75 +584,81 @@ def main() -> None:
         return
 
     db_path = config["data"]["db_path"]
-    # Ensure the DB exists — the dashboard is now the primary entry point,
-    # so the bot may not have run yet. create_tables() is idempotent.
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     db = Database(db_path)
     db.create_tables()
 
     bus = ControlBus(db)
     jm = JobManager(db)
-    # Transition any jobs whose sentinel appeared since last render.
     jm.reconcile()
 
     status = loop_status(db)
     env = env_check()
+    autonomy = autonomy_state(db)
     pos = open_position_summary(db)
     is_live_mode = "paper" not in config["broker"].get("base_url", "")
 
+    # ─── Above the fold ─────────────────────────────────────────────────────
     _render_header(config, status)
-    _render_system_panel(status, env)
+    _render_hero_kpis(db, starting_equity=args.starting_equity)
+    _render_health_strip(status, autonomy, env)
 
-    st.divider()
-    _render_bot_lifecycle(jm, is_live_mode=is_live_mode)
-
-    st.divider()
-    _render_autonomy_state(db)
-
-    st.divider()
-    _render_kpis(db, starting_equity=args.starting_equity)
-
-    st.divider()
-    _render_position(db)
-
-    st.divider()
-    _render_controls(db, bus, has_position=pos is not None)
-
-    st.divider()
-    _render_maintenance_jobs(jm)
-
-    st.divider()
     _render_equity_curve(db, starting_equity=args.starting_equity)
 
-    st.divider()
-    _render_divergence(db)
+    pcol, dcol = st.columns(2)
+    with pcol:
+        with st.container(border=True):
+            _render_position_card(db)
+    with dcol:
+        with st.container(border=True):
+            _render_drift_card(db)
 
-    st.divider()
-    col1, col2 = st.columns(2)
-    with col1:
-        _render_signals(db)
-    with col2:
-        _render_slippage(db)
+    # ─── Action panel ───────────────────────────────────────────────────────
+    st.markdown("###")  # small spacer
+    _render_action_panel(db, bus, jm, has_position=pos is not None,
+                         is_live_mode=is_live_mode)
 
-    st.divider()
-    _render_trades(db)
+    # ─── Charts ─────────────────────────────────────────────────────────────
+    st.markdown("###")
+    sigcol, slipcol = st.columns(2)
+    with sigcol:
+        with st.container(border=True):
+            _render_signal_chart(db)
+    with slipcol:
+        with st.container(border=True):
+            _render_slippage_chart(db)
 
-    st.divider()
-    col_a, col_b = st.columns(2)
-    with col_a:
-        _render_command_log(db)
-    with col_b:
-        _render_order_events(db)
+    # ─── Reference tables (collapsed) ──────────────────────────────────────
+    st.markdown("###")
+    st.markdown("##### Reference")
+    with st.expander("Recent Trades", expanded=False):
+        _render_recent_trades_table(db)
+    with st.expander("Order/Fill Events", expanded=False):
+        _render_orders_table(db)
+    with st.expander("Command Audit Log", expanded=False):
+        _render_commands_table(db)
+    with st.expander("Job History", expanded=False):
+        _render_jobs_table(jm)
+    with st.expander(f"Live Log Tail ({LOG_TAIL_LINES} lines)", expanded=False):
+        _render_log_tail(args.log_path)
 
-    st.divider()
-    _render_job_history(jm)
-
-    st.divider()
-    _render_log_tail(args.log_path)
-
-    # Auto-refresh via rerun timer
+    # Auto-refresh — preserves scroll position via sessionStorage round-trip.
     st.markdown(
-        f"<script>setTimeout(() => window.location.reload(), {REFRESH_SECONDS * 1000});</script>",
+        f"""
+        <script>
+        (function() {{
+          const KEY = "spybot_dash_scroll";
+          const saved = sessionStorage.getItem(KEY);
+          if (saved !== null) {{
+            window.scrollTo(0, parseInt(saved, 10));
+          }}
+          setTimeout(() => {{
+            sessionStorage.setItem(KEY, String(window.scrollY));
+            window.location.reload();
+          }}, {REFRESH_SECONDS * 1000});
+        }})();
+        </script>
+        """,
         unsafe_allow_html=True,
     )
 

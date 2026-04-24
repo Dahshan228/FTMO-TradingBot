@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from src.broker.dashboard_data import (
+    account_info,
     env_check,
     equity_curve,
     loop_status,
@@ -312,6 +313,41 @@ class TestRecentCommands:
         df = recent_commands(db)
         assert len(df) == 2
         assert set(df["command"]) == {"pause", "resume"}
+
+
+class TestAccountInfo:
+    def test_returns_synthetic_when_state_empty(self):
+        db = _make_db()
+        info = account_info(db, fallback_equity=100_000)
+        assert info["source"] == "synthetic"
+        assert info["equity"] == 100_000
+        assert info["cash"] is None
+        assert info["last_updated"] is None
+
+    def test_returns_broker_values_when_state_populated(self):
+        db = _make_db()
+        now_iso = datetime.now().isoformat()
+        db.set_state("account_equity", "98453.21")
+        db.set_state("account_cash", "12345.67")
+        db.set_state("account_buying_power", "150000.00")
+        db.set_state("account_equity_iso", now_iso)
+
+        info = account_info(db, fallback_equity=100_000)
+        assert info["source"] == "broker"
+        assert info["equity"] == pytest.approx(98453.21)
+        assert info["cash"] == pytest.approx(12345.67)
+        assert info["buying_power"] == pytest.approx(150000.00)
+        assert info["last_updated"] is not None
+        assert info["age_seconds"] is not None
+        assert info["age_seconds"] < 5  # just written
+
+    def test_corrupt_equity_falls_back_silently(self):
+        db = _make_db()
+        db.set_state("account_equity", "not-a-number")
+        info = account_info(db, fallback_equity=100_000)
+        # Source still 'broker' (state was present) but equity falls back
+        assert info["source"] == "broker"
+        assert info["equity"] == 100_000
 
 
 class TestEnvCheck:

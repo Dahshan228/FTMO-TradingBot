@@ -243,6 +243,64 @@ def env_check() -> dict:
     }
 
 
+def account_info(db: Database, fallback_equity: float) -> dict:
+    """Real broker equity/cash, written by the live loop's heartbeat.
+
+    Returns ``source="broker"`` when state has data, ``"synthetic"`` when
+    falling back to ``fallback_equity`` (no live loop has run yet, or the
+    broker call has been failing). The dashboard uses ``source`` to label
+    the value so the operator can tell apart "$100k start placeholder"
+    from real account equity.
+    """
+    eq_raw = db.get_state("account_equity")
+    cash_raw = db.get_state("account_cash")
+    bp_raw = db.get_state("account_buying_power")
+    iso_raw = db.get_state("account_equity_iso")
+
+    if eq_raw is None:
+        return {
+            "equity": float(fallback_equity),
+            "cash": None,
+            "buying_power": None,
+            "last_updated": None,
+            "age_seconds": None,
+            "source": "synthetic",
+        }
+
+    try:
+        equity = float(eq_raw)
+    except ValueError:
+        equity = float(fallback_equity)
+
+    try:
+        cash = float(cash_raw) if cash_raw else None
+    except ValueError:
+        cash = None
+
+    try:
+        buying_power = float(bp_raw) if bp_raw else None
+    except ValueError:
+        buying_power = None
+
+    last_updated = None
+    age_seconds = None
+    if iso_raw:
+        try:
+            last_updated = datetime.fromisoformat(iso_raw)
+            age_seconds = (datetime.now() - last_updated).total_seconds()
+        except ValueError:
+            pass
+
+    return {
+        "equity": equity,
+        "cash": cash,
+        "buying_power": buying_power,
+        "last_updated": last_updated,
+        "age_seconds": age_seconds,
+        "source": "broker",
+    }
+
+
 def autonomy_state(db: Database) -> dict:
     """Read the heartbeat-written autonomy state for dashboard display.
 

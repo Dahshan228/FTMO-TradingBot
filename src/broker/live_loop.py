@@ -2447,6 +2447,21 @@ class LiveTradingLoop:
                 self._state.set_state("adaptive_threshold_mult", "")
                 self._state.set_state("adaptive_threshold_value", "")
                 self._state.set_state("adaptive_threshold_sharpe", "")
+            # Wrap the broker call separately so an Alpaca blip doesn't drop
+            # the heartbeat itself — equity is nice-to-have for the dashboard,
+            # not load-bearing for liveness.
+            try:
+                acct = self._broker.get_account()
+                self._state.set_state("account_equity", f"{acct.equity:.2f}")
+                self._state.set_state("account_cash", f"{acct.cash:.2f}")
+                self._state.set_state(
+                    "account_buying_power", f"{acct.buying_power:.2f}"
+                )
+                self._state.set_state(
+                    "account_equity_iso", self._now().isoformat()
+                )
+            except Exception as e:
+                logger.warning(f"heartbeat: get_account failed: {e}")
             self._save_halt_flags()
             self._clear_repeated_failure("heartbeat")
         except Exception as e:
