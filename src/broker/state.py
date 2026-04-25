@@ -24,6 +24,17 @@ class StateManager:
         """Write an arbitrary key-value pair to the state table."""
         self._db.set_state(key, value)
 
+    def set_state_many(self, items: dict[str, str]) -> None:
+        """Batch-write multiple key-value pairs in one transaction.
+
+        Heartbeat-style writers should prefer this over many set_state calls
+        because each individual call commits its own transaction; on a busy
+        SQLite WAL the per-call commit serializes against other writers
+        (websocket bar handler, control bus). Batching ~20 keys cuts the
+        write-lock contention window proportionally.
+        """
+        self._db.set_state_many(items)
+
     def get_state(self, key: str) -> str | None:
         """Read an arbitrary key-value pair from the state table."""
         return self._db.get_state(key)

@@ -782,11 +782,15 @@ class TestFillAwareCommit:
 
         # Simulate deep unrealized drawdown past the 6% kill switch.
         loop._engine._risk_manager.update_unrealized(-0.07)
-        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+        halted, pending_flatten = loop._check_mtm_kill_switch(
+            datetime(2026, 4, 17, 10, 0)
+        )
 
         assert halted is True
         assert loop._killed is True
         assert loop._paused is True
+        # No flatten when flatten_on_halt is False.
+        assert pending_flatten is None
         assert loop._notifier.send_error.called
 
     def test_mtm_kill_switch_flattens_when_enabled(self):
@@ -817,10 +821,21 @@ class TestFillAwareCommit:
         )
         loop._engine._risk_manager.update_unrealized(-0.07)
 
-        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+        halted, pending_flatten = loop._check_mtm_kill_switch(
+            datetime(2026, 4, 17, 10, 0)
+        )
+        # _check_mtm_kill_switch now defers the actual flatten to its caller
+        # (run outside the decision lock so a 5s broker fill-wait can't block
+        # other bar handlers). Mirror that wiring here so we still test the
+        # full flatten path end-to-end.
+        if pending_flatten is not None:
+            loop._flatten_on_halt_now(
+                datetime(2026, 4, 17, 10, 0), halt_reason=pending_flatten
+            )
 
         assert halted is True
         assert loop._killed is True
+        assert pending_flatten == "mtm_kill_switch"
         # A sell order was submitted to close the long.
         assert any(o.side == "sell" for o in adapter.order_history)
         # Engine state cleared after the flatten.
@@ -855,10 +870,14 @@ class TestFillAwareCommit:
         # Daily loss but not kill: unrealized between daily_loss (3%) and kill (6%).
         loop._engine._risk_manager.update_unrealized(-0.04)
 
-        halted = loop._check_mtm_kill_switch(datetime(2026, 4, 17, 10, 0))
+        halted, pending_flatten = loop._check_mtm_kill_switch(
+            datetime(2026, 4, 17, 10, 0)
+        )
 
         assert halted is True
         assert loop._paused is True
+        # flatten_on_halt is False, so no flatten queued.
+        assert pending_flatten is None
         # No close submitted — the existing stop/trailing logic is left in place.
         assert len(adapter.order_history) == 0
         assert loop._engine.position is not None
@@ -2100,7 +2119,11 @@ class TestComputeSignal:
         db = Database(tmp.name)
         db.create_tables()
 
-        bars = _multi_ticker_bars(n=120)
+        # Need >=200 bars for SMA-200 (regime classifier input). The regime
+        # feature now propagates NaN cleanly when any input is missing, so a
+        # too-short fixture produces an all-NaN regime_score and dropna kills
+        # every row before the signal can be scored.
+        bars = _multi_ticker_bars(n=260)
         # Replace the last row's timestamp with "today+1" for every ticker so any
         # row past today should be dropped. Since we have plenty of earlier
         # settled bdays, the signal should still be computable.

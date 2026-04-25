@@ -115,19 +115,34 @@ class NewsGate:
             return []
 
         events = []
+        skipped: list[str] = []
         for entry in raw:
             if entry.get("impact") != "high":
                 continue
             try:
                 dt = datetime.strptime(f"{entry['date']} {entry['time']}", "%Y-%m-%d %H:%M")
-                dt = dt.replace(tzinfo=self._tz)
+                # Honor explicit timezone field when present (FMP-fetched entries
+                # are written with timezone="America/New_York"); otherwise fall
+                # back to the gate's configured tz so legacy entries stay valid.
+                entry_tz_name = entry.get("timezone")
+                if entry_tz_name:
+                    try:
+                        dt = dt.replace(tzinfo=ZoneInfo(entry_tz_name)).astimezone(self._tz)
+                    except Exception:
+                        dt = dt.replace(tzinfo=self._tz)
+                else:
+                    dt = dt.replace(tzinfo=self._tz)
                 events.append((dt, entry["event"]))
             except (KeyError, ValueError) as e:
-                msg = f"Malformed calendar entry detected — treating calendar as unavailable: {entry} — {e}"
-                logger.error(msg)
-                self._is_loaded = False
-                self._load_error = str(e)
-                return []
+                # Skip the bad row but keep the rest. Failing the entire calendar
+                # on a single typo'd row blocks all trading until manual fix —
+                # too brittle when calendars come from third-party providers.
+                logger.warning(f"Skipping malformed calendar entry: {entry} — {e}")
+                skipped.append(f"{entry}: {e}")
+                continue
         self._is_loaded = True
-        self._load_error = ""
+        self._load_error = (
+            f"{len(skipped)} entries skipped: {'; '.join(skipped[:3])}"
+            if skipped else ""
+        )
         return events

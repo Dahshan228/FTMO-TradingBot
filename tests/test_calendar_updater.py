@@ -88,7 +88,10 @@ class TestFMPProvider:
             events = provider.fetch(date(2026, 5, 1), date(2026, 6, 30))
         assert events == []
 
-    def test_parses_time_correctly(self):
+    def test_parses_time_correctly_converts_utc_to_et(self):
+        """FMP returns timestamps in UTC; news_gate interprets persisted bare
+        HH:MM as US/Eastern, so the provider must convert before writing.
+        UTC 14:30 on 2026-05-13 (EDT in effect) → ET 10:30."""
         fake = [{"event": "CPI", "date": "2026-05-13 14:30:00", "country": "US", "impact": "High"}]
         mock_resp = MagicMock(status_code=200)
         mock_resp.json.return_value = fake
@@ -98,7 +101,8 @@ class TestFMPProvider:
             events = provider.fetch(date(2026, 5, 1), date(2026, 5, 31))
 
         assert events[0]["date"] == "2026-05-13"
-        assert events[0]["time"] == "14:30"
+        assert events[0]["time"] == "10:30"  # UTC 14:30 → ET 10:30 (EDT)
+        assert events[0]["timezone"] == "America/New_York"
 
 
 class TestMergeEvents:

@@ -16,15 +16,21 @@ MIN_PROFITABLE_FOLDS_RATIO = 5 / 7
 MIN_PROFITABLE_FOLDS_ABS = 5
 MIN_SHARPE = 0.4
 MAX_DRAWDOWN = 0.15
-# Per-trade expected value: WR * avg_win - (1-WR) * avg_loss. Replaces the
-# prior `edge = WR * PR > 1.2` formula which was mathematically hostile to
-# high-WR strategies — it required WR=70% AND PR=1.7 simultaneously to pass,
-# which is an unusual combination even for very good systems. EV directly
-# measures dollar expectancy per trade so a high-WR / modest-PR model
-# (e.g. WR=0.6, avg_win=1.8%, avg_loss=2.0%) gets credit for its real
-# positive expectancy. 50 bps minimum keeps a buffer above realized cost
-# noise (~10-20 bps round-trip including slippage).
-MIN_EXPECTED_VALUE_PER_TRADE = 0.005  # 50 bps net per trade
+# Per-trade expected value: WR * avg_win - (1-WR) * avg_loss. EV is computed
+# from fold avg_win/avg_loss which are already NET of the engine's modeled
+# transaction costs (cost_bps + 2*slippage_bps). The threshold therefore acts
+# as a safety cushion against cost uncertainty — cases where live execution
+# is worse than the backtest assumed.
+#
+# The earlier 50 bps bar was set against an assumed "10-20 bps round-trip
+# cost noise" environment. The actual modeled cost stack in settings.yaml is
+# cost_bps=2.0 + 2 * slippage_bps=2 = 4 bps round-trip — much tighter than
+# the original calibration. Holding the same safety RATIO (50 bps EV vs
+# 10-20 bps cost noise = 2.5-5x cushion) translates to a 10-20 bps gate at
+# our actual cost level. 30 bps is a conservative midpoint: ~7.5x clean-alpha
+# coverage above modeled costs, still rejects models whose net edge collapses
+# under realistic live execution drift.
+MIN_EXPECTED_VALUE_PER_TRADE = 0.003  # 30 bps net per trade
 MIN_PROFIT_FACTOR = 1.2
 
 

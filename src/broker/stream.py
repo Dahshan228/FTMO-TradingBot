@@ -18,7 +18,7 @@ import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
 logger = logging.getLogger(__name__)
@@ -105,6 +105,41 @@ class BarAggregator:
         self._reset_with(bar)
         return completed
 
+    def flush_if_stale(
+        self, now: datetime, grace_seconds: int = 30
+    ) -> StreamBar | None:
+        """Force-emit the current window if wall-clock has passed window_end
+        plus ``grace_seconds`` and no next-window bar has arrived.
+
+        Without this, the aggregator only emits when a bar from the *next*
+        window arrives. On a quiet end-of-session (no further minute bars),
+        the last in-progress window is silently dropped — EOD-close logic
+        and the final bar's signal never fire.
+
+        Returns the emitted bar (and resets the aggregator) when stale; None
+        otherwise. Caller should hand the result to the bar handler the same
+        way ``push`` would.
+        """
+        if self._window_start is None:
+            return None
+        # ``now`` may be tz-aware while _window_start is naive (or vice versa);
+        # normalize by stripping tzinfo so the comparison stays consistent
+        # regardless of caller convention.
+        ws = self._window_start
+        if ws.tzinfo is not None and now.tzinfo is None:
+            ws = ws.replace(tzinfo=None)
+        elif ws.tzinfo is None and now.tzinfo is not None:
+            now = now.replace(tzinfo=None)
+        window_end = ws + timedelta(minutes=self.timeframe_minutes)
+        if now < window_end + timedelta(seconds=grace_seconds):
+            return None
+        completed = self._emit_current()
+        # Clear state so a subsequent late bar doesn't re-merge into a
+        # window we've already declared closed.
+        self._window_start = None
+        self._symbol = None
+        return completed
+
 
 class BarStream(ABC):
     """Abstract real-time bar stream."""
@@ -121,6 +156,15 @@ class BarStream(ABC):
     @abstractmethod
     def stop(self) -> None:
         ...
+
+    def flush_stale_window(self, now: datetime, grace_seconds: int = 30) -> None:
+        """Force-emit any in-progress aggregator window past wall-clock end.
+
+        Default no-op for streams without internal aggregation. Live streams
+        that aggregate (e.g. AlpacaBarStream) override to emit the stale
+        window through the registered handler.
+        """
+        return
 
 
 class MockBarStream(BarStream):
@@ -209,3 +253,22 @@ class AlpacaBarStream(BarStream):
                 self._stream.stop()
             except Exception as e:
                 logger.warning(f"Error stopping stream: {e}")
+
+    def flush_stale_window(self, now: datetime, grace_seconds: int = 30) -> None:
+        """Emit the current in-progress window if it has passed its end time.
+
+        Called by the live-loop watchdog (every ~30s). Without this, a quiet
+        end-of-session where no further 1-minute bars arrive leaves the last
+        aggregated window stuck in the aggregator forever — EOD-close logic
+        never sees the final bar.
+        """
+        completed = self._aggregator.flush_if_stale(now, grace_seconds=grace_seconds)
+        if completed is not None and self._handler is not None:
+            try:
+                logger.info(
+                    f"Flushed stale window: {completed.symbol} @ {completed.timestamp} "
+                    f"O={completed.open} H={completed.high} L={completed.low} C={completed.close}"
+                )
+                self._handler(completed)
+            except Exception as e:
+                logger.exception(f"Bar handler raised on stale flush: {e}")

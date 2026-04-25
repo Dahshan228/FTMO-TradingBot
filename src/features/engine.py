@@ -77,9 +77,15 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     features["atr_norm"] = _atr_norm(spy)
 
     # --- Cross-asset features (5-7) ---
-    features["spy_tlt_corr_20d"] = _rolling_corr(
-        spy["close"], _reindex_ffill(tlt["close"], spy.index), window=20
-    )
+    # Correlate daily returns, not raw closes. Two trending price series produce
+    # a near-constant correlation (close to ±1) dominated by the shared trend
+    # rather than by joint daily moves; the SHAP audit ranked the prior-version
+    # spy_tlt_corr_20d as a near-zero-importance feature for this reason. With
+    # returns the rolling correlation captures the actual co-movement signal we
+    # care about — risk-on (corr ↓) vs risk-off (corr ↑) regimes.
+    spy_returns = spy["close"].pct_change(fill_method=None)
+    tlt_returns = _reindex_ffill(tlt["close"], spy.index).pct_change(fill_method=None)
+    features["spy_tlt_corr_20d"] = _rolling_corr(spy_returns, tlt_returns, window=20)
     features["hyg_lqd_spread"] = (
         _reindex_ffill(hyg["close"], spy.index) - _reindex_ffill(lqd["close"], spy.index)
     )
@@ -111,21 +117,20 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # SMA proxies.
     sma200 = SMAIndicator(spy["close"], window=200).sma_indicator()
     vix_aligned = _reindex_ffill(vix["close"], spy.index)
-    features["regime_score"] = pd.Series(
-        [
-            _REGIME_SCORE.get(
-                classify(
-                    vix=float(v) if pd.notna(v) else 0.0,
-                    close=float(c) if pd.notna(c) else 0.0,
-                    sma200=float(s) if pd.notna(s) else 0.0,
-                ).regime,
-                2,
-            )
-            for v, c, s in zip(vix_aligned, spy["close"], sma200)
-        ],
-        index=spy.index,
-        dtype=float,
-    )
+    # Emit NaN whenever any input is missing rather than substituting 0.0 and
+    # silently classifying the bar as "chop". Substituting zeros made data
+    # outages indistinguishable from real chop regimes — the model would then
+    # train on (and trade off) a fabricated regime label during VIX/SMA outages.
+    # NaN here propagates through dropna so the bar is dropped consistently
+    # with every other satellite-feed-dependent feature.
+    regime_scores = []
+    for v, c, s in zip(vix_aligned, spy["close"], sma200):
+        if pd.isna(v) or pd.isna(c) or pd.isna(s):
+            regime_scores.append(np.nan)
+            continue
+        snap = classify(vix=float(v), close=float(c), sma200=float(s))
+        regime_scores.append(_REGIME_SCORE.get(snap.regime, np.nan))
+    features["regime_score"] = pd.Series(regime_scores, index=spy.index, dtype=float)
 
     # --- Derived momentum / volatility / range features (14-18) ---
     # Cheap features from existing tickers — no new data sources required.
@@ -136,10 +141,14 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # 14. Realized vol z-score (60d window). Captures vol regime relative to
     # recent baseline — model learns whether current vol is unusually high
     # vs the past quarter, separately from vix_level (which is absolute).
+    # Use min_periods so a recent sequence of identical RVs (e.g. extended
+    # halt) doesn't NaN out the entire rolling window; floor the std to a
+    # tiny epsilon (1e-8) instead of replacing with NaN so a brief flat block
+    # doesn't kill the feature for the next 60 bars.
     log_returns = np.log(spy["close"] / spy["close"].shift(1))
     rv_20 = log_returns.rolling(20).std() * np.sqrt(252)
-    rv_mean_60 = rv_20.rolling(60).mean()
-    rv_std_60 = rv_20.rolling(60).std().replace(0, np.nan)
+    rv_mean_60 = rv_20.rolling(60, min_periods=20).mean()
+    rv_std_60 = rv_20.rolling(60, min_periods=20).std().clip(lower=1e-8)
     features["vol_zscore_60d"] = (rv_20 - rv_mean_60) / rv_std_60
 
     # 15. 3-day cumulative momentum. Short-horizon trend signal — distinct
@@ -196,8 +205,10 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
         # Absolute SKEW can drift with structural changes in option-buyer
         # composition (pension hedging vs. retail puts); the z-score keeps
         # the feature meaningful when the level baseline shifts.
-        skew_mean_60 = skew_close.rolling(60).mean()
-        skew_std_60 = skew_close.rolling(60).std().replace(0, np.nan)
+        # Same min_periods + epsilon-floor pattern as vol_zscore_60d so a
+        # short stretch of flat SKEW prints doesn't NaN out the next 60 bars.
+        skew_mean_60 = skew_close.rolling(60, min_periods=20).mean()
+        skew_std_60 = skew_close.rolling(60, min_periods=20).std().clip(lower=1e-8)
         features["skew_zscore_60d"] = (skew_close - skew_mean_60) / skew_std_60
     else:
         features["skew_level"] = np.nan

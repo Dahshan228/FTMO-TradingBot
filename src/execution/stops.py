@@ -118,7 +118,11 @@ def check_stops(
         if low <= state.take_profit_price:
             return StopResult(reason="take_profit", exit_price=state.take_profit_price)
 
-    # 3. Trailing stop — update highest/lowest, then check
+    # 3. Trailing stop — update highest/lowest, then check.
+    # Mirror the SL gap-through logic: if the bar opens past the trail price
+    # the live engine fills at the worse open, not at the trail price.
+    # Without this, backtests credit a clean trail-price exit on overnight
+    # gap days the live engine would fill below trail at the open print.
     if state.side == "long":
         if high > state.highest_price:
             state.highest_price = high
@@ -134,8 +138,11 @@ def check_stops(
             state.trailing_stop_price = trail_price
             # Daily-bar mode: don't fire on the bar where activation happened.
             same_bar_activation = daily_bar_mode and not was_active
-            if low <= trail_price and not same_bar_activation:
-                return StopResult(reason="trailing_stop", exit_price=trail_price)
+            if not same_bar_activation:
+                if open_ is not None and open_ <= trail_price:
+                    return StopResult(reason="trailing_stop", exit_price=float(open_))
+                if low <= trail_price:
+                    return StopResult(reason="trailing_stop", exit_price=trail_price)
     else:  # short
         if low < state.lowest_price:
             state.lowest_price = low
@@ -149,8 +156,11 @@ def check_stops(
             trail_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
             state.trailing_stop_price = trail_price
             same_bar_activation = daily_bar_mode and not was_active
-            if high >= trail_price and not same_bar_activation:
-                return StopResult(reason="trailing_stop", exit_price=trail_price)
+            if not same_bar_activation:
+                if open_ is not None and open_ >= trail_price:
+                    return StopResult(reason="trailing_stop", exit_price=float(open_))
+                if high >= trail_price:
+                    return StopResult(reason="trailing_stop", exit_price=trail_price)
 
     # 4. Partial profit — use intrabar extreme (high for long, low for short)
     # to match SL/TP semantics. Exit price is the threshold itself so reported

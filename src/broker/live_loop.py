@@ -411,6 +411,25 @@ class LiveTradingLoop:
                 IntervalTrigger(seconds=60),
                 id="stream_stall_watchdog",
             )
+            # Aggregator flush watchdog. The BarAggregator only emits a window
+            # when the *next* window's first bar arrives — on a quiet EOD
+            # (no further minute bars), the last in-progress window is silently
+            # dropped and EOD-close logic never sees the final bar. This job
+            # force-emits the window past wall-clock end. 30s cadence is short
+            # enough that even the first late minute is caught before the next
+            # bar event would have arrived anyway.
+            def _flush_stale_aggregator():
+                try:
+                    if self._bar_stream is not None:
+                        self._bar_stream.flush_stale_window(self._now())
+                except Exception:
+                    logger.exception("flush_stale_window raised")
+
+            scheduler.add_job(
+                _flush_stale_aggregator,
+                IntervalTrigger(seconds=30),
+                id="aggregator_flush",
+            )
         # Signal-distribution drift auto-pause. One check per hour is enough
         # to catch a feature-pipeline regression before a full session of
         # bad signals; more frequent would burn DB reads without extra edge.
@@ -441,15 +460,73 @@ class LiveTradingLoop:
             if self._order_event_store is not None:
                 self._order_stream.subscribe(self._order_event_store.record)
             self._order_stream.subscribe(self._on_order_event)
-            t = threading.Thread(target=self._order_stream.run, daemon=True, name="order_stream")
+
+            # Supervised loop with exponential backoff. Without this the
+            # daemon thread silently dies on a stream disconnect (Alpaca SDK
+            # bug, auth blip, network), and fills/rejections become invisible
+            # until the next REST poll. Phantom fills can land between the
+            # _wait_for_fill timeout and the actual cancel.
+            def _supervised_order_stream():
+                backoff = 1.0
+                while not self._stop_requested and self._running:
+                    try:
+                        self._order_stream.run()
+                    except Exception as exc:
+                        logger.exception(f"Order stream raised: {exc}")
+                    else:
+                        if self._stop_requested or not self._running:
+                            return
+                        logger.warning("Order stream returned cleanly — reconnecting")
+                    if self._stop_requested or not self._running:
+                        return
+                    time.sleep(min(backoff, 60))
+                    backoff = min(backoff * 2, 60)
+
+            t = threading.Thread(
+                target=_supervised_order_stream, daemon=True, name="order_stream_supervised"
+            )
             t.start()
-            logger.info("Order/fill stream started in background")
+            logger.info("Order/fill stream started in supervised background loop")
 
         try:
             if streaming:
                 scheduler.start()  # non-blocking
                 self._bar_stream.subscribe([self._symbol], self._on_stream_bar)
-                self._bar_stream.run()  # blocks until stop()
+                # _bar_stream.run() blocks until stop(). If it returns or
+                # raises mid-session (clean disconnect, SDK bug, auth blip),
+                # we log + alert + raise — the supervisor (scripts/run_forever)
+                # then restarts the process which re-establishes the stream.
+                # Without this, start() would silently exit after a clean
+                # stream return and the bot would stop trading without alarm.
+                stream_exc: BaseException | None = None
+                try:
+                    self._bar_stream.run()
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as exc:
+                    stream_exc = exc
+                    logger.exception(f"Bar stream raised: {exc}")
+
+                if not self._stop_requested:
+                    msg = (
+                        f"Bar stream exited unexpectedly "
+                        f"({type(stream_exc).__name__ if stream_exc else 'clean return'}) — "
+                        f"surrendering to supervisor for restart"
+                    )
+                    logger.error(msg)
+                    try:
+                        self._notifier.send_error(msg, context="bar_stream_exit")
+                    except Exception:
+                        pass
+                    self.stop()
+                    try:
+                        scheduler.shutdown(wait=False)
+                    except Exception:
+                        pass
+                    if self._order_stream is not None:
+                        self._order_stream.stop()
+                    # Non-zero exit so run_forever supervisor restarts us.
+                    raise RuntimeError(msg) from stream_exc
             else:
                 scheduler.start()  # blocking
         except (KeyboardInterrupt, SystemExit):
@@ -515,7 +592,7 @@ class LiveTradingLoop:
                 # Mark-to-market before decide() so can_trade() inside the engine
                 # sees current unrealized drawdown on an open position.
                 self._update_unrealized_pnl(bar.close)
-                mtm_halted = self._check_mtm_kill_switch(now)
+                mtm_halted, pending_flatten = self._check_mtm_kill_switch(now)
 
                 news_blocked = False
                 if self._config.get("news", {}).get("enabled", False):
@@ -557,6 +634,15 @@ class LiveTradingLoop:
 
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
+
+            # Flatten OUTSIDE the decision lock — submit + wait_for_fill can
+            # take seconds and must not starve other bar handlers (especially
+            # EOD force-close, which has a one-bar window to fire at 16:00 ET).
+            if pending_flatten is not None:
+                try:
+                    self._flatten_on_halt_now(now, halt_reason=pending_flatten)
+                except Exception:
+                    logger.exception("Flatten-on-halt raised after lock release")
 
         except Exception as e:
             logger.exception(f"Error in _on_stream_bar: {e}")
@@ -614,7 +700,7 @@ class LiveTradingLoop:
                 atr = self._daily_atr(bars_fallback=bars)
 
                 self._update_unrealized_pnl(close_price)
-                mtm_halted = self._check_mtm_kill_switch(now)
+                mtm_halted, pending_flatten = self._check_mtm_kill_switch(now)
 
                 news_blocked = False
                 if self._config.get("news", {}).get("enabled", False):
@@ -653,6 +739,13 @@ class LiveTradingLoop:
 
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
+
+            # Flatten OUTSIDE the decision lock — see _on_stream_bar comment.
+            if pending_flatten is not None:
+                try:
+                    self._flatten_on_halt_now(now, halt_reason=pending_flatten)
+                except Exception:
+                    logger.exception("Flatten-on-halt raised after lock release")
 
         except Exception as e:
             logger.exception(f"Error in on_bar_tick: {e}")
@@ -1590,18 +1683,22 @@ class LiveTradingLoop:
             raw_pnl = (pos.entry_price - current_price) / pos.entry_price
         rm.update_unrealized(raw_pnl * pos.size)
 
-    def _check_mtm_kill_switch(self, now: datetime) -> bool:
+    def _check_mtm_kill_switch(self, now: datetime) -> tuple[bool, str | None]:
         """Trip kill switch / daily halt if current MTM has already breached.
 
-        Returns True if a halt condition was triggered (caller should not
-        submit new entries this tick). If ``flatten_on_halt`` is set (default),
-        we also submit a market close so gap risk cannot push drawdown past
-        the configured cap before a stop would fire.
+        Returns ``(halted, pending_flatten_reason)``. When ``halted`` is True
+        the caller must skip new entries this tick. When
+        ``pending_flatten_reason`` is non-None the caller should run
+        ``_flatten_on_halt_now(now, halt_reason=pending_flatten_reason)``
+        AFTER releasing ``_decision_lock`` — broker submit + wait_for_fill
+        can take seconds and must not starve other bar handlers (the EOD
+        force-close in particular fires within a 60s window of 16:00 ET).
         """
         rm = self._engine._risk_manager
         allowed, reason = rm.can_trade(now)
         if allowed:
-            return False
+            return False, None
+        pending_flatten: str | None = None
         if reason == "kill_switch" and not self._killed:
             logger.error(
                 f"Kill switch tripped on MTM: cumulative+unrealized "
@@ -1610,10 +1707,11 @@ class LiveTradingLoop:
             self._killed = True
             self._paused = True
             self._save_halt_flags()
-            flattened = self._flatten_on_halt_now(now, halt_reason="mtm_kill_switch")
+            if self._flatten_on_halt and self._engine.position is not None:
+                pending_flatten = "mtm_kill_switch"
             msg = (
                 "KILL SWITCH tripped on mark-to-market drawdown — trading halted"
-                + (" and position flattened." if flattened else ". Position still armed with stops.")
+                + (" — flatten queued." if pending_flatten else ". Position still armed with stops.")
             )
             try:
                 self._notifier.send_error(msg, context="mtm_kill_switch")
@@ -1626,18 +1724,19 @@ class LiveTradingLoop:
             )
             self._paused = True
             self._save_halt_flags()
-            flattened = self._flatten_on_halt_now(now, halt_reason="mtm_daily_loss")
+            if self._flatten_on_halt and self._engine.position is not None:
+                pending_flatten = "mtm_daily_loss"
             msg = (
                 "Daily loss limit tripped on mark-to-market drawdown — "
-                + ("position flattened and new entries halted for the day."
-                   if flattened
+                + ("flatten queued and new entries halted for the day."
+                   if pending_flatten
                    else "new entries halted for the day.")
             )
             try:
                 self._notifier.send_error(msg, context="mtm_daily_loss")
             except Exception:
                 logger.exception("Notifier failed on MTM daily-loss")
-        return True
+        return True, pending_flatten
 
     def _flatten_on_halt_now(self, now: datetime, *, halt_reason: str) -> bool:
         """Close any open position immediately when an MTM halt trips.
@@ -2380,6 +2479,35 @@ class LiveTradingLoop:
             # Already halted for another reason — no point double-pausing.
             return
 
+        # Regime gate: don't auto-pause during a crisis regime. Drift z-scores
+        # legitimately spike during regime shifts (FOMC + bond rout, COVID-style
+        # vol spike) — the live signal mean can move 3+ SE within hours simply
+        # because the model is reading the new regime. Pausing exactly when the
+        # bot most needs to act would convert real-world volatility into missed
+        # exits AND missed entries. Crisis-regime drift is logged + alerted but
+        # not enforced; operator can still pause manually via the dashboard.
+        current_regime = self._compute_regime()
+        if current_regime == "crisis":
+            logger.warning(
+                f"Drift {self._drift_consecutive_strikes} strikes hit but current "
+                f"regime is 'crisis' — skipping auto-pause (regime-driven drift "
+                f"is expected). Operator should review and manually pause if "
+                f"feature-pipeline regression suspected."
+            )
+            try:
+                self._notifier.send_error(
+                    f"Signal drift |mean_z|={z:.2f} reached strikes threshold "
+                    f"during 'crisis' regime — auto-pause SKIPPED. "
+                    f"live_mean={div['live_mean']:+.3f} vs baseline_mean="
+                    f"{div['backtest_mean']:+.3f}, n={div['live_n']}.",
+                    context="drift_crisis_skip",
+                )
+            except Exception:
+                logger.exception("notifier failed on drift crisis-skip")
+            # Don't reset strike counter — if we exit crisis and drift persists,
+            # auto-pause should fire on the next non-crisis check.
+            return
+
         self._paused = True
         self._save_halt_flags()
         msg = (
@@ -2387,7 +2515,8 @@ class LiveTradingLoop:
             f"{self._drift_z_threshold:.2f} for "
             f"{self._drift_strikes_required} consecutive checks "
             f"(live_mean={div['live_mean']:+.3f}, baseline_mean="
-            f"{div['backtest_mean']:+.3f}, n={div['live_n']}). "
+            f"{div['backtest_mean']:+.3f}, n={div['live_n']}, regime="
+            f"{current_regime or 'unknown'}). "
             "Loop paused — verify feature pipeline and regime before resuming."
         )
         logger.error(msg)
@@ -2513,80 +2642,66 @@ class LiveTradingLoop:
                 logger.exception("notifier failed on calendar warning alert")
 
     def _heartbeat(self) -> None:
-        """Write a heartbeat timestamp to state for dashboard liveness check."""
+        """Write a heartbeat timestamp to state for dashboard liveness check.
+
+        Builds a single dict of all heartbeat keys and writes them in one
+        transaction via set_state_many. ~20 separate set_state calls each
+        commit their own transaction, serializing against the websocket
+        bar handler's save_position write under SQLite's write lock — that
+        adds tens of milliseconds of jitter per heartbeat tick. Batching
+        cuts the write-lock contention window proportionally.
+        """
         try:
-            self._state.set_state("heartbeat_iso", self._now().isoformat())
-            self._state.set_state("paused", "1" if self._paused else "0")
-            self._state.set_state("model_path", self._model_path or "")
-            self._state.set_state("stream_mode", "1" if self._bar_stream is not None else "0")
-            self._state.set_state(
-                "fetch_circuit_tripped", "1" if self._fetch_circuit_tripped else "0"
-            )
-            self._state.set_state(
-                "signal_fallback_active", "1" if self._signal_fallback_active else "0"
-            )
-            self._state.set_state(
-                "atr_fallback_active", "1" if self._atr_fallback_active else "0"
-            )
+            updates: dict[str, str] = {
+                "heartbeat_iso": self._now().isoformat(),
+                "paused": "1" if self._paused else "0",
+                "model_path": self._model_path or "",
+                "stream_mode": "1" if self._bar_stream is not None else "0",
+                "fetch_circuit_tripped": "1" if self._fetch_circuit_tripped else "0",
+                "signal_fallback_active": "1" if self._signal_fallback_active else "0",
+                "atr_fallback_active": "1" if self._atr_fallback_active else "0",
+                "drift_strikes": str(self._drift_consecutive_strikes),
+                "drift_last_z": f"{self._last_drift_z:.3f}",
+                "drift_last_live_n": str(self._last_drift_live_n),
+                "regime": self._current_regime or "",
+            }
             if self._last_valid_daily_atr_date is not None:
                 age = trading_days_between(
                     self._last_valid_daily_atr_date, self._now().date()
                 )
-                self._state.set_state("atr_staleness_age_days", str(age))
+                updates["atr_staleness_age_days"] = str(age)
             else:
-                self._state.set_state("atr_staleness_age_days", "")
+                updates["atr_staleness_age_days"] = ""
             if self._metrics is not None:
-                self._state.set_state(
-                    "metrics_write_failures", str(self._metrics.write_failures)
-                )
-                self._state.set_state(
-                    "metrics_last_write_error", self._metrics.last_write_error or ""
-                )
-            # Autonomy-layer state — each is an independent string so the
-            # dashboard can render partial panels when only some are populated.
-            self._state.set_state(
-                "drift_strikes", str(self._drift_consecutive_strikes)
-            )
-            self._state.set_state("drift_last_z", f"{self._last_drift_z:.3f}")
-            self._state.set_state(
-                "drift_last_live_n", str(self._last_drift_live_n)
-            )
-            self._state.set_state("regime", self._current_regime or "")
+                updates["metrics_write_failures"] = str(self._metrics.write_failures)
+                updates["metrics_last_write_error"] = self._metrics.last_write_error or ""
             if self._last_vix_close is not None:
-                self._state.set_state("vix_close", f"{self._last_vix_close:.2f}")
+                updates["vix_close"] = f"{self._last_vix_close:.2f}"
             if self._adaptive_threshold is not None:
                 at = self._adaptive_threshold
-                self._state.set_state(
-                    "adaptive_threshold_mult", f"{at.current_multiplier:.3f}"
-                )
-                self._state.set_state(
-                    "adaptive_threshold_value", f"{at.threshold:.4f}"
-                )
+                updates["adaptive_threshold_mult"] = f"{at.current_multiplier:.3f}"
+                updates["adaptive_threshold_value"] = f"{at.threshold:.4f}"
                 if at.last_sharpe == at.last_sharpe:  # not NaN
-                    self._state.set_state(
-                        "adaptive_threshold_sharpe", f"{at.last_sharpe:.3f}"
-                    )
+                    updates["adaptive_threshold_sharpe"] = f"{at.last_sharpe:.3f}"
                 else:
-                    self._state.set_state("adaptive_threshold_sharpe", "")
+                    updates["adaptive_threshold_sharpe"] = ""
             else:
-                self._state.set_state("adaptive_threshold_mult", "")
-                self._state.set_state("adaptive_threshold_value", "")
-                self._state.set_state("adaptive_threshold_sharpe", "")
+                updates["adaptive_threshold_mult"] = ""
+                updates["adaptive_threshold_value"] = ""
+                updates["adaptive_threshold_sharpe"] = ""
             # Wrap the broker call separately so an Alpaca blip doesn't drop
             # the heartbeat itself — equity is nice-to-have for the dashboard,
             # not load-bearing for liveness.
             try:
                 acct = self._broker.get_account()
-                self._state.set_state("account_equity", f"{acct.equity:.2f}")
-                self._state.set_state("account_cash", f"{acct.cash:.2f}")
-                self._state.set_state(
-                    "account_buying_power", f"{acct.buying_power:.2f}"
-                )
-                self._state.set_state(
-                    "account_equity_iso", self._now().isoformat()
-                )
+                updates["account_equity"] = f"{acct.equity:.2f}"
+                updates["account_cash"] = f"{acct.cash:.2f}"
+                updates["account_buying_power"] = f"{acct.buying_power:.2f}"
+                updates["account_equity_iso"] = self._now().isoformat()
             except Exception as e:
                 logger.warning(f"heartbeat: get_account failed: {e}")
+
+            self._state.set_state_many(updates)
             self._save_halt_flags()
             self._clear_repeated_failure("heartbeat")
         except Exception as e:
@@ -2833,6 +2948,24 @@ class LiveTradingLoop:
         from src.model.predict import invalidate_model_cache
         from src.model.train import load_sizing_stats
         import json as _json
+
+        # Wait briefly for any in-flight retrain promotion to complete so we
+        # don't read a half-promoted model bundle (model.lgb new but sidecars
+        # still old — threshold/sizing wouldn't match the model). The retrain
+        # scheduler creates this sentinel before the multi-file replace and
+        # removes it after; max wait is the duration of N file renames on
+        # local filesystem (sub-second).
+        sentinel = Path(self._model_path or "models/production.lgb").parent / ".promotion_in_progress"
+        if sentinel.exists():
+            for _ in range(30):  # up to ~3s wait
+                if not sentinel.exists():
+                    break
+                time.sleep(0.1)
+            else:
+                logger.warning(
+                    f"Promotion sentinel {sentinel} still present after 3s — "
+                    "proceeding with reload anyway (may read inconsistent bundle)"
+                )
 
         new_path = cmd.args.get("path")
         if new_path:

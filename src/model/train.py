@@ -680,7 +680,23 @@ def tune_hyperparameters(
         # Median alone rewards a great-in-calm / bad-in-stress model; min is
         # too pessimistic with a single outlier fold. median − 0.5·std strikes
         # a balance: robust models beat lucky-median ones.
-        return float(np.median(sharpes) - 0.5 * np.std(sharpes))
+        score = float(np.median(sharpes) - 0.5 * np.std(sharpes))
+
+        # Trade-count penalty. Without this, Optuna can converge to extreme
+        # configs that produce 0-1 trades per fold and win on a lucky outlier
+        # — a single trade with positive return gives Sharpe → ∞ on a 1-trade
+        # denominator and dominates a robust 30-trade strategy. Penalize folds
+        # with fewer than MIN_TRADES_PER_FOLD heavily so the optimizer prefers
+        # configs that actually trade.
+        MIN_TRADES_PER_FOLD = 5
+        sparse_folds = sum(
+            1 for m in result["fold_metrics"]
+            if m.get("num_trades", 0) < MIN_TRADES_PER_FOLD
+        )
+        # 0.2 per sparse fold: with 13 folds, 6+ sparse folds wipes out a
+        # reasonable Sharpe and forces the optimizer toward broader configs.
+        score -= 0.2 * sparse_folds
+        return score
 
     study = optuna.create_study(direction="maximize")
     study.optimize(objective, n_trials=n_trials)

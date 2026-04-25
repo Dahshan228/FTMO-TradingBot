@@ -16,8 +16,15 @@ import os
 from abc import ABC, abstractmethod
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
+
+# FMP's /stable/economic-calendar returns timestamps in UTC. Persisted calendar
+# entries must be in US/Eastern (NewsGate interprets bare HH:MM as ET) so all
+# fetches convert to ET before writing.
+_FMP_SOURCE_TZ = ZoneInfo("UTC")
+_PERSIST_TZ = ZoneInfo("America/New_York")
 
 logger = logging.getLogger(__name__)
 
@@ -93,15 +100,22 @@ class FMPProvider(CalendarProvider):
             if not raw_dt:
                 continue
             try:
-                dt = datetime.strptime(raw_dt, "%Y-%m-%d %H:%M:%S")
+                dt_utc = datetime.strptime(raw_dt, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=_FMP_SOURCE_TZ
+                )
             except ValueError:
                 logger.warning(f"Skipping malformed date: {raw_dt}")
                 continue
+            # Convert UTC → ET so the persisted date/time match NewsGate's
+            # interpretation. ET conversion can also shift the calendar date
+            # (e.g. an FMP entry at 02:00 UTC becomes 21:00 the prior day ET).
+            dt_et = dt_utc.astimezone(_PERSIST_TZ)
             events.append({
-                "date": dt.strftime("%Y-%m-%d"),
-                "time": dt.strftime("%H:%M"),
+                "date": dt_et.strftime("%Y-%m-%d"),
+                "time": dt_et.strftime("%H:%M"),
                 "event": normalize_event_name(entry.get("event", "")),
                 "impact": "high",
+                "timezone": "America/New_York",
             })
         return events
 

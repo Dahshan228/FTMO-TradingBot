@@ -121,23 +121,25 @@ def run_backtest(
     equity_values: list[float] = []
     timestamps: list = []
 
-    # Split round-trip cost into entry and exit halves so partial-profit trades
-    # are not double-charged on entry slippage.
-    #   base_cost_fraction  = (cost_bps + 2 * slippage_bps) / 10_000  (full round-trip)
-    #   entry_cost_fraction = (cost_bps/2 + slippage_bps)  / 10_000  (entry leg only)
-    #   exit_cost_fraction  = (cost_bps/2 + slippage_bps)  / 10_000  (exit leg only)
-    # For non-partial trades, entry_cost_fraction + exit_cost_fraction = base_cost_fraction.
-    # For partial trades, entry_cost_fraction is charged once at the first close
-    # (partial) and exit_cost_fraction is charged once for each close leg,
-    # so total = entry + exit(partial) + exit(remainder) is NOT right — instead
-    # we amortise: first leg pays entry+exit(on partial size); second leg pays
-    # exit(on remaining size). Total = one full round-trip on full notional.
+    # Cost fractions for a round-trip on a given notional.
+    # ``base_cost_fraction``  = full round-trip cost (entry slip + exit slip + commission).
+    # ``slip_fraction``       = round-trip slippage portion (vol-scaled separately).
+    #
+    # For a partial-profit sequence the trade_log gets two entries — a partial
+    # leg (size = partial_fraction × N) and a residual leg (size = (1-partial)
+    # × N). Charge ``base_cost_fraction`` on EACH leg's size: this is
+    # mathematically equivalent to "charge entry on full N + one exit per leg
+    # on each leg's size" because each leg's notional contribution to the
+    # entry cost is exactly proportional to its size. Total cost paid on a
+    # partial sequence equals total cost paid on a single full close at the
+    # same N — which matches reality (one entry plus equal exit notional).
+    #
+    # The earlier per-leg split ("entry on first leg, exit-only on second leg")
+    # systematically undercharged partial trades by 0.25*cost_bps + 0.5*slippage_bps
+    # — for the live config (cost=2, slip=1) that's ~1 bps less per partial,
+    # biasing Optuna toward partial-heavy configurations.
     base_cost_fraction = (cost_bps + 2.0 * slippage_bps) / 10_000.0
     slip_fraction = 2.0 * slippage_bps / 10_000.0  # round-trip slippage only
-    # Entry-leg cost fraction (half commission + one-side slippage).
-    entry_cost_fraction = (cost_bps / 2.0 + slippage_bps) / 10_000.0
-    # Exit-leg cost fraction (half commission + one-side slippage).
-    exit_cost_fraction = (cost_bps / 2.0 + slippage_bps) / 10_000.0
 
     prices_reset = prices.reset_index(drop=True)
     n_bars = len(prices_reset)
@@ -156,11 +158,7 @@ def run_backtest(
     )
     is_intraday = len(bar_dates.unique()) < n_bars  # True iff some dates repeat
 
-    # Track which open positions have already had their entry cost charged.
-    # Key: (entry_bar, entry_time) tuple matching the engine's current position.
-    # Cleared whenever the position is fully closed.
-    entry_cost_charged: bool = False
-    # Track the entry key so we reset entry_cost_charged on new entries.
+    # Track the entry key so we know when a new position has been opened.
     _pos_entry_key: tuple | None = None
 
     for i in range(n_bars):
@@ -185,21 +183,10 @@ def run_backtest(
                 # on a prior bar of the same day — still force-close remainder.
                 eod_prev_log_len = len(engine.trade_log)
                 engine._close_position(i, timestamp, open_, "eod_close")
-                eod_atr_val = atr_val
                 eod_cost_fraction = _cost_fraction_for_bar(
                     base_cost_fraction=base_cost_fraction,
                     slip_fraction=slip_fraction,
-                    atr_val=eod_atr_val,
-                    close=open_,
-                    atr_scale=slippage_atr_scale,
-                    atr_ref_pct=slippage_atr_ref_pct,
-                    max_multiplier=slippage_max_multiplier,
-                )
-                # Compute vol-adjusted exit-only cost for eod leg.
-                eod_exit_fraction = _cost_fraction_for_bar(
-                    base_cost_fraction=exit_cost_fraction,
-                    slip_fraction=exit_cost_fraction,
-                    atr_val=eod_atr_val,
+                    atr_val=atr_val,
                     close=open_,
                     atr_scale=slippage_atr_scale,
                     atr_ref_pct=slippage_atr_ref_pct,
@@ -207,19 +194,16 @@ def run_backtest(
                 )
                 eod_new_log_len = len(engine.trade_log)
                 for trade in engine.trade_log[eod_prev_log_len:eod_new_log_len]:
-                    # Use correct cost fraction depending on whether entry was
-                    # already charged (partial fired earlier this day).
-                    if entry_cost_charged:
-                        applied = eod_exit_fraction
-                    else:
-                        applied = eod_cost_fraction
+                    # Charge full round-trip cost on the leg's size — see the
+                    # comment block by base_cost_fraction. Aggregated across
+                    # all legs of a partial sequence, this equals exactly one
+                    # full round-trip on the original notional.
+                    applied = eod_cost_fraction
                     trade["pnl"] -= applied
                     trade["gross_pnl"] = trade["pnl"] + applied
                     trade["cost"] = applied
                     pnl_dollars = trade["pnl"] * trade["size"] * equity
                     equity += pnl_dollars
-                # Reset entry cost tracking for next position.
-                entry_cost_charged = False
                 _pos_entry_key = None
 
         prev_log_len = len(engine.trade_log)
@@ -266,22 +250,13 @@ def run_backtest(
             if engine.position is not None else None
         )
         if new_pos_key is not None and new_pos_key != prev_pos_key:
-            # Fresh entry — reset entry cost tracking.
-            entry_cost_charged = False
             _pos_entry_key = new_pos_key
 
-        # Process any new trade_log entries.
-        #
-        # Fix 4: Split entry and exit costs to avoid double-charging entry
-        # slippage on partial-profit trades.
-        #
-        # For a non-partial full close: charge base_cost_fraction (entry + exit).
-        # For the first close of a partial sequence: charge base_cost_fraction
-        #   (entry + exit on this partial leg) and mark entry as charged.
-        # For the remainder close after partial: charge only exit_cost_fraction
-        #   (entry already paid).
-        #
-        # Vol-scaling is applied uniformly to the slip component only.
+        # Charge full round-trip cost on each leg of a partial-profit sequence.
+        # Per-leg base_cost_fraction × leg_size sums across legs to exactly one
+        # full round-trip on the original notional (entry on full N + exits on
+        # leg sizes whose total equals N). Vol-scaling applied to the slippage
+        # portion only — commission shouldn't scale with realized vol.
         full_rt_cost = _cost_fraction_for_bar(
             base_cost_fraction=base_cost_fraction,
             slip_fraction=slip_fraction,
@@ -291,36 +266,17 @@ def run_backtest(
             atr_ref_pct=slippage_atr_ref_pct,
             max_multiplier=slippage_max_multiplier,
         )
-        exit_only_cost = _cost_fraction_for_bar(
-            base_cost_fraction=exit_cost_fraction,
-            slip_fraction=exit_cost_fraction,
-            atr_val=atr_val,
-            close=close,
-            atr_scale=slippage_atr_scale,
-            atr_ref_pct=slippage_atr_ref_pct,
-            max_multiplier=slippage_max_multiplier,
-        )
 
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
-            if entry_cost_charged:
-                # Entry already paid (partial fired earlier) — charge exit only.
-                cost_fraction = exit_only_cost
-            else:
-                # First close for this position — charge full round-trip and
-                # mark entry as accounted for.
-                cost_fraction = full_rt_cost
-                entry_cost_charged = True
-
+            cost_fraction = full_rt_cost
             trade["pnl"] -= cost_fraction
             trade["gross_pnl"] = trade["pnl"] + cost_fraction
             trade["cost"] = cost_fraction
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
 
-        # Reset entry_cost_charged when the position is fully closed.
         if engine.position is None and prev_pos_key is not None:
-            entry_cost_charged = False
             _pos_entry_key = None
 
         # Mark-to-market any open position so the equity curve reflects
@@ -376,22 +332,9 @@ def run_backtest(
             atr_ref_pct=slippage_atr_ref_pct,
             max_multiplier=slippage_max_multiplier,
         )
-        eod_exit_only_cost = _cost_fraction_for_bar(
-            base_cost_fraction=exit_cost_fraction,
-            slip_fraction=exit_cost_fraction,
-            atr_val=float(atr_vals[-1]),
-            close=last_close,
-            atr_scale=slippage_atr_scale,
-            atr_ref_pct=slippage_atr_ref_pct,
-            max_multiplier=slippage_max_multiplier,
-        )
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
-            if entry_cost_charged:
-                applied = eod_exit_only_cost
-            else:
-                applied = eod_full_rt_cost
-                entry_cost_charged = True
+            applied = eod_full_rt_cost
             trade["pnl"] -= applied
             trade["gross_pnl"] = trade["pnl"] + applied
             trade["cost"] = applied

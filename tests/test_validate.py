@@ -63,11 +63,11 @@ class TestPromotionGate:
         assert result["criteria"]["drawdown_acceptable"] is False
 
     def test_fail_negative_edge(self):
-        """Per-trade expected value below MIN_EXPECTED_VALUE_PER_TRADE (50bps) fails.
+        """Per-trade expected value below MIN_EXPECTED_VALUE_PER_TRADE (30bps) fails.
 
         EV = WR * avg_win - (1-WR) * avg_loss. With WR=0.55, avg_win=0.010,
         avg_loss=0.010: EV = 0.0055 - 0.0045 = 0.0010 = 10bps, well under
-        the 50bps minimum.
+        the 30bps minimum.
         """
         metrics = self._passing_metrics()
         for m in metrics:

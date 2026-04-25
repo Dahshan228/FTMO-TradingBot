@@ -15,6 +15,7 @@ Layout is dense single-page: header → hero KPIs → health strip → equity cu
 
 import argparse
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -801,12 +802,20 @@ def _render_log_tail(log_path: str, n: int = LOG_TAIL_LINES) -> None:
         st.caption(f"{log_path} not found yet.")
         return
     try:
-        with p.open("r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()[-n:]
+        # Reverse-read the last ~64KB of the file rather than loading the whole
+        # file (trading.log can grow to hundreds of MB across weeks; the prior
+        # readlines() pulled all of it into memory each refresh). Buffer is
+        # generous enough that 100 lines almost always fits.
+        size = p.stat().st_size
+        block = min(size, max(64 * 1024, n * 512))
+        with p.open("rb") as f:
+            f.seek(size - block)
+            data = f.read(block)
+        lines = data.decode("utf-8", errors="replace").splitlines()[-n:]
     except Exception as e:
         st.error(f"Failed to read log: {e}")
         return
-    st.code("".join(lines), language="log")
+    st.code("\n".join(lines), language="log")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -1339,25 +1348,19 @@ def main() -> None:
             log_path=args.log_path,
         )
 
-    # Auto-refresh — preserves scroll position via sessionStorage round-trip.
-    st.markdown(
-        f"""
-        <script>
-        (function() {{
-          const KEY = "spybot_dash_scroll";
-          const saved = sessionStorage.getItem(KEY);
-          if (saved !== null) {{
-            window.scrollTo(0, parseInt(saved, 10));
-          }}
-          setTimeout(() => {{
-            sessionStorage.setItem(KEY, String(window.scrollY));
-            window.location.reload();
-          }}, {REFRESH_SECONDS * 1000});
-        }})();
-        </script>
-        """,
-        unsafe_allow_html=True,
-    )
+    # Auto-refresh via Streamlit's native rerun — preserves session_state and
+    # avoids the form-double-submission risk of window.location.reload().
+    # Sleep + rerun on the server side rather than full page reload on the
+    # client; click events on Pause/Kill/etc. land cleanly because the form
+    # POST completes before rerun fires.
+    #
+    # Skip when SPY_BOT_DASHBOARD_NO_REFRESH=1 is set so the AppTest smoke
+    # tests (which run the script synchronously) don't burn 30s + RerunException
+    # per render. Real Streamlit runs leave the env var unset.
+    import os as _os
+    if _os.environ.get("SPY_BOT_DASHBOARD_NO_REFRESH") != "1":
+        time.sleep(REFRESH_SECONDS)
+        st.rerun()
 
 
 if __name__ == "__main__":

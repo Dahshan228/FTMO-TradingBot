@@ -59,6 +59,38 @@ def _is_no_position_error(exc: BaseException) -> bool:
     return "position does not exist" in msg or "no position" in msg
 
 
+def _is_duplicate_client_order_id_error(exc: BaseException) -> bool:
+    """Alpaca returns 422 with a 'client_order_id must be unique' message when
+    a submit retries with the same client_order_id and the prior attempt
+    actually landed. Callers should treat this as 'order already exists' and
+    fetch by client_order_id rather than retrying.
+
+    Alpaca's specific error codes for this case are 42210000 / 40010001
+    depending on endpoint variant; matching on the substring keeps us robust
+    to code changes."""
+    status = getattr(exc, "status_code", None)
+    if status not in (None, 422, 400, 409):
+        return False
+    msg = str(exc).lower()
+    return (
+        "client_order_id" in msg
+        and ("unique" in msg or "duplicate" in msg or "already" in msg)
+    )
+
+
+def _is_non_retryable_error(exc: BaseException) -> bool:
+    """4xx-class errors (other than rate limit) signal a bad request that won't
+    succeed on retry — wrong qty, insufficient buying power, market closed.
+    Retry only on 5xx, network errors, and 429. Without this, a malformed
+    request causes a flurry of duplicate retry attempts and uses up the
+    backoff budget on a request that can never succeed."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        return False
+    # 429 (rate limit) is retryable; 4xx otherwise is not.
+    return 400 <= status < 500 and status != 429
+
+
 class BrokerAdapter(ABC):
     """Abstract interface for broker operations."""
 
@@ -133,17 +165,26 @@ class AlpacaAdapter(BrokerAdapter):
         order_type: str = "market",
         time_in_force: str = "day",
     ) -> Order:
-        from alpaca.trading.requests import MarketOrderRequest
+        from alpaca.trading.requests import MarketOrderRequest, GetOrderByIdRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
+        import uuid
+
+        # Generate client_order_id BEFORE the retry loop so a transient network
+        # error after the broker accepted the order doesn't produce a duplicate
+        # on retry. Alpaca rejects same client_order_id with 422 which we then
+        # treat as "already exists" and fetch the original order instead of
+        # creating a second leg.
+        client_order_id = f"spy-{uuid.uuid4().hex[:24]}"
 
         request = MarketOrderRequest(
             symbol=symbol,
             qty=qty,
             side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
             time_in_force=TimeInForce.DAY if time_in_force == "day" else TimeInForce.GTC,
+            client_order_id=client_order_id,
         )
 
-        raw = self._retry(lambda: self._trading.submit_order(request))
+        raw = self._submit_with_idempotency(request, client_order_id)
 
         return Order(
             id=str(raw.id),
@@ -154,6 +195,45 @@ class AlpacaAdapter(BrokerAdapter):
             status=str(raw.status.value) if raw.status else "unknown",
             filled_avg_price=float(raw.filled_avg_price) if raw.filled_avg_price else None,
         )
+
+    def _submit_with_idempotency(self, request, client_order_id: str):
+        """Submit with retry that detects already-accepted prior attempts.
+
+        Behavior:
+          * 4xx (bad request, no buying power, etc.) — raise immediately; retry
+            wouldn't help and would burn the backoff window on a doomed request.
+          * 422 with 'client_order_id must be unique' — the previous attempt did
+            land on the broker before the response timeout. Fetch the existing
+            order by client_order_id and return it.
+          * 5xx / network / 429 — retry with exponential backoff.
+        """
+        last_exc: BaseException | None = None
+        for attempt in range(self._retry_attempts):
+            try:
+                return self._trading.submit_order(request)
+            except Exception as e:
+                if _is_duplicate_client_order_id_error(e):
+                    logger.info(
+                        f"Submit retry detected duplicate client_order_id "
+                        f"{client_order_id} — fetching existing order"
+                    )
+                    return self._trading.get_order_by_client_order_id(client_order_id)
+                if _is_non_retryable_error(e):
+                    logger.error(
+                        f"Submit failed with non-retryable error "
+                        f"(status={getattr(e, 'status_code', '?')}): {e}"
+                    )
+                    raise
+                last_exc = e
+                if attempt < self._retry_attempts - 1:
+                    wait = self._retry_backoff * (2 ** attempt)
+                    logger.warning(
+                        f"Submit retry {attempt + 1}/{self._retry_attempts}: "
+                        f"{e}. Waiting {wait}s"
+                    )
+                    time.sleep(wait)
+        # Exhausted retries
+        raise last_exc if last_exc is not None else RuntimeError("submit_order failed")
 
     def cancel_order(self, order_id: str) -> None:
         self._retry(lambda: self._trading.cancel_order_by_id(order_id))

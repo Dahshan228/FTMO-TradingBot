@@ -172,26 +172,39 @@ def _is_safe_promotion(staging_gate: dict, current_gate: dict | None) -> tuple[b
     return True, f"new Sharpe {new_sharpe:+.2f} vs current {cur_sharpe:+.2f} — OK"
 
 
+PROMOTION_LOCK_FILE = ".promotion_in_progress"
+
+
 def _atomic_promote(staging_dir: str, production_dir: str) -> list[str]:
     """Move (replace) each PROMOTE_FILES from staging to production.
 
-    ``shutil.move`` with ``replace`` semantics is atomic on the same
-    filesystem — the live loop never sees a partially-written .lgb. Each
-    file moves independently so a missing staging file (e.g. SHAP report
-    disabled) doesn't break the promotion.
+    Per-file replace is atomic on the same filesystem (Path.replace), but
+    multi-file replace is NOT atomic across files — a live loop reading
+    production.lgb + sidecars between the model swap and the threshold swap
+    would see model[new] paired with threshold[old]. Bracket the multi-file
+    replace with a sentinel file (``.promotion_in_progress``) that the live
+    loop's reload-model handler waits on. Worst-case wait is the duration
+    of N replace() calls (sub-second on local fs).
     """
     moved: list[str] = []
     staging = Path(staging_dir)
     production = Path(production_dir)
     production.mkdir(parents=True, exist_ok=True)
-    for fname in PROMOTE_FILES:
-        src = staging / fname
-        if not src.exists():
-            continue
-        dst = production / fname
-        # Path.replace is atomic on the same fs on POSIX and Windows.
-        src.replace(dst)
-        moved.append(fname)
+    sentinel = production / PROMOTION_LOCK_FILE
+    sentinel.write_text(f"{os.getpid()} {datetime.now(timezone.utc).isoformat()}")
+    try:
+        for fname in PROMOTE_FILES:
+            src = staging / fname
+            if not src.exists():
+                continue
+            dst = production / fname
+            src.replace(dst)
+            moved.append(fname)
+    finally:
+        try:
+            sentinel.unlink()
+        except FileNotFoundError:
+            pass
     return moved
 
 

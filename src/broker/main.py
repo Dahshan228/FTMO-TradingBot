@@ -154,10 +154,28 @@ def main() -> None:
 
     if args.live:
         config["broker"]["base_url"] = "https://api.alpaca.markets"
-        confirm = input("WARNING: Running in LIVE mode with real money. Type 'YES' to confirm: ")
-        if confirm != "YES":
-            print("Aborted.")
-            sys.exit(1)
+        # Without a TTY (CI/CD, supervisor-launched, nohup) input() either
+        # hangs forever or raises EOFError on stdin close. Detect the
+        # non-interactive case and require an explicit env var instead so the
+        # bot can be launched non-interactively but never silently.
+        if sys.stdin.isatty():
+            confirm = input(
+                "WARNING: Running in LIVE mode with real money. Type 'YES' to confirm: "
+            )
+            if confirm != "YES":
+                print("Aborted.")
+                sys.exit(1)
+        else:
+            env_confirm = os.environ.get("SPY_BOT_LIVE_CONFIRMED", "")
+            if env_confirm != "YES":
+                print(
+                    "ERROR: --live requires interactive confirmation OR "
+                    "SPY_BOT_LIVE_CONFIRMED=YES set in env (non-interactive run)."
+                )
+                sys.exit(1)
+            logger.warning(
+                "LIVE mode confirmed via SPY_BOT_LIVE_CONFIRMED env var (non-TTY)"
+            )
 
     mode = "LIVE" if args.live else "PAPER"
     logger.info(f"Starting SPY Trading Bot in {mode} mode")

@@ -81,6 +81,10 @@ def _make_app(tmp_path, monkeypatch, *, seed: bool):
     config_path = tmp_path / "settings.yaml"
     config_path.write_text(yaml.safe_dump(config))
     monkeypatch.setattr("sys.argv", ["dashboard.py", "--", "--config", str(config_path)])
+    # Disable the live auto-refresh loop under AppTest — the production
+    # dashboard sleeps and reruns every REFRESH_SECONDS, which would block
+    # the test for 30s and then raise RerunException.
+    monkeypatch.setenv("SPY_BOT_DASHBOARD_NO_REFRESH", "1")
     return AppTest.from_file(str(Path("src/broker/dashboard.py").resolve()),
                              default_timeout=30)
 

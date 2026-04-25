@@ -17,6 +17,7 @@ or we fail the whole pull. Stale SPY bars drive stale signal/ATR, and the
 whole point of this layer is to refuse to trade on bad primary data.
 """
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -29,6 +30,12 @@ import time
 import pandas as pd
 
 from src.data.fetcher import fetch_historical
+
+# Hard ceiling on a single fetch_historical call. yfinance can hang for
+# minutes under load; without a thread-level timeout, a single bad ticker
+# blocks the bar-handler decision lock for the entire hang. 30 seconds is
+# generous for a single-ticker daily fetch (typical: 1-3 seconds).
+_FETCH_TIMEOUT_S = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -92,15 +99,30 @@ class MultiTickerFetcher:
     def _fetch_with_retry(self, ticker: str, start: str, max_attempts: int) -> pd.DataFrame | None:
         """Attempt fetch_historical up to ``max_attempts`` times with linear backoff.
 
-        Empty results and exceptions both count as failures. Returns the first
-        non-empty DataFrame, or None if every attempt fails. Retries sleep
-        ``primary_retry_backoff_s * attempt`` seconds between tries so short
-        yfinance outages recover without tripping the circuit breaker.
+        Empty results, exceptions, and timeouts all count as failures. Returns
+        the first non-empty DataFrame, or None if every attempt fails. Retries
+        sleep ``primary_retry_backoff_s * attempt`` seconds between tries so
+        short yfinance outages recover without tripping the circuit breaker.
+
+        Each call is wrapped in a thread-level timeout so a hung yfinance
+        request can't block the bar handler for minutes. The thread is
+        abandoned on timeout (Python can't kill it cleanly) but the result is
+        ignored — at worst we leak one thread per timed-out fetch which is
+        acceptable for a process the supervisor can restart.
         """
         last_error: str | None = None
         for attempt in range(1, max_attempts + 1):
+            df: pd.DataFrame | None = None
             try:
-                df = fetch_historical(ticker, start=start)
+                with ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix=f"yf-fetch-{ticker}"
+                ) as executor:
+                    future = executor.submit(fetch_historical, ticker, start)
+                    try:
+                        df = future.result(timeout=_FETCH_TIMEOUT_S)
+                    except FuturesTimeoutError:
+                        last_error = f"timeout after {_FETCH_TIMEOUT_S}s"
+                        df = None
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 df = None
