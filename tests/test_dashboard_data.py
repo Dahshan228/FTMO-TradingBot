@@ -349,6 +349,36 @@ class TestAccountInfo:
         assert info["source"] == "broker"
         assert info["equity"] == 100_000
 
+    def test_handles_tz_aware_timestamp_without_typeerror(self):
+        """Regression: account_equity_iso may be written tz-aware by a future
+        live_loop refactor (it's already done for heartbeat). Subtracting a
+        naive datetime.now() from a tz-aware stored value raises TypeError
+        and crashes the entire dashboard render. The _seconds_since helper
+        must match awareness."""
+        from datetime import timezone
+        db = _make_db()
+        aware_iso = datetime.now(timezone.utc).isoformat()
+        db.set_state("account_equity", "50000.00")
+        db.set_state("account_equity_iso", aware_iso)
+
+        # Must not raise TypeError.
+        info = account_info(db, fallback_equity=100_000)
+        assert info["age_seconds"] is not None
+        assert info["age_seconds"] < 5
+
+    def test_handles_tz_aware_heartbeat_without_typeerror(self):
+        """Same regression for loop_status — heartbeat_iso is now written
+        tz-aware by live_loop. Both fields go through _seconds_since."""
+        from datetime import timezone
+        db = _make_db()
+        aware_iso = datetime.now(timezone.utc).isoformat()
+        db.set_state("heartbeat_iso", aware_iso)
+
+        status = loop_status(db)
+        assert status["last_heartbeat"] is not None
+        assert status["seconds_since_heartbeat"] is not None
+        assert status["is_alive"] is True
+
 
 class TestEnvCheck:
     def test_returns_bools_only(self, monkeypatch):

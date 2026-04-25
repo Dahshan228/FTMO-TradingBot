@@ -41,6 +41,7 @@ from src.broker.dashboard_data import (
     risk_state,
     signal_distribution_df,
     slippage_trend,
+    spy_intraday_bars,
     system_status,
 )
 from src.broker.job_manager import JobManager
@@ -786,6 +787,247 @@ def _render_log_tail(log_path: str, n: int = LOG_TAIL_LINES) -> None:
     st.code("".join(lines), language="log")
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_spy_intraday(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
+    """yfinance pull cached for 60s so the 30s page refresh doesn't hammer it.
+
+    Cache is keyed by (period, interval) — the basic view always uses
+    ('5d', '15m'). 60s TTL is short enough that the chart stays responsive
+    to live moves without exceeding yfinance's rate limit on a 30s refresh.
+    """
+    return spy_intraday_bars(period=period, interval=interval)
+
+
+def _render_spy_chart(db: Database) -> None:
+    """SPY price chart with the active position's risk levels overlaid.
+
+    Operator's primary lens during paper/live: see where price is going,
+    where stops/targets sit, what the bot was thinking. Without this the
+    operator has to mentally cross-reference the position card against an
+    external chart — every other signal in the dashboard is downstream of
+    this one fact.
+
+    Empty SPY data (yfinance outage) renders an info notice instead of an
+    error so a transient fetch failure doesn't blank the whole basic view.
+    """
+    import plotly.graph_objects as go
+
+    df = _cached_spy_intraday("5d", "15m")
+    if df.empty:
+        st.info("SPY intraday data unavailable (yfinance fetch failed). Refreshing...")
+        return
+
+    pos = open_position_summary(db)
+
+    fig = go.Figure()
+    # Main price line — close-to-close. Candlesticks were considered but
+    # add visual noise at 130-bar density; line keeps the eye on trend
+    # and the overlay levels.
+    fig.add_trace(go.Scatter(
+        x=df["timestamp"], y=df["close"],
+        mode="lines", name="SPY",
+        line=dict(color=COLOR_INFO, width=2),
+        hovertemplate="%{x|%b %d %H:%M}<br>$%{y:.2f}<extra></extra>",
+    ))
+
+    # If a position is open, paint horizontal lines for entry / SL / TP /
+    # trailing / partial. Each overlay is annotated on the right so the
+    # operator can read the level even when zoomed in.
+    if pos is not None:
+        side_color = COLOR_PROFIT if pos.get("side") == "long" else COLOR_LOSS
+        x_anchor = df["timestamp"].iloc[-1]
+        levels = []
+        if pos.get("entry_price"):
+            levels.append((pos["entry_price"], "Entry", side_color, "solid"))
+        if pos.get("stop_loss"):
+            levels.append((pos["stop_loss"], "SL", COLOR_DANGER, "dash"))
+        if pos.get("take_profit"):
+            levels.append((pos["take_profit"], "TP", COLOR_PROFIT, "dash"))
+        if pos.get("trailing_active") and pos.get("trailing_stop"):
+            levels.append((pos["trailing_stop"], "Trail", COLOR_WARN, "dot"))
+
+        for price, label, color, style in levels:
+            fig.add_hline(
+                y=price, line=dict(color=color, width=1.5, dash=style),
+                annotation_text=f"{label} ${price:.2f}",
+                annotation_position="right",
+                annotation_font=dict(color=color, size=11),
+            )
+
+    fig.update_layout(
+        height=420,
+        margin=dict(l=10, r=80, t=10, b=10),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#E5E7EB", family="Inter, sans-serif"),
+        xaxis=dict(gridcolor="rgba(255,255,255,0.05)", showspikes=True,
+                   spikemode="across", spikesnap="cursor",
+                   spikecolor="rgba(255,255,255,0.2)"),
+        yaxis=dict(gridcolor="rgba(255,255,255,0.05)", tickformat="$,.2f"),
+        showlegend=False,
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+
+    # Price-vs-stops summary line below the chart so the operator gets the
+    # "how close are we to a stop" answer without having to read the chart
+    # axes precisely.
+    if pos is not None and pos.get("entry_price"):
+        last_price = float(df["close"].iloc[-1])
+        entry = pos["entry_price"]
+        side_sign = 1 if pos.get("side") == "long" else -1
+        unrealized = (last_price - entry) / entry * side_sign
+        bits = [f"Last **${last_price:,.2f}** · Unrealized **{unrealized:+.2%}**"]
+        if pos.get("stop_loss"):
+            sl_dist = (last_price - pos["stop_loss"]) / last_price * side_sign
+            bits.append(f"to SL: **{sl_dist:+.2%}**")
+        if pos.get("take_profit"):
+            tp_dist = (pos["take_profit"] - last_price) / last_price * side_sign
+            bits.append(f"to TP: **{tp_dist:+.2%}**")
+        st.caption(" · ".join(bits))
+
+
+def _render_basic_hero(
+    db: Database,
+    jm: JobManager,
+    *,
+    status: dict,
+    pos: dict | None,
+    starting_equity: float,
+) -> None:
+    """Four-tile status bar — the at-a-glance answers an operator needs.
+
+    Bot status comes first (left) because that determines whether the
+    other tiles are real-time or stale. Equity / Position / Today's P&L
+    follow because that's the order an operator scans for "is the bot
+    healthy and making money?".
+
+    Replaces the 5-metric hero in the old basic view (which mixed status
+    with money) — separating the "is it alive" question from the dollar
+    figures keeps each tile single-purpose.
+    """
+    sup = jm.supervisor_status()
+    sup_running = sup["running"]
+
+    if sup_running and status["is_alive"]:
+        bot_label, bot_color = "RUNNING", COLOR_PROFIT
+    elif sup_running and not status["is_alive"]:
+        bot_label, bot_color = "STARTING", COLOR_WARN
+    elif not sup_running and status["is_alive"]:
+        # Heartbeat fresh but our supervisor record says dead — orphan
+        # process. Surface this honestly so the operator knows to investigate
+        # rather than seeing a misleading green LIVE badge.
+        bot_label, bot_color = "ORPHAN", COLOR_DANGER
+    else:
+        bot_label, bot_color = "STOPPED", COLOR_MUTED
+
+    if status.get("paused"):
+        bot_label, bot_color = "PAUSED", COLOR_WARN
+
+    sys_status = system_status(db)
+    risk = risk_state(db)
+    acct = account_info(db, fallback_equity=starting_equity)
+    equity = acct["equity"]
+    delta_pct = (equity / starting_equity - 1) if starting_equity else 0.0
+
+    if pos is None:
+        pos_label, pos_color = "FLAT", COLOR_MUTED
+    else:
+        side = (pos.get("side") or "?").upper()
+        entry = pos.get("entry_price")
+        pos_label = f"{side} @ ${entry:,.2f}" if entry else side
+        pos_color = COLOR_PROFIT if pos.get("side") == "long" else COLOR_LOSS
+
+    today_pct = sys_status["realized_today_pct"]
+    today_color = COLOR_PROFIT if today_pct > 0 else (COLOR_LOSS if today_pct < 0 else COLOR_MUTED)
+
+    def _tile(label: str, value: str, value_color: str, sub: str = "") -> str:
+        sub_html = f"<div style='font-size:11px;color:{COLOR_MUTED};margin-top:4px'>{sub}</div>" if sub else ""
+        return (
+            "<div style='padding:18px 20px;background:rgba(255,255,255,0.02);"
+            "border:1px solid rgba(255,255,255,0.06);border-radius:12px'>"
+            f"<div style='font-size:11px;color:{COLOR_MUTED};text-transform:uppercase;"
+            f"letter-spacing:0.6px;font-weight:600'>{label}</div>"
+            f"<div style='font-size:24px;color:{value_color};font-weight:700;"
+            f"margin-top:6px;line-height:1.1'>{value}</div>"
+            f"{sub_html}</div>"
+        )
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        sub = (f"hb {status['seconds_since_heartbeat']:.0f}s ago"
+               if status.get("seconds_since_heartbeat") is not None else "no heartbeat")
+        st.markdown(_tile("Bot", bot_label, bot_color, sub), unsafe_allow_html=True)
+    with c2:
+        st.markdown(_tile("Equity", f"${equity:,.0f}", COLOR_INFO,
+                          f"{delta_pct:+.2%} since start"), unsafe_allow_html=True)
+    with c3:
+        st.markdown(_tile("Position", pos_label, pos_color,
+                          f"cum P&L {risk['cumulative_pnl']:+.2%}"),
+                    unsafe_allow_html=True)
+    with c4:
+        st.markdown(_tile("Today", f"{today_pct:+.2%}", today_color,
+                          f"{sys_status['trades_today']} trades · "
+                          f"signal {sys_status['last_signal_score']:+.2f}"),
+                    unsafe_allow_html=True)
+
+
+def _render_basic_action_row(
+    bus: ControlBus,
+    jm: JobManager,
+    *,
+    has_position: bool,
+    is_live_mode: bool,
+    sup_running: bool,
+    paused: bool,
+) -> None:
+    """Three primary action buttons + a pause/resume toggle.
+
+    Replaces the old three-card panel (Bot Process / Trading / Danger Zone
+    with 8 buttons total). Most operator actions on a normal day are:
+    start the bot, close out a position, or hit the kill switch. Anything
+    else (Restart, Reload Model, Reconcile) lives in Advanced view.
+    """
+    _render_confirmation_flow(bus)
+
+    a1, a2, a3 = st.columns(3)
+    with a1:
+        if sup_running:
+            if st.button("⏹  Stop Bot", use_container_width=True,
+                         key="basic_stop", type="secondary"):
+                try:
+                    jm.stop_supervisor()
+                    st.success("Stop sent — bot will exit within 15s"); st.rerun()
+                except Exception as exc:
+                    st.error(f"Stop failed: {exc}")
+        else:
+            if st.button("▶  Start Bot", use_container_width=True,
+                         key="basic_start", type="primary"):
+                try:
+                    jm.start_supervisor(live=is_live_mode)
+                    st.success("Bot starting"); st.rerun()
+                except Exception as exc:
+                    st.error(f"Start failed: {exc}")
+    with a2:
+        if st.button("✕  Close Position", use_container_width=True,
+                     disabled=not has_position, key="basic_close"):
+            cid = bus.submit("close_position")
+            st.success(f"Close submitted (#{cid})")
+    with a3:
+        if st.button("☠  KILL SWITCH", use_container_width=True,
+                     type="primary", key="basic_kill"):
+            st.session_state.confirm_action = "kill_switch"; st.rerun()
+
+    # Pause/resume — small, separate row. Pausing only blocks new entries,
+    # exits still fire. Most operators rarely use this, so it stays
+    # subordinate to the three primary actions above.
+    pause_label = "▶ Resume Trading" if paused else "⏸ Pause Trading"
+    pause_cmd = "resume" if paused else "pause"
+    if st.button(pause_label, use_container_width=False, key="basic_pause"):
+        cid = bus.submit(pause_cmd)
+        st.success(f"{pause_cmd.title()} submitted (#{cid})"); st.rerun()
+
+
 def _render_basic_view(
     db: Database,
     bus: ControlBus,
@@ -797,24 +1039,34 @@ def _render_basic_view(
     is_live_mode: bool,
     starting_equity: float,
 ) -> None:
-    """Minimal day-to-day operator view: status, money, position, controls.
+    """Streamlined day-to-day operator view.
 
-    No drift, no slippage, no autonomy panel, no ops/maintenance buttons,
-    no log tail. Operator can: see if the bot is alive and making money,
-    see the open position, start/stop/restart the bot, pause/close
-    trading, hit the kill switch.
+    Shows only what the operator looks at every day: bot status, equity,
+    position, today's P&L (top row), the SPY price with TP/SL overlaid
+    (the chart that answers "where is price relative to my stops"), and
+    three primary action buttons. Anything diagnostic (drift, slippage,
+    job history, log tail, ops controls) lives in Advanced view.
     """
+    sup = jm.supervisor_status()
+
     _render_header(config, status)
-    _render_hero_kpis(db, starting_equity=starting_equity)
-    _render_equity_curve(db, starting_equity=starting_equity)
+    _render_basic_hero(db, jm, status=status, pos=pos,
+                       starting_equity=starting_equity)
 
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
-        _render_position_card(db)
+        st.markdown("<p class='styled-subheader'>SPY · last 5 days (15m bars)</p>",
+                    unsafe_allow_html=True)
+        _render_spy_chart(db)
 
-    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
-    _render_basic_actions(db, bus, jm,
-                         has_position=pos is not None,
-                         is_live_mode=is_live_mode)
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+    _render_basic_action_row(
+        bus, jm,
+        has_position=pos is not None,
+        is_live_mode=is_live_mode,
+        sup_running=sup["running"],
+        paused=status.get("paused", False),
+    )
 
 
 def _render_advanced_view(

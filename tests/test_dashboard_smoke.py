@@ -88,12 +88,11 @@ def _make_app(tmp_path, monkeypatch, *, seed: bool):
 def _all_text(at) -> str:
     """Concatenate visible text across all dashboard render primitives.
 
-    The dashboard revamp moved section headers from st.subheader() to
-    st.markdown() with a styled `<p class='styled-subheader'>` wrapper. Tests
-    that look at at.subheader come back empty after that change. Aggregating
-    markdown + heading text into one string lets the assertions stay
-    semantic ("section X must be visible to the user") instead of coupled
-    to a specific render call.
+    Aggregates markdown, subheader, and button text so semantic assertions
+    ("the SPY chart section is visible") work regardless of which render
+    primitive the dashboard chose to use for it. Includes button labels
+    because the streamlined Basic view renders most controls as buttons
+    rather than subheadered cards.
     """
     parts: list[str] = []
     for m in at.markdown:
@@ -108,30 +107,41 @@ def _all_text(at) -> str:
         v = getattr(h, "value", None)
         if v:
             parts.append(str(v))
+    for b in getattr(at, "button", []):
+        v = getattr(b, "label", None)
+        if v:
+            parts.append(str(v))
     return " | ".join(parts)
 
 
 def test_basic_view_renders_without_exceptions(tmp_path, monkeypatch):
-    """Default view is Basic — must render the operator-essential sections
-    (status badges, equity curve, position card, bot/trading/danger cards)
-    and must NOT render advanced-only sections like Maintenance Jobs."""
+    """Streamlined Basic view: 4-tile hero · SPY chart · 3 primary actions.
+
+    Replaces the previous dense layout. Only essentials are visible; the
+    operator can see status, see the price, and act on the position
+    without scrolling through diagnostic panels.
+    """
     at = _make_app(tmp_path, monkeypatch, seed=True)
     at.run()
 
     assert not at.exception, f"Basic view raised: {at.exception}"
     text = _all_text(at)
-    # Basic-view essentials.
-    assert "Open Position" in text
-    assert "Equity Curve" in text
-    assert "Bot Process" in text
-    assert "Trading" in text
-    assert "Danger Zone" in text
+    # Hero tiles + chart.
+    assert "Bot" in text
+    assert "Equity" in text
+    assert "Position" in text
+    assert "SPY" in text and "5 days" in text  # SPY chart subheader
+    # Primary action buttons.
+    assert "Close Position" in text
+    assert "KILL SWITCH" in text
+    # Start OR Stop must be present (depends on supervisor state — fresh DB
+    # has no supervisor PID so default is Start).
+    assert "Start Bot" in text or "Stop Bot" in text
     # Advanced-only sections must NOT be visible in Basic.
     assert "Maintenance Jobs" not in text
     assert "Recent Trades" not in text
-    # "Ops" is too short / common — disambiguate by the Advanced-only header
-    # phrasing the dashboard actually uses.
-    assert "Ops Controls" not in text and "Operational" not in text
+    assert "Equity Curve" not in text  # Curve moved to Advanced
+    assert "Reload Model" not in text  # Ops panel hidden in Basic
 
 
 def test_advanced_view_renders_full_dashboard(tmp_path, monkeypatch):
@@ -163,7 +173,7 @@ def test_dashboard_creates_db_when_missing(tmp_path, monkeypatch):
         f"Unexpected DB-missing error surfaced: {errors}"
     )
     assert (tmp_path / "smoke.db").exists(), "Dashboard did not create the DB"
-    # Basic view shows Bot Process — operator can click Start without
-    # running any CLI command.
+    # Fresh DB → no supervisor PID → Basic view shows the Start Bot button
+    # so the operator can launch without any CLI command.
     text = _all_text(at)
-    assert "Bot Process" in text
+    assert "Start Bot" in text

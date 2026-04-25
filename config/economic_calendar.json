@@ -1,11 +1,326 @@
 [
-  {"date": "2026-05-07", "time": "14:00", "event": "FOMC Decision", "impact": "high"},
-  {"date": "2026-05-08", "time": "08:30", "event": "Initial Jobless Claims", "impact": "medium"},
-  {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
-  {"date": "2026-05-15", "time": "10:00", "event": "Retail Sales", "impact": "medium"},
-  {"date": "2026-06-02", "time": "08:30", "event": "NFP", "impact": "high"},
-  {"date": "2026-06-10", "time": "08:30", "event": "CPI", "impact": "high"},
-  {"date": "2026-06-17", "time": "14:00", "event": "FOMC Decision", "impact": "high"},
-  {"date": "2026-06-25", "time": "08:30", "event": "GDP", "impact": "high"},
-  {"date": "2026-06-26", "time": "08:30", "event": "PCE", "impact": "high"}
+  {
+    "date": "2026-04-28",
+    "time": "14:00",
+    "event": "CB Consumer Confidence (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "12:30",
+    "event": "Building Permits (Feb)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "12:30",
+    "event": "Housing Starts (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "12:30",
+    "event": "Housing Starts (Feb)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "12:30",
+    "event": "Building Permits (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "12:30",
+    "event": "Durable Goods Orders MoM (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "18:00",
+    "event": "FOMC Decision",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "18:00",
+    "event": "FOMC Economic Projections",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "18:30",
+    "event": "Press Conference",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "18:30",
+    "event": "Fed Press Conference",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-30",
+    "time": "12:30",
+    "event": "PCE",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-30",
+    "time": "12:30",
+    "event": "Personal Income MoM (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-30",
+    "time": "12:30",
+    "event": "GDP",
+    "impact": "high"
+  },
+  {
+    "date": "2026-04-30",
+    "time": "12:30",
+    "event": "Personal Spending MoM (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-01",
+    "time": "14:00",
+    "event": "ISM",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-05",
+    "time": "14:00",
+    "event": "JOLTs Job Openings (Mar)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-05",
+    "time": "14:00",
+    "event": "ISM",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-08",
+    "time": "12:30",
+    "event": "NFP",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-08",
+    "time": "12:30",
+    "event": "Unemployment Rate (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-08",
+    "time": "14:00",
+    "event": "Michigan Consumer Sentiment (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-11",
+    "time": "14:00",
+    "event": "Existing Home Sales (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "12:30",
+    "event": "Core Inflation Rate YoY (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "12:30",
+    "event": "Core Inflation Rate MoM (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "12:30",
+    "event": "Inflation Rate MoM (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "12:30",
+    "event": "Inflation Rate YoY (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "12:30",
+    "event": "CPI",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-13",
+    "time": "12:30",
+    "event": "PPI",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-14",
+    "time": "12:30",
+    "event": "Retail Sales",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-20",
+    "time": "18:00",
+    "event": "FOMC Minutes",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-21",
+    "time": "12:30",
+    "event": "Housing Starts (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-21",
+    "time": "12:30",
+    "event": "Building Permits (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "12:30",
+    "event": "PCE",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "12:30",
+    "event": "Personal Income MoM (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "12:30",
+    "event": "Personal Spending MoM (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "12:30",
+    "event": "Durable Goods Orders MoM (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-01",
+    "time": "14:00",
+    "event": "ISM",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-02",
+    "time": "14:00",
+    "event": "JOLTs Job Openings (Apr)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-03",
+    "time": "14:00",
+    "event": "ISM",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-05",
+    "time": "12:30",
+    "event": "Unemployment Rate (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-05",
+    "time": "12:30",
+    "event": "NFP",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-09",
+    "time": "14:00",
+    "event": "Existing Home Sales (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-10",
+    "time": "12:30",
+    "event": "Core Inflation Rate MoM (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-10",
+    "time": "12:30",
+    "event": "Core Inflation Rate YoY (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-10",
+    "time": "12:30",
+    "event": "Inflation Rate MoM (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-10",
+    "time": "12:30",
+    "event": "Inflation Rate YoY (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-11",
+    "time": "12:30",
+    "event": "PPI",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-12",
+    "time": "14:00",
+    "event": "Michigan Consumer Sentiment (Jun)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-16",
+    "time": "12:30",
+    "event": "Housing Starts (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-16",
+    "time": "12:30",
+    "event": "Building Permits (May)",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-17",
+    "time": "18:00",
+    "event": "FOMC Decision",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-17",
+    "time": "18:00",
+    "event": "FOMC Economic Projections",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-17",
+    "time": "18:30",
+    "event": "Fed Press Conference",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-25",
+    "time": "08:30",
+    "event": "GDP",
+    "impact": "high"
+  },
+  {
+    "date": "2026-06-26",
+    "time": "08:30",
+    "event": "PCE",
+    "impact": "high"
+  }
 ]

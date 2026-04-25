@@ -15,6 +15,21 @@ import pandas as pd
 from src.data.database import Database
 
 
+def _seconds_since(stored: datetime) -> float:
+    """Return seconds elapsed since ``stored``, matching its tz-awareness.
+
+    Background: live_loop, order_stream, and run_forever now write their
+    timestamps tz-aware (audit-phase fix to make state durable across DST
+    and machine-timezone changes). Old DBs may still hold naive timestamps.
+    Subtracting a naive ``datetime.now()`` from an aware stored value
+    raises ``TypeError: can't subtract offset-naive and offset-aware
+    datetimes``. Matching the awareness avoids the crash without forcing
+    a one-time DB migration.
+    """
+    now = datetime.now(stored.tzinfo) if stored.tzinfo is not None else datetime.now()
+    return (now - stored).total_seconds()
+
+
 def recent_trades(db: Database, limit: int = 20) -> pd.DataFrame:
     """Most recent closed trades first. Returns columns from the trades table."""
     return pd.read_sql_query(
@@ -176,7 +191,7 @@ def loop_status(db: Database) -> dict:
     if hb_raw:
         try:
             last_hb = datetime.fromisoformat(hb_raw)
-            seconds_since = (datetime.now() - last_hb).total_seconds()
+            seconds_since = _seconds_since(last_hb)
             is_alive = seconds_since < 60.0
         except ValueError:
             pass
@@ -287,7 +302,7 @@ def account_info(db: Database, fallback_equity: float) -> dict:
     if iso_raw:
         try:
             last_updated = datetime.fromisoformat(iso_raw)
-            age_seconds = (datetime.now() - last_updated).total_seconds()
+            age_seconds = _seconds_since(last_updated)
         except ValueError:
             pass
 
@@ -339,3 +354,39 @@ def autonomy_state(db: Database) -> dict:
         "adaptive_value": _f("adaptive_threshold_value"),
         "adaptive_sharpe": _f("adaptive_threshold_sharpe"),
     }
+
+
+def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
+    """Fetch recent SPY intraday bars for the dashboard chart.
+
+    yfinance is the data source — the project DB only stores daily bars
+    (training pipeline doesn't need intraday for the current model). Returns
+    columns ``[timestamp, open, high, low, close, volume]``. Caller is
+    responsible for caching (the dashboard wraps this in @st.cache_data
+    with a 60s TTL so we don't hammer yfinance every 30s render cycle).
+
+    Returns an empty DataFrame on any fetch failure — chart code handles
+    the empty case gracefully so a transient yfinance outage doesn't take
+    out the whole dashboard.
+    """
+    try:
+        import yfinance as yf
+        df = yf.Ticker("SPY").history(period=period, interval=interval)
+    except Exception:
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.reset_index()
+    # yfinance column casing varies by version (Datetime vs Date).
+    rename_map = {}
+    for c in out.columns:
+        cl = c.lower()
+        if cl in ("datetime", "date"):
+            rename_map[c] = "timestamp"
+        elif cl in ("open", "high", "low", "close", "volume"):
+            rename_map[c] = cl
+    out = out.rename(columns=rename_map)
+    needed = ["timestamp", "open", "high", "low", "close"]
+    if not all(c in out.columns for c in needed):
+        return pd.DataFrame()
+    return out[needed + (["volume"] if "volume" in out.columns else [])].copy()

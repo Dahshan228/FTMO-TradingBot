@@ -54,12 +54,18 @@ class CalendarProvider(ABC):
 
 
 class FMPProvider(CalendarProvider):
-    """Financial Modeling Prep — free tier requires an API key.
+    """Financial Modeling Prep — uses the post-2025 stable API.
 
-    https://site.financialmodelingprep.com/developer/docs#Economic-Calendar
+    The legacy ``/api/v3/economic_calendar`` endpoint was retired August 31,
+    2025. New keys (and refreshed legacy keys) only authenticate against
+    ``/stable/economic-calendar``. Response shape is identical aside from
+    the endpoint path and slight capitalization differences (impact
+    "High"/"Medium"/"Low") — handled below by lowercasing before compare.
+
+    https://site.financialmodelingprep.com/developer/docs#economic-calendar
     """
 
-    BASE_URL = "https://financialmodelingprep.com/api/v3/economic_calendar"
+    BASE_URL = "https://financialmodelingprep.com/stable/economic-calendar"
     TIMEOUT = 10
 
     def __init__(self, api_key: str) -> None:

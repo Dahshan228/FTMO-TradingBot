@@ -38,15 +38,21 @@ MAX_RESTARTS_PER_HOUR = 10
 BRAKE_WINDOW_S = 3600.0
 
 
-def _run_once(extra_args: list[str]) -> int:
+def _run_once(extra_args: list[str], child_handle: dict) -> int:
     """Launch the main loop in a subprocess, forward signals, return exit code.
 
-    The supervisor's own SIGINT/SIGTERM handler re-raises after forwarding so
-    ``wait()`` returns and the outer loop can check ``_shutdown_requested``.
+    The subprocess handle is published to ``child_handle["proc"]`` so the
+    supervisor's SIGINT/SIGTERM handler can forward the signal to the child.
+    Without forwarding, the handler only sets the shutdown flag — the
+    supervisor stays blocked in ``proc.wait()`` and the child (live_loop)
+    keeps running orphaned. The dashboard then SIGKILLs the supervisor
+    after the grace window but the child survives, so the heartbeat keeps
+    pulsing and the LIVE badge never clears.
     """
     cmd = [sys.executable, "-m", "src.broker.main", *extra_args]
     logger.info(f"Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd)
+    child_handle["proc"] = proc
     try:
         return proc.wait()
     except KeyboardInterrupt:
@@ -56,6 +62,10 @@ def _run_once(extra_args: list[str]) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
             return -1
+    finally:
+        # Clear the handle so a stale reference can't be re-signalled by
+        # a late-firing handler after this child has exited.
+        child_handle["proc"] = None
 
 
 def _record_restart(db_path: str, count: int, reason: str) -> None:
@@ -87,14 +97,59 @@ def main() -> int:
     config = load_config()
     db_path = config["data"]["db_path"]
 
+    # Publish supervisor PID to state so the dashboard can manage processes
+    # the user started manually from a terminal (not just dashboard-spawned
+    # ones). job_manager.stop_supervisor reads SUPERVISOR_PID_KEY; without
+    # this write, manually-started supervisors are invisible to the Stop
+    # button — explaining the "stop bot still says LIVE" report.
+    try:
+        _db = Database(db_path)
+        _db.create_tables()
+        _db.set_state("supervisor_pid", str(os.getpid()))
+        _db.set_state("supervisor_started_at", datetime.now(timezone.utc).isoformat())
+    except Exception as exc:
+        logger.warning(f"Could not register supervisor PID: {exc}")
+
     shutdown = {"flag": False}
+    child_handle: dict = {"proc": None}
 
     def _handle_signal(sig, frame):
         logger.info(f"Supervisor received signal {sig}; no further restarts.")
         shutdown["flag"] = True
+        # Forward to child so it begins its graceful shutdown immediately.
+        # Without this, proc.wait() in _run_once stays blocked until the
+        # child exits on its own — which it never does, since nothing
+        # signalled it. Result: supervisor flag set but child still trades.
+        child = child_handle.get("proc")
+        if child is not None and child.poll() is None:
+            try:
+                if sys.platform == "win32":
+                    # CTRL_BREAK_EVENT only works for processes spawned with
+                    # CREATE_NEW_PROCESS_GROUP; SIGTERM on Windows is
+                    # equivalent to TerminateProcess which is fine for the
+                    # final kill but doesn't let main.py's shutdown handler
+                    # run. Try CTRL_BREAK first; fall back to SIGTERM.
+                    try:
+                        child.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (ValueError, OSError):
+                        child.terminate()
+                else:
+                    child.send_signal(signal.SIGTERM)
+                logger.info(f"Forwarded {sig} to child pid={child.pid}")
+            except Exception as exc:
+                logger.warning(f"Could not forward signal to child: {exc}")
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
+    if sys.platform == "win32":
+        # Without this, CTRL_BREAK_EVENT (the signal job_manager sends on
+        # Windows) is delivered as the default action — process termination
+        # — bypassing our handler entirely. Mapping it to SIGINT routes it
+        # through _handle_signal so the child gets a clean shutdown signal.
+        try:
+            signal.signal(signal.SIGBREAK, _handle_signal)
+        except (AttributeError, ValueError):
+            pass
 
     backoff = MIN_BACKOFF_S
     restart_count = 0
@@ -102,7 +157,7 @@ def main() -> int:
 
     while not shutdown["flag"]:
         start = time.monotonic()
-        code = _run_once(extra)
+        code = _run_once(extra, child_handle)
         elapsed = time.monotonic() - start
 
         if shutdown["flag"]:
@@ -142,6 +197,18 @@ def main() -> int:
             f"Restarting in {backoff:.0f}s (restart #{restart_count})."
         )
         _sleep_interruptibly(backoff, shutdown)
+
+    # Clear our PID record on clean exit so the dashboard immediately stops
+    # showing "supervisor RUNNING" once we've decided to stop. Best-effort —
+    # dashboard's _pid_alive check would catch it within a render cycle
+    # anyway, but explicit cleanup avoids the brief "RUNNING but pid dead"
+    # window after Stop.
+    try:
+        _db = Database(db_path)
+        _db.set_state("supervisor_pid", "")
+        _db.set_state("supervisor_started_at", "")
+    except Exception as exc:
+        logger.warning(f"Could not clear supervisor PID: {exc}")
 
     return 0
 

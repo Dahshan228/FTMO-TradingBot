@@ -50,7 +50,7 @@ def test_crash_loop_brake_after_threshold(monkeypatch):
 
     calls = {"n": 0}
 
-    def fake_run(extra):
+    def fake_run(extra, child_handle):
         calls["n"] += 1
         return 1  # always crash
 
@@ -77,7 +77,7 @@ def test_backoff_resets_after_long_uptime(monkeypatch):
 
     calls = {"n": 0}
 
-    def controlled_run(extra):
+    def controlled_run(extra, child_handle):
         calls["n"] += 1
         return 1 if calls["n"] < 3 else 0  # 2 crashes then clean exit
 
@@ -107,7 +107,7 @@ def test_shutdown_flag_stops_restart(monkeypatch):
     monkeypatch.setattr(run_forever, "MIN_BACKOFF_S", 0.0)
 
     # Mock _run_once to return crash; _sleep_interruptibly sets shutdown.
-    def crash_and_signal(extra):
+    def crash_and_signal(extra, child_handle):
         # Simulate SIGTERM by flipping shutdown flag between child exit and sleep
         return 1
 
