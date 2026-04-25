@@ -62,20 +62,41 @@ data/*.h5
 data/*.hdf5
 data/*.pkl
 data/*.pickle
+# SQLite WAL/SHM/journal — transient runtime files, NEVER commit. Without
+# explicit patterns these get silently re-tracked on the next `git add .`.
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+# yfinance per-ticker cache — regenerable on first live tick, machine-local
+data/ticker_cache/
 
-# Model artifacts
+# Model artifacts — every JSON here is regenerable from `python -m
+# src.model.run_training`, and the binaries are obviously machine-local.
+# Keeping these out of git: (1) avoids merge conflicts on every retrain,
+# (2) prevents leaking your specific tuned threshold / sizing stats to a
+# public fork, (3) keeps the repo lean.
 models/*.joblib
 models/*.pkl
 models/*.pickle
 models/*.lgb
 models/*.txt
 models/*.bin
+models/*.json
 !models/.gitkeep
 
-# Logs
+# Live runtime artifacts — regenerable from training/baseline scripts.
+config/signal_baseline.json
+
+# Logs — runtime tail; trading.log explicitly because it's at repo root.
 logs/*.log
 logs/*.txt
+logs/jobs/
+logs/sentinels/
 !logs/.gitkeep
+trading.log
 
 # Node / Dashboard
 node_modules/
@@ -119,4 +140,3 @@ optuna_studies/
 /.claude
 CLAUDE.md
 /docs/superpowers
-trading.log

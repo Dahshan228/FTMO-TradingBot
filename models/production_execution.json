@@ -1,8 +1,0 @@
-{
-  "atr_stop_loss_mult": 1.9026631170088097,
-  "atr_take_profit_mult": 3.777627599143212,
-  "trailing_stop_pct": 0.02125976948299055,
-  "partial_profit_threshold": 0.05577486275502565,
-  "partial_profit_pct": 0.6719474418737873,
-  "time_stop_bars": 182
-}
