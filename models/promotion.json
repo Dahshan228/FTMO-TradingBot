@@ -1,0 +1,35 @@
+{
+  "passed": false,
+  "criteria": {
+    "folds_profitable": true,
+    "sharpe_adequate": true,
+    "drawdown_acceptable": true,
+    "positive_edge": false,
+    "profit_factor_adequate": true,
+    "shap_stable": false
+  },
+  "details": {
+    "folds_profitable_count": 11,
+    "median_sharpe": 1.0627192393572982,
+    "worst_drawdown": 0.003092406338409637,
+    "aggregate_win_rate": 0.5714285714285714,
+    "aggregate_payoff_ratio": 1.0997875957007077,
+    "edge": 0.6246635510728067,
+    "median_profit_factor": 1.5186614697388914,
+    "per_fold_sharpes": [
+      0.0,
+      0.2872728472763478,
+      0.10800130817343911,
+      0.30492866163530996,
+      1.8550206079487737,
+      1.255645486893688,
+      2.294811231286593,
+      1.069545420943929,
+      1.666710917596271,
+      -0.5431430556409256,
+      1.0627192393572982,
+      0.5664999138728704,
+      1.250017743760105
+    ]
+  }
+}

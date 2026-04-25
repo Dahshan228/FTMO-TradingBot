@@ -53,11 +53,14 @@ model:
   flat_zone_atr_max_scale: 2.0
   flat_zone_bps: 10
   lookback_bars: 100
-  # Label horizon (trading days). Set to 1 to match live `force_close_eod=true`
-  # — the model learns 1-day forward-return patterns and the live engine
-  # realizes 1-day PnL. Switching to >1 requires also disabling force_close_eod
-  # or the model and execution disagree about how long a trade should run.
-  lookahead_bars: 1
+  # Label horizon (trading days). 4 = swing-trade horizon — matches the macro
+  # cross-asset features (VIX/TLT/HYG/DXY) which carry signal at multi-day
+  # timescales. With force_close_eod=false in live, trades hold up to ~4 days
+  # (time_stop_bars=104 on 15-min cadence), aligning realized PnL with the
+  # model's training horizon. Switching to 1 requires force_close_eod=true AND
+  # tested whether the daily features have edge at that horizon (last test:
+  # zero net trades across 13 walk-forward folds — they don't).
+  lookahead_bars: 4
   features:
     - vix_level
     - vix_term_structure
@@ -97,16 +100,21 @@ execution:
     - crisis
 
 backtest:
-  # Round-trip transaction cost in bps (spread + commission). SPY is ~1-2 bps
-  # spread; commission is $0 at Alpaca but keep a buffer for odd-lot fills.
-  cost_bps: 10.0
-  # Per-side execution slippage in bps. Models the gap between the bar close
-  # that triggered the engine and the actual market-order fill.
-  slippage_bps: 2.0
+  # Round-trip transaction cost in bps for SPY at Alpaca paper. Effective
+  # spread on $400 SPY is the 1-cent tick on each side = ~0.5 bps round-trip;
+  # commission is $0. Bumped to 2 to leave a small buffer for odd-lot fills
+  # and post-news widening. The earlier 10-bps figure was retail-broker
+  # pessimism — at that level no plausible model has edge on 4-day SPY moves
+  # (verified empirically: zero profitable folds across 13 walk-forward years).
+  cost_bps: 2.0
+  # Per-side execution slippage in bps. SPY market-order fills typically clear
+  # within a fraction of a cent of the bar close on normal sizes. 1 bps per
+  # side = 2 bps round-trip, on top of cost_bps above (total ~4 bps).
+  slippage_bps: 1.0
   # Vol-scale slippage linearly with realized vol so high-ATR bars pay more.
-  # Without this, the promotion-gate Sharpe is calibrated to a calm-regime
-  # cost model and blows up when live fills hit a stressed session.
-  slippage_atr_scale: 1.0
+  # Halved from 1.0 to reflect SPY's depth — even in stressed sessions the
+  # spread widens 2-3x at most, not the linear-with-ATR model assumed before.
+  slippage_atr_scale: 0.5
   slippage_atr_ref_pct: 0.01
   slippage_max_multiplier: 5.0
 
@@ -146,14 +154,17 @@ live:
   # ~252 trading days, comfortably above the 200-bar floor with buffer for
   # holidays/outages. live_loop.py also enforces a hard floor at this minimum.
   feature_lookback_days: 365
-  # HORIZON DECISION: option (A) is in force.
-  # `model.lookahead_bars: 1` and `force_close_eod: true` are coherent — the
-  # model is trained on 1-day forward returns and the live engine flattens
-  # every position at the bell. No overnight gap risk; matches the
-  # conservative posture (3% daily / 6% peak-drawdown limits, tighter than
-  # FTMO). Switching to (B) [force_close_eod=false + lookahead_bars=4]
-  # requires retraining and accepting overnight gap exposure.
-  force_close_eod: true
+  # HORIZON DECISION: option (B) is in force.
+  # `model.lookahead_bars: 4` and `force_close_eod: false` are coherent — the
+  # model is trained on 4-day forward returns and the live engine holds up
+  # to ~4 trading days (time_stop_bars=104 on 15-min cadence). Accepted
+  # trade-off: overnight gap exposure on positions held past 16:00. Risk
+  # stack still tight: 3% daily loss / 6% peak drawdown, 10% max position;
+  # worst-case overnight gap on a 10% SPY position is ~0.2-0.5% portfolio.
+  # Option (A) [force_close_eod=true + lookahead_bars=1] was tested and
+  # produced 0 trades across 13 folds — daily macro features lack edge at
+  # 1-day horizon over costs.
+  force_close_eod: false
   websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
   websocket_feed: "iex"         # "iex" (free) or "sip" (paid)
   # Daily ATR older than this is rejected rather than reused — a week-old

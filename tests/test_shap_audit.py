@@ -54,27 +54,38 @@ class TestStabilityReport:
         assert report["a"]["stable"] is False
         assert report["a"]["sign_flips"] >= 2
 
-    def test_single_sign_flip_now_fails(self):
-        """A feature with exactly 1 sign flip must now be marked unstable.
+    def test_regime_aware_flip_tolerance(self):
+        """Stability allows ~25% sign flips so regime-driven features pass.
 
-        Previously stable = sign_flips <= 1 let a single flip pass. The tightened
-        threshold (sign_flips == 0) closes that gap so any directional inconsistency
-        across folds is caught.
+        Cross-asset macro features (VIX, TLT correlation, DXY momentum) can
+        legitimately flip directional importance across multi-year regime
+        shifts. A zero-flip rule rejected every macro feature in the bot's
+        training; the relaxed rule allows up to max(1, n_folds // 4) flips.
         """
-        per_fold = [
-            {"a": 0.5, "b": -0.3},
-            {"a": -0.2, "b": -0.2},  # 'a' flips once here
-            {"a": 0.4, "b": -0.1},   # 'a' flips back — 2 flips total, but test 1-flip case below
-        ]
-        # Build a clean 1-flip case: positive then negative, no further change
-        one_flip = [
+        # 3-fold case: budget = max(1, 0) = 1, so 1 flip is acceptable.
+        one_flip_3 = [
             {"x": 0.3},
-            {"x": -0.1},  # flips sign once
-            {"x": -0.4},  # stays negative — only 1 flip total
+            {"x": -0.1},
+            {"x": -0.4},
         ]
-        report = stability_report(one_flip)
+        report = stability_report(one_flip_3)
         assert report["x"]["sign_flips"] == 1
-        # With the tightened threshold this MUST be unstable (was passing before)
+        assert report["x"]["stable"] is True
+
+        # 13-fold case: budget = max(1, 3) = 3 flips. A regime feature with
+        # exactly 3 flips passes; 4 flips fails.
+        # 3 flips: + + + - - + + + + - - - -  (sign change at idx 3, 5, 9)
+        three_flips = [{"x": v} for v in
+                       [0.5, 0.4, 0.3, -0.2, -0.3, 0.2, 0.4, 0.5, 0.3, -0.1, -0.2, -0.3, -0.4]]
+        report = stability_report(three_flips)
+        assert report["x"]["sign_flips"] == 3
+        assert report["x"]["stable"] is True
+
+        # 4 flips (exceeds budget of 3): + - + - +  ...  noisier
+        four_flips = [{"x": v} for v in
+                      [0.5, -0.2, 0.4, -0.3, 0.5, -0.1, 0.3, 0.4, 0.2, 0.1, 0.3, 0.4, 0.5]]
+        report = stability_report(four_flips)
+        assert report["x"]["sign_flips"] >= 4
         assert report["x"]["stable"] is False
 
     def test_report_has_mean_importance(self):

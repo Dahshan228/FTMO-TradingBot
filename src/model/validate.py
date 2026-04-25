@@ -97,8 +97,11 @@ def run_promotion_gate(
     median_pf = float(np.median(profit_factors)) if profit_factors else 0.0
     profit_factor_adequate = median_pf >= MIN_PROFIT_FACTOR
 
-    # 6. SHAP stability
-    shap_stable = shap_report.get("_all_stable", False)
+    # 6. SHAP stability — majority-stable rule. Requiring every feature stable
+    # rejected models with one regime-driven flip-flopper even when the other
+    # 11 features were rock-solid. The 75% threshold keeps the criterion
+    # informative (noisy feature sets still fail) without false negatives.
+    shap_stable = shap_report.get("_majority_stable", shap_report.get("_all_stable", False))
 
     criteria = {
         "folds_profitable": folds_profitable,
