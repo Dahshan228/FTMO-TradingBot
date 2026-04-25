@@ -23,13 +23,6 @@
   {
     "date": "2026-04-29",
     "time": "08:30",
-    "event": "Housing Starts (Feb)",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
-    "date": "2026-04-29",
-    "time": "08:30",
     "event": "Building Permits (Mar)",
     "impact": "high",
     "timezone": "America/New_York"
@@ -38,6 +31,13 @@
     "date": "2026-04-29",
     "time": "08:30",
     "event": "Durable Goods Orders MoM (Mar)",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-04-29",
+    "time": "08:30",
+    "event": "Housing Starts (Feb)",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -58,14 +58,21 @@
   {
     "date": "2026-04-29",
     "time": "14:30",
-    "event": "Press Conference",
+    "event": "Fed Press Conference",
     "impact": "high",
     "timezone": "America/New_York"
   },
   {
     "date": "2026-04-29",
     "time": "14:30",
-    "event": "Fed Press Conference",
+    "event": "Press Conference",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-04-30",
+    "time": "08:30",
+    "event": "GDP",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -84,21 +91,14 @@
     "timezone": "America/New_York"
   },
   {
-    "date": "2026-04-30",
-    "time": "08:30",
-    "event": "GDP",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
-    "date": "2026-04-30",
-    "time": "08:30",
-    "event": "Personal Spending MoM (Mar)",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
     "date": "2026-05-01",
+    "time": "10:00",
+    "event": "ISM",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-05-05",
     "time": "10:00",
     "event": "ISM",
     "impact": "high",
@@ -112,9 +112,9 @@
     "timezone": "America/New_York"
   },
   {
-    "date": "2026-05-05",
-    "time": "10:00",
-    "event": "ISM",
+    "date": "2026-05-08",
+    "time": "08:30",
+    "event": "Unemployment Rate (Apr)",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -122,13 +122,6 @@
     "date": "2026-05-08",
     "time": "08:30",
     "event": "NFP",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
-    "date": "2026-05-08",
-    "time": "08:30",
-    "event": "Unemployment Rate (Apr)",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -143,6 +136,13 @@
     "date": "2026-05-11",
     "time": "10:00",
     "event": "Existing Home Sales (Apr)",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "08:30",
+    "event": "CPI",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -171,13 +171,6 @@
     "date": "2026-05-12",
     "time": "08:30",
     "event": "Inflation Rate YoY (Apr)",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
-    "date": "2026-05-12",
-    "time": "08:30",
-    "event": "CPI",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -219,13 +212,6 @@
   {
     "date": "2026-05-28",
     "time": "08:30",
-    "event": "PCE",
-    "impact": "high",
-    "timezone": "America/New_York"
-  },
-  {
-    "date": "2026-05-28",
-    "time": "08:30",
     "event": "Personal Income MoM (Apr)",
     "impact": "high",
     "timezone": "America/New_York"
@@ -241,6 +227,13 @@
     "date": "2026-05-28",
     "time": "08:30",
     "event": "Durable Goods Orders MoM (Apr)",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "08:30",
+    "event": "PCE",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -289,14 +282,14 @@
   {
     "date": "2026-06-10",
     "time": "08:30",
-    "event": "Core Inflation Rate MoM (May)",
+    "event": "Inflation Rate YoY (May)",
     "impact": "high",
     "timezone": "America/New_York"
   },
   {
     "date": "2026-06-10",
     "time": "08:30",
-    "event": "Core Inflation Rate YoY (May)",
+    "event": "Core Inflation Rate MoM (May)",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -310,7 +303,7 @@
   {
     "date": "2026-06-10",
     "time": "08:30",
-    "event": "Inflation Rate YoY (May)",
+    "event": "Core Inflation Rate YoY (May)",
     "impact": "high",
     "timezone": "America/New_York"
   },
@@ -331,14 +324,21 @@
   {
     "date": "2026-06-16",
     "time": "08:30",
-    "event": "Housing Starts (May)",
+    "event": "Building Permits (May)",
     "impact": "high",
     "timezone": "America/New_York"
   },
   {
     "date": "2026-06-16",
     "time": "08:30",
-    "event": "Building Permits (May)",
+    "event": "Housing Starts (May)",
+    "impact": "high",
+    "timezone": "America/New_York"
+  },
+  {
+    "date": "2026-06-17",
+    "time": "08:30",
+    "event": "Retail Sales",
     "impact": "high",
     "timezone": "America/New_York"
   },
