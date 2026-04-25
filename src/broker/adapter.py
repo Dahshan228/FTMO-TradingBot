@@ -323,12 +323,24 @@ class AlpacaAdapter(BrokerAdapter):
         return pd.DataFrame(rows)
 
     def _retry(self, fn, attempts: int | None = None):
-        """Retry with exponential backoff."""
+        """Retry with exponential backoff.
+
+        Skips retry on:
+          * 4xx errors (other than 429) — the request itself is bad and won't
+            succeed on retry. Without this, ``get_position`` against a flat
+            paper account burns 3+ seconds retrying a 404 every boot, and the
+            auto-reconcile job repeats the burn every 30 min while the bot
+            holds no position.
+          * "no position" 404s — caller (``get_position``) handles these as a
+            valid None response after the retry loop completes.
+        """
         max_attempts = attempts or self._retry_attempts
         for attempt in range(max_attempts):
             try:
                 return fn()
             except Exception as e:
+                if _is_no_position_error(e) or _is_non_retryable_error(e):
+                    raise
                 if attempt == max_attempts - 1:
                     raise
                 wait = self._retry_backoff * (2 ** attempt)
