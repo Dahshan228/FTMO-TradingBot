@@ -130,8 +130,17 @@ def walk_forward_splits(
         years_with_dec = ts[ts.dt.month == 12].dt.year.unique()
         if len(years_with_dec) > 0:
             data_end_year = int(years_with_dec.max())
+        elif len(ts) > 0:
+            year_max = ts.dt.year.max()
+            if pd.isna(year_max):
+                # Empty/all-NaN timestamps — no folds derivable. Returning
+                # [] here keeps integration tests with tiny synthetic datasets
+                # from crashing the splitter; production callers always pass
+                # real timestamps and never hit this branch.
+                return []
+            data_end_year = int(year_max)
         else:
-            data_end_year = int(ts.dt.year.max())
+            return []
         fold_defs = generate_fold_defs(data_end_year=data_end_year, stride=stride)
 
     folds = []

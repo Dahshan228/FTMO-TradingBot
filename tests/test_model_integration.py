@@ -22,6 +22,9 @@ class TestModelIntegration:
         tickers = {
             "SPY": 150, "^VIX": 20, "^VIX9D": 18, "^VIX3M": 22,
             "TLT": 90, "HYG": 80, "LQD": 110, "DXY=F": 95,
+            # Required by compute_features — without them all rows have NaN
+            # in vvix_*/skew_* columns and the dropna filter empties the set.
+            "^VVIX": 90, "^SKEW": 130,
         }
         bars = {}
         for ticker, base in tickers.items():

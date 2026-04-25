@@ -1905,9 +1905,16 @@ class TestNewsGateAllowsExits:
         assert action.reason == "stop_loss"
 
 
-def _train_tiny_model(tmp_path: Path) -> Path:
+def _train_tiny_model(tmp_path: Path, n_features: int = 22) -> Path:
+    """Train a throwaway 3-class LightGBM for live_loop predict-path tests.
+
+    Defaults to the production feature count (22) so live_loop._compute_signal
+    can pass real feature rows through it without LightGBM raising a shape
+    mismatch. If features change in production, bump this default — the test
+    is structural, not learning anything meaningful from the random labels.
+    """
     rng = np.random.default_rng(0)
-    X = rng.standard_normal((200, 12))
+    X = rng.standard_normal((200, n_features))
     y = rng.choice([0, 1, 2], size=200)
     train_data = lgb.Dataset(X, label=y)
     params = {"objective": "multiclass", "num_class": 3, "verbosity": -1, "num_leaves": 4}
@@ -1917,8 +1924,17 @@ def _train_tiny_model(tmp_path: Path) -> Path:
     return path
 
 
-def _multi_ticker_bars(n: int = 120) -> dict[str, pd.DataFrame]:
-    tickers = ["SPY", "^VIX", "^VIX9D", "^VIX3M", "TLT", "HYG", "LQD", "DXY=F"]
+def _multi_ticker_bars(n: int = 260) -> dict[str, pd.DataFrame]:
+    # Default 260 (>1 year) so the SMA-200 used by regime_score and the
+    # 60-day rolling windows in vol_zscore_60d / skew_zscore_60d have enough
+    # history to produce non-NaN values for at least the most recent rows.
+    # ^VVIX and ^SKEW added because the production feature set requires them;
+    # without them compute_features returns NaN for vvix/skew features and
+    # the dropna filter removes every row.
+    tickers = [
+        "SPY", "^VIX", "^VIX9D", "^VIX3M", "TLT", "HYG", "LQD", "DXY=F",
+        "^VVIX", "^SKEW",
+    ]
     bars: dict[str, pd.DataFrame] = {}
     dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
     for t in tickers:

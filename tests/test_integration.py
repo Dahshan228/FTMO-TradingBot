@@ -12,9 +12,14 @@ import pytest
 
 @pytest.fixture
 def realistic_bars():
-    """60 trading days of realistic multi-ticker data."""
+    """260 trading days of realistic multi-ticker data.
+
+    Bumped from 60 → 260 because regime_score needs SMA-200 warmup (200 days)
+    and vol_zscore_60d / skew_zscore_60d need 60-day rolling stats. With only
+    60 rows the dropna filter would empty the dataset.
+    """
     np.random.seed(123)
-    n = 60
+    n = 260
     dates = pd.bdate_range("2024-01-02", periods=n)
 
     spy_close = 470 + np.cumsum(np.random.randn(n) * 2)
@@ -31,6 +36,10 @@ def realistic_bars():
         "HYG": 75 + np.cumsum(np.random.randn(n) * 0.3),
         "LQD": 110 + np.cumsum(np.random.randn(n) * 0.2),
         "DXY=F": 103 + np.cumsum(np.random.randn(n) * 0.3),
+        # Options-implied series — production feature set requires both,
+        # without them dropna() removes every row (vvix/skew columns are NaN).
+        "^VVIX": np.clip(80 + np.cumsum(np.random.randn(n) * 1.5), 60, 130),
+        "^SKEW": np.clip(130 + np.cumsum(np.random.randn(n) * 0.8), 110, 160),
     }
 
     bars = {}
@@ -74,11 +83,11 @@ def test_full_pipeline_config_to_labels(tmp_db, realistic_bars):
     db.close()
 
     # Verify data round-trips correctly
-    assert len(bars_from_db["SPY"]) == 60
+    assert len(bars_from_db["SPY"]) == 260
 
     # 4. Compute features
     features = compute_features(bars_from_db)
-    assert len(features) == 60
+    assert len(features) == 260
 
     # All 12 features present
     expected_features = config["model"]["features"]
@@ -95,14 +104,14 @@ def test_full_pipeline_config_to_labels(tmp_db, realistic_bars):
         lookahead=config["model"]["lookahead_bars"],
         flat_zone_bps=config["model"]["flat_zone_bps"],
     )
-    assert len(labels) == 60
+    assert len(labels) == 260
 
     valid_labels = labels.dropna()
     # With adaptive labels (default atr_window=20), first 19 bars are NaN
     # warm-up, plus last lookahead bars are NaN. Check we got a reasonable
     # number of labels rather than exact count.
     assert len(valid_labels) > 0
-    assert len(valid_labels) <= 60 - config["model"]["lookahead_bars"]
+    assert len(valid_labels) <= 260 - config["model"]["lookahead_bars"]
     assert set(valid_labels.unique()).issubset({"UP", "FLAT", "DOWN"})
 
     # 6. Features + labels can be joined
