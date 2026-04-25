@@ -4,6 +4,13 @@ from ta.volatility import AverageTrueRange
 from ta.momentum import RSIIndicator
 from ta.trend import MACD, SMAIndicator
 
+from src.features.regime import classify
+
+# Ordinal encoding for the regime feature so a single tree split can separate
+# "risk on" from "risk off". Higher = more bullish — preserves order so the
+# model can learn monotonic regime effects without one-hot column blow-up.
+_REGIME_SCORE = {"crisis": 0, "trend_down": 1, "chop": 2, "trend_up": 3}
+
 # Max trading days a satellite series can lag SPY before we stop forward-filling.
 # Holidays on satellite feeds (VIX outages, FX holidays, bond-market closes) mean
 # a raw reindex-to-SPY leaves NaN rows that _compute_signal drops entirely, which
@@ -85,6 +92,68 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     features["rsi_14"] = RSIIndicator(spy["close"], window=14).rsi()
     macd = MACD(spy["close"])
     features["macd_signal"] = macd.macd() - macd.macd_signal()
+
+    # --- Regime feature (13) ---
+    # Reuse the live regime classifier so training labels and live entries
+    # interpret regime the same way. Prior model only used regime as an entry
+    # filter; passing it as a feature lets the model learn regime-conditional
+    # patterns AND should improve SHAP stability since the model can now
+    # directly attribute behavior to regime instead of inferring it from VIX +
+    # SMA proxies.
+    sma200 = SMAIndicator(spy["close"], window=200).sma_indicator()
+    vix_aligned = _reindex_ffill(vix["close"], spy.index)
+    features["regime_score"] = pd.Series(
+        [
+            _REGIME_SCORE.get(
+                classify(
+                    vix=float(v) if pd.notna(v) else 0.0,
+                    close=float(c) if pd.notna(c) else 0.0,
+                    sma200=float(s) if pd.notna(s) else 0.0,
+                ).regime,
+                2,
+            )
+            for v, c, s in zip(vix_aligned, spy["close"], sma200)
+        ],
+        index=spy.index,
+        dtype=float,
+    )
+
+    # --- Derived momentum / volatility / range features (14-18) ---
+    # Cheap features from existing tickers — no new data sources required.
+    # Each adds a different signal angle: realized vol regime, short-horizon
+    # momentum, intraday range expansion, fear-momentum from VIX, and where
+    # current price sits in the recent range.
+
+    # 14. Realized vol z-score (60d window). Captures vol regime relative to
+    # recent baseline — model learns whether current vol is unusually high
+    # vs the past quarter, separately from vix_level (which is absolute).
+    log_returns = np.log(spy["close"] / spy["close"].shift(1))
+    rv_20 = log_returns.rolling(20).std() * np.sqrt(252)
+    rv_mean_60 = rv_20.rolling(60).mean()
+    rv_std_60 = rv_20.rolling(60).std().replace(0, np.nan)
+    features["vol_zscore_60d"] = (rv_20 - rv_mean_60) / rv_std_60
+
+    # 15. 3-day cumulative momentum. Short-horizon trend signal — distinct
+    # from the longer macd_signal and the level-only sma_20_ratio.
+    features["mom_3d"] = spy["close"].pct_change(3)
+
+    # 16. Range expansion: today's range vs 20-day average. >1 means
+    # widening (often precedes regime shifts); <1 means compression.
+    daily_range = spy["high"] - spy["low"]
+    features["range_expansion"] = daily_range / daily_range.rolling(20).mean()
+
+    # 17. VIX 5-day change — fear momentum, not level. Fast spikes carry
+    # different signal than elevated steady-state VIX (already captured by
+    # vix_level).
+    features["vix_change_5d"] = vix_aligned.pct_change(5)
+
+    # 18. Position of current close within 20-day high-low range. 0 = at low,
+    # 1 = at high. Cheap proxy for short-horizon strength/weakness; signals
+    # mean-reversion vs continuation context to the model.
+    high_20 = spy["high"].rolling(20).max()
+    low_20 = spy["low"].rolling(20).min()
+    range_20 = (high_20 - low_20).replace(0, np.nan)
+    features["close_pos_20d"] = (spy["close"] - low_20) / range_20
 
     # Clamp infinities to NaN before returning. Division-by-zero in any rolling
     # denominator (volume_change, rv_iv_spread, etc.) produces ±inf which

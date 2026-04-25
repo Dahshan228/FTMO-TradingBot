@@ -204,6 +204,30 @@ def main() -> None:
         except Exception as exc:
             logger.warning(f"Could not parse {threshold_path}: {exc}")
 
+    # Honor tuned execution params from the last training run. File is written
+    # by run_training --tune (live-unit values: time_stop_bars in 15-min bars).
+    # When present, overrides the corresponding keys in settings.yaml so the
+    # live engine uses the rule-set Optuna found best in walk-forward — not
+    # the defaults that may have been calibrated for a previous model. Missing
+    # file keeps settings.yaml in force.
+    exec_path = Path(
+        config.get("model", {}).get("execution_path",
+                                    "models/production_execution.json")
+    )
+    if exec_path.exists():
+        try:
+            import json as _json
+            with open(exec_path) as f:
+                tuned_exec = _json.load(f)
+            if isinstance(tuned_exec, dict) and tuned_exec:
+                config.setdefault("execution", {}).update(tuned_exec)
+                logger.info(
+                    "Loaded tuned execution params: "
+                    + ", ".join(f"{k}={v}" for k, v in tuned_exec.items())
+                )
+        except Exception as exc:
+            logger.warning(f"Could not parse {exec_path}: {exc}")
+
     engine = ExecutionEngine(
         config,
         win_rate=stats["win_rate"],

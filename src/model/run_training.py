@@ -102,6 +102,18 @@ def promote_to_production(
         os.replace(tmp_bp, dst_bp)
         promoted["best_params"] = dst_bp
 
+    # 5. Execution params — optional (written by --tune step). Live-unit
+    # values, ready for main.py to merge into config["execution"] at startup.
+    # Without this, the live engine keeps using settings.yaml defaults even
+    # when training found materially better stop/profit-taking params.
+    src_exec = path / "execution.json"
+    if src_exec.exists():
+        dst_exec = path / "production_execution.json"
+        tmp_exec = path / "production_execution.json.tmp"
+        shutil.copy2(src_exec, tmp_exec)
+        os.replace(tmp_exec, dst_exec)
+        promoted["execution"] = dst_exec
+
     logger.info(
         f"PROMOTED fold_{fold_number}.lgb → production.lgb at {ts} "
         f"(artefacts: {list(promoted.keys())})"
@@ -252,16 +264,45 @@ def main():
             config=backtest_config,
             n_trials=args.n_trials,
         )
-        # signal_threshold is searched alongside LGB params — split it out so
-        # only LGB params go to the booster. Also mutate both config objects so
-        # the walk-forward uses the tuned threshold and live run_training save
-        # emits it into signal_threshold.json for main.py to load at startup.
+        # Optuna search includes LGB params, signal_threshold, and execution
+        # rule params (trailing/partial/time-stop, ATR mults). Split each group
+        # so the booster only gets LGB params and the engine gets exec params.
+        # Mutate both config objects so the walk-forward AND live deployment
+        # use the tuned values.
         signal_threshold = best.pop("signal_threshold", None)
-        params = best
+        exec_keys = (
+            "atr_stop_loss_mult",
+            "atr_take_profit_mult",
+            "trailing_stop_pct",
+            "partial_profit_threshold",
+            "partial_profit_pct",
+            "time_stop_bars",
+        )
+        tuned_exec_daily: dict[str, float | int] = {
+            k: best.pop(k) for k in exec_keys if k in best
+        }
+        params = best  # remaining keys are LGB params
+
         if signal_threshold is not None:
             backtest_config.setdefault("model", {})["signal_threshold"] = signal_threshold
             config.setdefault("model", {})["signal_threshold"] = signal_threshold
             logger.info(f"Tuned signal_threshold: {signal_threshold:.3f}")
+
+        if tuned_exec_daily:
+            # backtest_config uses tuned values directly (already daily-bar units).
+            backtest_config.setdefault("execution", {}).update(tuned_exec_daily)
+            # Live config uses 15-min bars; convert time_stop_bars before storing.
+            live_bar_min = max(1, int(config.get("live", {}).get("bar_interval_minutes", 15)))
+            live_bars_per_day = 390 // live_bar_min
+            live_exec = dict(tuned_exec_daily)
+            if "time_stop_bars" in live_exec:
+                live_exec["time_stop_bars"] = int(live_exec["time_stop_bars"]) * live_bars_per_day
+            config.setdefault("execution", {}).update(live_exec)
+            logger.info(
+                "Tuned execution params (live units): "
+                + ", ".join(f"{k}={v}" for k, v in live_exec.items())
+            )
+
         logger.info(f"Best LGB params: {params}")
         Path(save_dir).mkdir(parents=True, exist_ok=True)
         with open(Path(save_dir) / "best_params.json", "w") as f:
@@ -269,6 +310,10 @@ def main():
         if signal_threshold is not None:
             with open(Path(save_dir) / "signal_threshold.json", "w") as f:
                 json.dump({"signal_threshold": float(signal_threshold)}, f, indent=2)
+        if tuned_exec_daily:
+            with open(Path(save_dir) / "execution.json", "w") as f:
+                # Persist live-unit values so main.py can apply them as-is.
+                json.dump(live_exec, f, indent=2)
 
     # 4. Run walk-forward using the real ExecutionEngine so the promotion gate
     #    reflects live stops / cooldown / sizing, not the simplified signal

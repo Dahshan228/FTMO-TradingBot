@@ -35,6 +35,9 @@ model:
   # path above.
   sizing_stats_path: models/production_sizing_stats.json
   signal_threshold_path: models/production_signal_threshold.json
+  # Tuned execution params (trailing/partial/time-stop, ATR mults). Written
+  # by run_training --tune; main.py merges into config.execution at startup.
+  execution_path: models/production_execution.json
   signal_threshold: 0.3
   # Walk-forward stride between consecutive test folds. 1 = every year tested
   # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
@@ -74,6 +77,12 @@ model:
     - sma_20_ratio
     - rsi_14
     - macd_signal
+    - regime_score
+    - vol_zscore_60d
+    - mom_3d
+    - range_expansion
+    - vix_change_5d
+    - close_pos_20d
 
 execution:
   kelly_fraction: 0.10

@@ -621,11 +621,14 @@ def tune_hyperparameters(
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     def objective(trial):
-        # signal_threshold is tuned alongside LGB params so the search finds
-        # the threshold that actually matches the model's probability scale.
-        # A fixed 0.3 couples every model to an externally chosen cutoff —
-        # small changes in class balance can then flip the net trading edge.
-        signal_threshold = trial.suggest_float("signal_threshold", 0.15, 0.5)
+        # Joint search over LGB params, signal_threshold, and execution params.
+        # Walk-forward backtest realized payoff ratio of 1.06 vs theoretical 2.0
+        # (from default 1.5/3.0 ATR SL/TP) showed trailing/partial/time-stop
+        # were eating signal — tuning them alongside the model lets Optuna find
+        # the rule set that converts the same signal into more PnL. Time-stop
+        # is in DAILY bars here because the walk-forward backtest runs on daily
+        # bars; live config converts to 15-min bars at write-time.
+        signal_threshold = trial.suggest_float("signal_threshold", 0.05, 0.5)
         params = {
             "num_leaves": trial.suggest_int("num_leaves", 15, 63),
             "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
@@ -636,9 +639,20 @@ def tune_hyperparameters(
             "subsample": trial.suggest_float("subsample", 0.6, 1.0),
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
         }
+        exec_params = {
+            "atr_stop_loss_mult": trial.suggest_float("atr_stop_loss_mult", 1.0, 3.0),
+            "atr_take_profit_mult": trial.suggest_float("atr_take_profit_mult", 2.0, 6.0),
+            "trailing_stop_pct": trial.suggest_float("trailing_stop_pct", 0.005, 0.05),
+            "partial_profit_threshold": trial.suggest_float("partial_profit_threshold", 0.02, 0.10),
+            "partial_profit_pct": trial.suggest_float("partial_profit_pct", 0.0, 0.7),
+            # Daily-bar time stop: 2-10 trading days (current ≈4 days from
+            # 104 15-min bars after _clone_config_for_backtest rescaling).
+            "time_stop_bars": trial.suggest_int("time_stop_bars", 2, 10),
+        }
 
         trial_config = _copy.deepcopy(config)
         trial_config.setdefault("model", {})["signal_threshold"] = signal_threshold
+        trial_config.setdefault("execution", {}).update(exec_params)
         result = run_walk_forward_exec_engine(
             features_df=features_df,
             labels=labels,
