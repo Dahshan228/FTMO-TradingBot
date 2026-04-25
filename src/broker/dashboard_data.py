@@ -258,6 +258,168 @@ def env_check() -> dict:
     }
 
 
+_BASELINE_EQUITY_KEY = "dashboard_baseline_equity"
+
+
+def market_state(now: datetime | None = None) -> dict:
+    """Compute current US equity-market state for the dashboard badge.
+
+    Uses ``src.broker.market_calendar`` for the holiday / half-day table so
+    the dashboard agrees with the live loop's session boundaries (no risk of
+    showing "MARKET OPEN" while the loop won't trade because it knows it's
+    a half-day past the early close).
+
+    Returns a dict with:
+      ``status``         "OPEN" | "PRE_MARKET" | "AFTER_HOURS" | "WEEKEND" |
+                         "HOLIDAY" | "EARLY_CLOSE"
+      ``open``           True iff status == "OPEN"
+      ``next_open``      Eastern-time datetime of the next regular session
+                         open, or None if status == "OPEN"
+      ``next_close``     Eastern-time datetime of the current session close
+                         when open, or the upcoming session's close otherwise
+      ``seconds_to_open`` int seconds until next_open, or 0 when open
+      ``label``          short human label suitable for a header badge
+    """
+    from zoneinfo import ZoneInfo
+    from src.broker.market_calendar import (
+        EARLY_CLOSE_TIME,
+        NYSE_EARLY_CLOSE_DAYS,
+        is_trading_day,
+    )
+
+    et = ZoneInfo("US/Eastern")
+    now_et = (now.astimezone(et) if now is not None and now.tzinfo
+              else datetime.now(et))
+    today = now_et.date()
+    open_t = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+    close_h, close_m = (int(EARLY_CLOSE_TIME.split(":")[0]),
+                        int(EARLY_CLOSE_TIME.split(":")[1])) \
+        if today in NYSE_EARLY_CLOSE_DAYS else (16, 0)
+    close_t = now_et.replace(hour=close_h, minute=close_m,
+                             second=0, microsecond=0)
+
+    # Walk forward to the next trading day's 9:30 ET. Capped at +14 days so
+    # we don't loop forever past calendar coverage; any longer gap means the
+    # static table is exhausted and the operator should extend it.
+    def _next_open(start_date: date) -> datetime:
+        d = start_date
+        for _ in range(14):
+            try:
+                if is_trading_day(d):
+                    return now_et.replace(year=d.year, month=d.month, day=d.day,
+                                          hour=9, minute=30, second=0, microsecond=0)
+            except Exception:
+                # Past-coverage fallback: weekday is good enough for badging.
+                if d.weekday() < 5:
+                    return now_et.replace(year=d.year, month=d.month, day=d.day,
+                                          hour=9, minute=30, second=0, microsecond=0)
+            d = d + timedelta(days=1)
+        # Hard fallback: today + 1
+        d = today + timedelta(days=1)
+        return now_et.replace(year=d.year, month=d.month, day=d.day,
+                              hour=9, minute=30, second=0, microsecond=0)
+
+    try:
+        today_is_trading = is_trading_day(today)
+    except Exception:
+        today_is_trading = today.weekday() < 5
+
+    # Branch on session-window position
+    if not today_is_trading:
+        status = "WEEKEND" if today.weekday() >= 5 else "HOLIDAY"
+        next_open = _next_open(today + timedelta(days=1))
+    elif now_et < open_t:
+        status = "PRE_MARKET"
+        next_open = open_t
+    elif open_t <= now_et < close_t:
+        status = "EARLY_CLOSE" if today in NYSE_EARLY_CLOSE_DAYS else "OPEN"
+        next_open = None
+    else:
+        status = "AFTER_HOURS"
+        next_open = _next_open(today + timedelta(days=1))
+
+    is_open = status in ("OPEN", "EARLY_CLOSE")
+    secs_to_open = 0 if is_open or next_open is None \
+        else max(0, int((next_open - now_et).total_seconds()))
+
+    if is_open:
+        label = "MARKET OPEN" if status == "OPEN" else "MARKET OPEN · HALF DAY"
+    else:
+        label = {
+            "PRE_MARKET":  "PRE-MARKET",
+            "AFTER_HOURS": "AFTER HOURS",
+            "WEEKEND":     "WEEKEND",
+            "HOLIDAY":     "MARKET HOLIDAY",
+        }.get(status, "MARKET CLOSED")
+
+    return {
+        "status": status,
+        "open": is_open,
+        "next_open": next_open,
+        "next_close": close_t if is_open else None,
+        "seconds_to_open": secs_to_open,
+        "label": label,
+    }
+
+
+def format_countdown(seconds: int) -> str:
+    """Compact countdown string — '14h 23m' / '5m 12s' / '38s'.
+
+    Drops trailing zero units so '2h 0m' becomes '2h'. Caller handles the
+    "now" case (seconds<=0); we always return a non-empty string for the
+    surface to render.
+    """
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        h, rem = divmod(seconds, 3600)
+        m = rem // 60
+        return f"{h}h {m}m" if m else f"{h}h"
+    if seconds >= 60:
+        m, s = divmod(seconds, 60)
+        return f"{m}m {s}s" if s else f"{m}m"
+    return f"{seconds}s"
+
+
+def baseline_equity(db: Database, current_equity: float | None = None) -> float | None:
+    """Return the persisted baseline equity, auto-initializing on first call.
+
+    The dashboard's "% since start" tile is meaningless when comparing the
+    user's actual broker balance ($30k paper) to a hardcoded $100k CLI
+    default — it shows "-70%" before any trade has happened, which is
+    confusing and wrong. Persisting a baseline keyed on the broker's first
+    real reading makes the delta mean what users expect: change since the
+    bot started observing the account.
+
+    Behavior:
+    - If a baseline is already stored → return it.
+    - If no baseline AND ``current_equity`` is provided → write it as the
+      baseline and return it.
+    - If no baseline AND no current_equity → return None (no real data yet).
+
+    Operators can manually reset via ``set_baseline_equity`` (Advanced view
+    button) when they want to re-zero the curve, e.g., after a withdrawal
+    or after switching from paper to live.
+    """
+    raw = db.get_state(_BASELINE_EQUITY_KEY)
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    if current_equity is not None and current_equity > 0:
+        db.set_state(_BASELINE_EQUITY_KEY, str(float(current_equity)))
+        return float(current_equity)
+    return None
+
+
+def set_baseline_equity(db: Database, value: float) -> None:
+    """Manually pin the equity baseline. Empty/zero clears it (re-init on next read)."""
+    if value and value > 0:
+        db.set_state(_BASELINE_EQUITY_KEY, str(float(value)))
+    else:
+        db.set_state(_BASELINE_EQUITY_KEY, "")
+
+
 def account_info(db: Database, fallback_equity: float) -> dict:
     """Real broker equity/cash, written by the live loop's heartbeat.
 

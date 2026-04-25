@@ -3,7 +3,7 @@ from __future__ import annotations
 """Tests for src/broker/dashboard_data.py — pure data-loading layer for the dashboard."""
 
 import tempfile
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -378,6 +378,78 @@ class TestAccountInfo:
         assert status["last_heartbeat"] is not None
         assert status["seconds_since_heartbeat"] is not None
         assert status["is_alive"] is True
+
+
+class TestMarketState:
+    def _et(self, year, month, day, hour, minute=0):
+        from zoneinfo import ZoneInfo
+        return datetime(year, month, day, hour, minute, tzinfo=ZoneInfo("US/Eastern"))
+
+    def test_open_during_regular_hours(self):
+        from src.broker.dashboard_data import market_state
+        # Tuesday 11:00 ET — clearly mid-session, no holiday
+        m = market_state(self._et(2026, 4, 21, 11, 0))
+        assert m["status"] == "OPEN"
+        assert m["open"] is True
+        assert m["seconds_to_open"] == 0
+        assert "OPEN" in m["label"]
+
+    def test_pre_market_before_930(self):
+        from src.broker.dashboard_data import market_state
+        m = market_state(self._et(2026, 4, 21, 7, 0))  # Tue 7am ET
+        assert m["status"] == "PRE_MARKET"
+        assert m["open"] is False
+        # 9:30 - 7:00 = 2h 30m = 9000s
+        assert 8000 < m["seconds_to_open"] < 10000
+
+    def test_after_hours_after_close(self):
+        from src.broker.dashboard_data import market_state
+        m = market_state(self._et(2026, 4, 21, 17, 0))  # Tue 5pm ET
+        assert m["status"] == "AFTER_HOURS"
+        assert m["open"] is False
+        # Next open Wed 9:30 ET ≈ 16h 30m
+        assert 50_000 < m["seconds_to_open"] < 70_000
+
+    def test_weekend_status_and_jump_to_monday(self):
+        from src.broker.dashboard_data import market_state
+        m = market_state(self._et(2026, 4, 25, 12, 0))  # Saturday noon ET
+        assert m["status"] == "WEEKEND"
+        # Next open Monday Apr 27 9:30 ET — at least 36h away from Sat noon
+        assert m["seconds_to_open"] > 36 * 3600
+
+    def test_holiday_skipped_for_next_open(self):
+        from src.broker.dashboard_data import market_state
+        # Memorial Day 2026 = Monday May 25. Sunday May 24 at 20:00 ET should
+        # skip Monday's normal open (it's a holiday) and point to Tuesday
+        # May 26 09:30 ET. Sun 20:00 → Tue 09:30 ≈ 37.5h.
+        m = market_state(self._et(2026, 5, 24, 20, 0))
+        assert m["status"] == "WEEKEND"
+        # 35h-40h band: catches off-by-one timezone math without being so
+        # tight that the test breaks if the boundary handling shifts by a
+        # minute or two.
+        assert 35 * 3600 < m["seconds_to_open"] < 40 * 3600
+        # And the resolved next_open must be the Tuesday after the holiday,
+        # not Monday — the explicit assertion that locks in the holiday skip.
+        assert m["next_open"].date() == date(2026, 5, 26)
+
+
+class TestFormatCountdown:
+    def test_hours_and_minutes(self):
+        from src.broker.dashboard_data import format_countdown
+        assert format_countdown(58 * 3600 + 9 * 60) == "58h 9m"
+
+    def test_minutes_only(self):
+        from src.broker.dashboard_data import format_countdown
+        assert format_countdown(45 * 60) == "45m"
+
+    def test_seconds_only(self):
+        from src.broker.dashboard_data import format_countdown
+        assert format_countdown(38) == "38s"
+
+    def test_zero_or_negative_clamped(self):
+        from src.broker.dashboard_data import format_countdown
+        assert format_countdown(0) == "0s"
+        assert format_countdown(-100) == "0s"
 
 
 class TestEnvCheck:

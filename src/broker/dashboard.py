@@ -31,14 +31,18 @@ from src.broker.control_bus import ControlBus
 from src.broker.dashboard_data import (
     account_info,
     autonomy_state,
+    baseline_equity,
     env_check,
     equity_curve,
+    format_countdown,
     loop_status,
+    market_state,
     open_position_summary,
     recent_commands,
     recent_orders,
     recent_trades,
     risk_state,
+    set_baseline_equity,
     signal_distribution_df,
     slippage_trend,
     spy_intraday_bars,
@@ -288,6 +292,24 @@ def _render_header(config: dict, status: dict) -> None:
         badges.append(_badge("OFFLINE", COLOR_MUTED))
     if status["paused"]:
         badges.append(_badge("PAUSED", COLOR_WARN))
+
+    # Market session badge — right next to LIVE/PAPER so the operator can see
+    # at a glance whether the bot CAN trade right now (it can't outside
+    # regular hours regardless of supervisor state). When closed, embed a
+    # countdown to the next open so the operator doesn't have to do mental
+    # timezone math at 11pm trying to figure out when the next session is.
+    mkt = market_state()
+    if mkt["open"]:
+        mkt_color = COLOR_PROFIT
+    elif mkt["status"] == "PRE_MARKET":
+        mkt_color = COLOR_WARN
+    else:
+        mkt_color = COLOR_MUTED
+    mkt_label = mkt["label"]
+    if not mkt["open"] and mkt["seconds_to_open"] > 0:
+        mkt_label = f"{mkt_label} · OPENS IN {format_countdown(mkt['seconds_to_open'])}"
+    badges.append(_badge(mkt_label, mkt_color))
+
     if status.get("fetch_circuit_tripped"):
         badges.append(_badge("DATA CIRCUIT", COLOR_DANGER))
     if status.get("signal_fallback_active"):
@@ -799,18 +821,23 @@ def _cached_spy_intraday(period: str = "5d", interval: str = "15m") -> pd.DataFr
 
 
 def _render_spy_chart(db: Database) -> None:
-    """SPY price chart with the active position's risk levels overlaid.
+    """SPY candlestick + volume chart with active position's risk levels overlaid.
 
     Operator's primary lens during paper/live: see where price is going,
-    where stops/targets sit, what the bot was thinking. Without this the
-    operator has to mentally cross-reference the position card against an
-    external chart — every other signal in the dashboard is downstream of
-    this one fact.
+    where stops/targets sit, what the bot was thinking. Candlesticks beat a
+    line chart here because at 15-min granularity the wicks tell you where
+    intraday volatility is touching your stops — a line chart hides that.
+
+    Volume subplot underneath gives the "is this move happening on real
+    flow" context. Weekend + after-hours gaps are hidden via rangebreaks
+    so the chart shows ~5 trading days of dense bars rather than 5
+    calendar days with 70% of the width as flat gaps.
 
     Empty SPY data (yfinance outage) renders an info notice instead of an
     error so a transient fetch failure doesn't blank the whole basic view.
     """
     import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
 
     df = _cached_spy_intraday("5d", "15m")
     if df.empty:
@@ -818,62 +845,137 @@ def _render_spy_chart(db: Database) -> None:
         return
 
     pos = open_position_summary(db)
+    last_price = float(df["close"].iloc[-1])
 
-    fig = go.Figure()
-    # Main price line — close-to-close. Candlesticks were considered but
-    # add visual noise at 130-bar density; line keeps the eye on trend
-    # and the overlay levels.
-    fig.add_trace(go.Scatter(
-        x=df["timestamp"], y=df["close"],
-        mode="lines", name="SPY",
-        line=dict(color=COLOR_INFO, width=2),
-        hovertemplate="%{x|%b %d %H:%M}<br>$%{y:.2f}<extra></extra>",
-    ))
+    fig = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.03,
+        row_heights=[0.78, 0.22],
+    )
 
-    # If a position is open, paint horizontal lines for entry / SL / TP /
-    # trailing / partial. Each overlay is annotated on the right so the
-    # operator can read the level even when zoomed in.
+    # ── Candlesticks ─────────────────────────────────────────────────────
+    fig.add_trace(
+        go.Candlestick(
+            x=df["timestamp"],
+            open=df["open"], high=df["high"],
+            low=df["low"], close=df["close"],
+            name="SPY",
+            increasing=dict(line=dict(color=COLOR_PROFIT, width=1),
+                            fillcolor=COLOR_PROFIT),
+            decreasing=dict(line=dict(color=COLOR_LOSS, width=1),
+                            fillcolor=COLOR_LOSS),
+            hovertext=[f"O ${o:.2f}<br>H ${h:.2f}<br>L ${l:.2f}<br>C ${c:.2f}"
+                       for o, h, l, c in zip(df["open"], df["high"],
+                                              df["low"], df["close"])],
+            hoverinfo="text+x",
+        ),
+        row=1, col=1,
+    )
+
+    # ── Volume bars ──────────────────────────────────────────────────────
+    if "volume" in df.columns:
+        vol_colors = [COLOR_PROFIT if c >= o else COLOR_LOSS
+                      for o, c in zip(df["open"], df["close"])]
+        fig.add_trace(
+            go.Bar(
+                x=df["timestamp"], y=df["volume"],
+                marker_color=vol_colors,
+                marker_line_width=0,
+                opacity=0.55,
+                name="Volume",
+                hovertemplate="Vol %{y:,.0f}<extra></extra>",
+            ),
+            row=2, col=1,
+        )
+
+    # ── Position overlays (entry / SL / TP / trailing) ───────────────────
     if pos is not None:
         side_color = COLOR_PROFIT if pos.get("side") == "long" else COLOR_LOSS
-        x_anchor = df["timestamp"].iloc[-1]
-        levels = []
+        # Each overlay carries (price, label, color, dash). We draw lines
+        # AND a right-edge annotation with a colored background so the
+        # label is unambiguous against the candle wicks.
+        levels: list[tuple[float, str, str, str]] = []
         if pos.get("entry_price"):
-            levels.append((pos["entry_price"], "Entry", side_color, "solid"))
+            levels.append((pos["entry_price"], "ENTRY", side_color, "solid"))
         if pos.get("stop_loss"):
-            levels.append((pos["stop_loss"], "SL", COLOR_DANGER, "dash"))
+            levels.append((pos["stop_loss"], "STOP LOSS", COLOR_DANGER, "dash"))
         if pos.get("take_profit"):
-            levels.append((pos["take_profit"], "TP", COLOR_PROFIT, "dash"))
+            levels.append((pos["take_profit"], "TAKE PROFIT", COLOR_PROFIT, "dash"))
         if pos.get("trailing_active") and pos.get("trailing_stop"):
-            levels.append((pos["trailing_stop"], "Trail", COLOR_WARN, "dot"))
+            levels.append((pos["trailing_stop"], "TRAILING", COLOR_WARN, "dot"))
 
         for price, label, color, style in levels:
             fig.add_hline(
-                y=price, line=dict(color=color, width=1.5, dash=style),
-                annotation_text=f"{label} ${price:.2f}",
-                annotation_position="right",
-                annotation_font=dict(color=color, size=11),
+                y=price,
+                line=dict(color=color, width=2, dash=style),
+                row=1, col=1,
+                annotation_text=f"<b>{label}</b> ${price:.2f}",
+                annotation_position="top right",
+                annotation_font=dict(color="#0F172A", size=11),
+                annotation_bgcolor=color,
+                annotation_bordercolor=color,
+                annotation_borderwidth=1,
+                annotation_borderpad=4,
             )
 
+    # ── Last-price marker on the right edge ──────────────────────────────
+    fig.add_hline(
+        y=last_price,
+        line=dict(color=COLOR_INFO, width=1, dash="dot"),
+        row=1, col=1,
+        annotation_text=f"<b>${last_price:.2f}</b>",
+        annotation_position="bottom right",
+        annotation_font=dict(color="#0F172A", size=12),
+        annotation_bgcolor=COLOR_INFO,
+        annotation_bordercolor=COLOR_INFO,
+        annotation_borderwidth=1,
+        annotation_borderpad=4,
+    )
+
+    # ── Hide weekend + after-hours gaps so candles are dense ─────────────
+    # Without rangebreaks, a 5-calendar-day chart shows 2 days of weekend
+    # + 17.5 hours/day of after-hours = ~70% empty white space. With them,
+    # the chart is dense bars from market open to close, day after day.
+    rangebreaks = [
+        dict(bounds=["sat", "mon"]),                     # weekends
+        dict(bounds=[16, 9.5], pattern="hour"),          # after-hours (4pm-9:30am ET)
+    ]
+    fig.update_xaxes(rangebreaks=rangebreaks, row=1, col=1)
+    fig.update_xaxes(rangebreaks=rangebreaks, row=2, col=1)
+
+    # ── Layout ───────────────────────────────────────────────────────────
     fig.update_layout(
-        height=420,
-        margin=dict(l=10, r=80, t=10, b=10),
+        height=560,
+        margin=dict(l=10, r=110, t=10, b=10),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
         font=dict(color="#E5E7EB", family="Inter, sans-serif"),
-        xaxis=dict(gridcolor="rgba(255,255,255,0.05)", showspikes=True,
-                   spikemode="across", spikesnap="cursor",
-                   spikecolor="rgba(255,255,255,0.2)"),
-        yaxis=dict(gridcolor="rgba(255,255,255,0.05)", tickformat="$,.2f"),
         showlegend=False,
         hovermode="x unified",
+        xaxis_rangeslider_visible=False,  # candlestick adds one by default
+        bargap=0.15,
     )
+    fig.update_xaxes(
+        gridcolor="rgba(255,255,255,0.05)",
+        showspikes=True, spikemode="across", spikesnap="cursor",
+        spikecolor="rgba(255,255,255,0.2)", spikethickness=1,
+    )
+    fig.update_yaxes(
+        gridcolor="rgba(255,255,255,0.05)",
+        tickformat="$,.2f", row=1, col=1,
+    )
+    fig.update_yaxes(
+        gridcolor="rgba(255,255,255,0.05)",
+        showticklabels=False, row=2, col=1,  # volume axis labels are noise
+    )
+
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
-    # Price-vs-stops summary line below the chart so the operator gets the
-    # "how close are we to a stop" answer without having to read the chart
-    # axes precisely.
+    # ── Price-vs-stops summary line ──────────────────────────────────────
+    # Operator gets the "how close are we to a stop" answer without
+    # having to read the chart axes precisely.
     if pos is not None and pos.get("entry_price"):
-        last_price = float(df["close"].iloc[-1])
         entry = pos["entry_price"]
         side_sign = 1 if pos.get("side") == "long" else -1
         unrealized = (last_price - entry) / entry * side_sign
@@ -885,6 +987,14 @@ def _render_spy_chart(db: Database) -> None:
             tp_dist = (pos["take_profit"] - last_price) / last_price * side_sign
             bits.append(f"to TP: **{tp_dist:+.2%}**")
         st.caption(" · ".join(bits))
+    else:
+        # No position → still show a one-liner with last price + last signal
+        # so the operator sees the bot is observing the market.
+        sys_status = system_status(db)
+        st.caption(
+            f"Last **${last_price:,.2f}** · Last signal "
+            f"**{sys_status['last_signal_score']:+.3f}** · No open position"
+        )
 
 
 def _render_basic_hero(
@@ -928,7 +1038,18 @@ def _render_basic_hero(
     risk = risk_state(db)
     acct = account_info(db, fallback_equity=starting_equity)
     equity = acct["equity"]
-    delta_pct = (equity / starting_equity - 1) if starting_equity else 0.0
+    # Baseline: auto-initialize from the broker's first real equity reading
+    # so the % delta means "change since the bot started watching the account",
+    # not "change vs an arbitrary CLI default". Synthetic equity (no broker
+    # data yet) doesn't seed the baseline — it'd lock it to the placeholder.
+    seed = equity if acct["source"] == "broker" else None
+    baseline = baseline_equity(db, current_equity=seed)
+    if baseline and baseline > 0:
+        delta_pct = (equity / baseline) - 1
+        delta_label = "since baseline"
+    else:
+        delta_pct = 0.0
+        delta_label = "awaiting first equity"
 
     if pos is None:
         pos_label, pos_color = "FLAT", COLOR_MUTED
@@ -959,8 +1080,17 @@ def _render_basic_hero(
                if status.get("seconds_since_heartbeat") is not None else "no heartbeat")
         st.markdown(_tile("Bot", bot_label, bot_color, sub), unsafe_allow_html=True)
     with c2:
-        st.markdown(_tile("Equity", f"${equity:,.0f}", COLOR_INFO,
-                          f"{delta_pct:+.2%} since start"), unsafe_allow_html=True)
+        # Color the delta sub-text by sign so a glance tells you "up or down".
+        # When no baseline yet (delta=0, no broker reading), show neutral text.
+        if baseline:
+            delta_color = (COLOR_PROFIT if delta_pct > 0
+                           else COLOR_LOSS if delta_pct < 0 else COLOR_MUTED)
+            sub = (f"<span style='color:{delta_color}'>{delta_pct:+.2%}</span> "
+                   f"<span style='color:{COLOR_MUTED}'>{delta_label}</span>")
+        else:
+            sub = f"<span style='color:{COLOR_MUTED}'>{delta_label}</span>"
+        st.markdown(_tile("Equity", f"${equity:,.0f}", COLOR_INFO, sub),
+                    unsafe_allow_html=True)
     with c3:
         st.markdown(_tile("Position", pos_label, pos_color,
                           f"cum P&L {risk['cumulative_pnl']:+.2%}"),
@@ -1067,6 +1197,37 @@ def _render_basic_view(
         sup_running=sup["running"],
         paused=status.get("paused", False),
     )
+
+    # Settings expander — rare actions that shouldn't crowd the main view.
+    # Reset Baseline lives here because operators only run it after a
+    # withdrawal / paper-account swap / re-zeroing for a new test period.
+    with st.expander("⚙ Settings", expanded=False):
+        acct = account_info(db, fallback_equity=starting_equity)
+        current_baseline = baseline_equity(db)
+        bcol1, bcol2 = st.columns([2, 1])
+        with bcol1:
+            if current_baseline:
+                st.caption(
+                    f"Equity baseline: **${current_baseline:,.2f}**  ·  "
+                    f"current: **${acct['equity']:,.2f}**  ·  "
+                    f"delta would reset to **0.00%**"
+                )
+            else:
+                st.caption(
+                    "No baseline yet — will auto-set on first broker equity reading."
+                )
+        with bcol2:
+            if st.button("Reset Baseline", use_container_width=True,
+                         key="basic_reset_baseline",
+                         disabled=acct["source"] != "broker"):
+                # Empty string clears the persisted key; baseline_equity() then
+                # re-initializes from the current broker equity on next render.
+                set_baseline_equity(db, 0.0)
+                st.success(
+                    f"Baseline cleared — re-initializing from current "
+                    f"equity (${acct['equity']:,.2f}) on next refresh."
+                )
+                st.rerun()
 
 
 def _render_advanced_view(
