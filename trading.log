@@ -1,56 +1,56 @@
-2026-04-24 20:43:49,366 INFO __main__: Starting SPY Trading Bot in PAPER mode
-2026-04-24 20:43:49,366 INFO __main__: Symbol: SPY
-2026-04-24 20:43:49,367 INFO __main__: Timeframe: 15Min
-2026-04-24 20:43:49,367 INFO __main__: Risk limits: 3% daily / 6% kill switch
-2026-04-24 20:43:49,513 INFO __main__: Sizing stats (win_rate=0.613, avg_win=0.0180, avg_loss=0.0202)
-2026-04-24 20:43:49,514 INFO __main__: Loaded tuned signal_threshold: 0.057
-2026-04-24 20:43:49,514 INFO __main__: Loaded tuned execution params: atr_stop_loss_mult=2.0982634124710393, atr_take_profit_mult=5.883867817482535, trailing_stop_pct=0.011072300551602776, partial_profit_threshold=0.06808567603171405, partial_profit_pct=0.24557424734856376, time_stop_bars=208
-2026-04-24 20:43:49,691 WARNING src.broker.adapter: Broker API error (attempt 1/3): {"code":40410000,"message":"position does not exist"}. Retrying in 1.0s
-2026-04-24 20:43:50,724 WARNING src.broker.adapter: Broker API error (attempt 2/3): {"code":40410000,"message":"position does not exist"}. Retrying in 2.0s
-2026-04-24 20:43:52,793 INFO __main__: Using signal model: models/production.lgb
-2026-04-24 20:43:52,793 INFO __main__: Websocket bar streaming enabled (iex, 15Min)
-2026-04-24 20:43:52,793 INFO __main__: Order/fill stream enabled (TradingStream)
-2026-04-24 20:43:52,793 INFO __main__: Weekly calendar refresh enabled (FMP)
-2026-04-24 20:43:52,827 INFO src.broker.live_data: Loaded ticker cache for 8 tickers from data\ticker_cache
-2026-04-24 20:43:52,905 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,906 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,907 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:52,907 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
-2026-04-24 20:43:53,195 INFO src.broker.live_loop: Live trading loop started in paper mode (websocket)
-2026-04-24 20:43:53,196 INFO src.broker.live_loop: Order/fill stream started in background
-2026-04-24 20:43:53,196 INFO apscheduler.scheduler: Added job "LiveTradingLoop._daily_reset" to job store "default"
-2026-04-24 20:43:53,196 INFO apscheduler.scheduler: Added job "LiveTradingLoop._send_daily_summary" to job store "default"
-2026-04-24 20:43:53,196 INFO apscheduler.scheduler: Added job "LiveTradingLoop._refresh_calendar" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._calendar_watchdog" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._poll_control" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._heartbeat" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop.start.<locals>._check_shutdown" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._auto_reconcile" to job store "default"
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._stream_stall_watchdog" to job store "default"
-2026-04-24 20:43:53,197 INFO alpaca.trading.stream: started trading stream
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Added job "LiveTradingLoop._drift_check" to job store "default"
-2026-04-24 20:43:53,197 INFO alpaca.trading.stream: starting trading websocket connection
-2026-04-24 20:43:53,197 INFO apscheduler.scheduler: Scheduler started
-2026-04-24 20:43:53,204 INFO src.broker.stream: Alpaca websocket connecting (iex) for ['SPY']
-2026-04-24 20:43:53,205 INFO alpaca.data.live.websocket: started data stream
-2026-04-24 20:43:53,205 INFO alpaca.data.live.websocket: starting data websocket connection
-2026-04-24 20:43:53,205 INFO alpaca.data.live.websocket: connecting to wss://stream.data.alpaca.markets/v2/iex
-2026-04-24 20:43:53,345 INFO alpaca.trading.stream: connected to: BaseURL.TRADING_STREAM_PAPER
-2026-04-24 20:43:53,379 INFO alpaca.data.live.websocket: connected to wss://stream.data.alpaca.markets/v2/iex
-2026-04-24 20:43:53,536 INFO alpaca.data.live.websocket: subscribed to bars: ['SPY']
-2026-04-24 20:43:57,919 INFO apscheduler.executors.default: Running job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:02 CDT)" (scheduled at 2026-04-24 20:43:57.906330-05:00)
-2026-04-24 20:43:57,920 INFO apscheduler.executors.default: Job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:02 CDT)" executed successfully
-2026-04-24 20:43:57,921 INFO apscheduler.executors.default: Running job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:02 CDT)" (scheduled at 2026-04-24 20:43:57.906330-05:00)
-2026-04-24 20:43:57,921 INFO apscheduler.executors.default: Job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:02 CDT)" executed successfully
-2026-04-24 20:44:02,908 INFO apscheduler.executors.default: Running job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:07 CDT)" (scheduled at 2026-04-24 20:44:02.906330-05:00)
-2026-04-24 20:44:02,909 INFO apscheduler.executors.default: Running job "LiveTradingLoop._heartbeat (trigger: interval[0:00:10], next run at: 2026-04-24 20:44:12 CDT)" (scheduled at 2026-04-24 20:44:02.906330-05:00)
-2026-04-24 20:44:02,909 INFO apscheduler.executors.default: Running job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:07 CDT)" (scheduled at 2026-04-24 20:44:02.906330-05:00)
-2026-04-24 20:44:02,909 INFO apscheduler.executors.default: Job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:07 CDT)" executed successfully
-2026-04-24 20:44:02,910 INFO apscheduler.executors.default: Job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 20:44:07 CDT)" executed successfully
-2026-04-24 20:44:02,939 INFO apscheduler.executors.default: Job "LiveTradingLoop._heartbeat (trigger: interval[0:00:10], next run at: 2026-04-24 20:44:12 CDT)" executed successfully
+2026-04-24 21:05:11,889 INFO __main__: Starting SPY Trading Bot in PAPER mode
+2026-04-24 21:05:11,889 INFO __main__: Symbol: SPY
+2026-04-24 21:05:11,889 INFO __main__: Timeframe: 15Min
+2026-04-24 21:05:11,889 INFO __main__: Risk limits: 3% daily / 6% kill switch
+2026-04-24 21:05:12,016 INFO __main__: Sizing stats (win_rate=0.600, avg_win=0.0210, avg_loss=0.0184)
+2026-04-24 21:05:12,016 INFO __main__: Loaded tuned signal_threshold: 0.057
+2026-04-24 21:05:12,016 INFO __main__: Loaded tuned execution params: atr_stop_loss_mult=1.9026631170088097, atr_take_profit_mult=3.777627599143212, trailing_stop_pct=0.02125976948299055, partial_profit_threshold=0.05577486275502565, partial_profit_pct=0.6719474418737873, time_stop_bars=182
+2026-04-24 21:05:12,111 WARNING src.broker.adapter: Broker API error (attempt 1/3): {"code":40410000,"message":"position does not exist"}. Retrying in 1.0s
+2026-04-24 21:05:13,144 WARNING src.broker.adapter: Broker API error (attempt 2/3): {"code":40410000,"message":"position does not exist"}. Retrying in 2.0s
+2026-04-24 21:05:15,204 INFO __main__: Using signal model: models/production.lgb
+2026-04-24 21:05:15,204 INFO __main__: Websocket bar streaming enabled (iex, 15Min)
+2026-04-24 21:05:15,204 INFO __main__: Order/fill stream enabled (TradingStream)
+2026-04-24 21:05:15,204 INFO __main__: Weekly calendar refresh enabled (FMP)
+2026-04-24 21:05:15,236 INFO src.broker.live_data: Loaded ticker cache for 8 tickers from data\ticker_cache
+2026-04-24 21:05:15,307 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,307 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,308 INFO apscheduler.scheduler: Adding job tentatively -- it will be properly scheduled when the scheduler starts
+2026-04-24 21:05:15,618 INFO src.broker.live_loop: Live trading loop started in paper mode (websocket)
+2026-04-24 21:05:15,618 INFO src.broker.live_loop: Order/fill stream started in background
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._daily_reset" to job store "default"
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._send_daily_summary" to job store "default"
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._refresh_calendar" to job store "default"
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._calendar_watchdog" to job store "default"
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._poll_control" to job store "default"
+2026-04-24 21:05:15,618 INFO apscheduler.scheduler: Added job "LiveTradingLoop._heartbeat" to job store "default"
+2026-04-24 21:05:15,619 INFO apscheduler.scheduler: Added job "LiveTradingLoop.start.<locals>._check_shutdown" to job store "default"
+2026-04-24 21:05:15,619 INFO apscheduler.scheduler: Added job "LiveTradingLoop._auto_reconcile" to job store "default"
+2026-04-24 21:05:15,619 INFO apscheduler.scheduler: Added job "LiveTradingLoop._stream_stall_watchdog" to job store "default"
+2026-04-24 21:05:15,619 INFO apscheduler.scheduler: Added job "LiveTradingLoop._drift_check" to job store "default"
+2026-04-24 21:05:15,619 INFO apscheduler.scheduler: Scheduler started
+2026-04-24 21:05:15,620 INFO alpaca.trading.stream: started trading stream
+2026-04-24 21:05:15,620 INFO alpaca.trading.stream: starting trading websocket connection
+2026-04-24 21:05:15,627 INFO src.broker.stream: Alpaca websocket connecting (iex) for ['SPY']
+2026-04-24 21:05:15,629 INFO alpaca.data.live.websocket: started data stream
+2026-04-24 21:05:15,629 INFO alpaca.data.live.websocket: starting data websocket connection
+2026-04-24 21:05:15,629 INFO alpaca.data.live.websocket: connecting to wss://stream.data.alpaca.markets/v2/iex
+2026-04-24 21:05:15,770 INFO alpaca.trading.stream: connected to: BaseURL.TRADING_STREAM_PAPER
+2026-04-24 21:05:15,800 INFO alpaca.data.live.websocket: connected to wss://stream.data.alpaca.markets/v2/iex
+2026-04-24 21:05:15,907 INFO alpaca.data.live.websocket: subscribed to bars: ['SPY']
+2026-04-24 21:05:20,318 INFO apscheduler.executors.default: Running job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:25 CDT)" (scheduled at 2026-04-24 21:05:20.308700-05:00)
+2026-04-24 21:05:20,318 INFO apscheduler.executors.default: Running job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:20 CDT)" (scheduled at 2026-04-24 21:05:20.308700-05:00)
+2026-04-24 21:05:20,318 INFO apscheduler.executors.default: Job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:20 CDT)" executed successfully
+2026-04-24 21:05:20,318 INFO apscheduler.executors.default: Job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:25 CDT)" executed successfully
+2026-04-24 21:05:25,318 INFO apscheduler.executors.default: Running job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:30 CDT)" (scheduled at 2026-04-24 21:05:25.308700-05:00)
+2026-04-24 21:05:25,318 INFO apscheduler.executors.default: Running job "LiveTradingLoop._heartbeat (trigger: interval[0:00:10], next run at: 2026-04-24 21:05:35 CDT)" (scheduled at 2026-04-24 21:05:25.308700-05:00)
+2026-04-24 21:05:25,318 INFO apscheduler.executors.default: Running job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:30 CDT)" (scheduled at 2026-04-24 21:05:25.308700-05:00)
+2026-04-24 21:05:25,318 INFO apscheduler.executors.default: Job "LiveTradingLoop.start.<locals>._check_shutdown (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:30 CDT)" executed successfully
+2026-04-24 21:05:25,318 INFO apscheduler.executors.default: Job "LiveTradingLoop._poll_control (trigger: interval[0:00:05], next run at: 2026-04-24 21:05:30 CDT)" executed successfully
+2026-04-24 21:05:25,383 INFO apscheduler.executors.default: Job "LiveTradingLoop._heartbeat (trigger: interval[0:00:10], next run at: 2026-04-24 21:05:35 CDT)" executed successfully

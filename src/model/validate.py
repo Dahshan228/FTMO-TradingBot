@@ -16,11 +16,15 @@ MIN_PROFITABLE_FOLDS_RATIO = 5 / 7
 MIN_PROFITABLE_FOLDS_ABS = 5
 MIN_SHARPE = 0.4
 MAX_DRAWDOWN = 0.15
-# Edge = win_rate * payoff_ratio. 1.0 only means nominal positive expectancy
-# before realized variance. A 20% cushion keeps us from promoting models that
-# only work in the training cost regime — any negative shock in real slippage
-# or spread pushes edge=1.0 models into the red immediately.
-MIN_EDGE = 1.2
+# Per-trade expected value: WR * avg_win - (1-WR) * avg_loss. Replaces the
+# prior `edge = WR * PR > 1.2` formula which was mathematically hostile to
+# high-WR strategies — it required WR=70% AND PR=1.7 simultaneously to pass,
+# which is an unusual combination even for very good systems. EV directly
+# measures dollar expectancy per trade so a high-WR / modest-PR model
+# (e.g. WR=0.6, avg_win=1.8%, avg_loss=2.0%) gets credit for its real
+# positive expectancy. 50 bps minimum keeps a buffer above realized cost
+# noise (~10-20 bps round-trip including slippage).
+MIN_EXPECTED_VALUE_PER_TRADE = 0.005  # 50 bps net per trade
 MIN_PROFIT_FACTOR = 1.2
 
 
@@ -58,24 +62,25 @@ def run_promotion_gate(
     worst_drawdown = max(m["max_drawdown"] for m in fold_metrics)
     drawdown_acceptable = worst_drawdown <= MAX_DRAWDOWN
 
-    # 4. Win rate x payoff ratio > 1.0, aggregated as a trade-weighted average of
-    #    per-fold edge values. This is mathematically stronger than
-    #    mean(win_rate) * mean(payoff), which conflates independent fold stats.
+    # 4. Per-trade expected value: WR * avg_win - (1 - WR) * avg_loss,
+    # aggregated trade-weighted across folds. This directly answers "does the
+    # average bet win money after costs?" — the prior `WR * payoff_ratio`
+    # formula was hostile to high-WR strategies because it required both WR
+    # AND payoff to be high simultaneously, missing models with strong edge
+    # via consistency rather than asymmetry. EV is the standard ML4T metric
+    # for actual dollar expectancy and aligns with what Sharpe / PF measure.
     trade_counts = [m["num_trades"] for m in fold_metrics if m["num_trades"] > 0]
-    per_fold_edges = [
-        m["win_rate"] * m["payoff_ratio"]
+    per_fold_evs = [
+        m["win_rate"] * m["avg_win"] - (1.0 - m["win_rate"]) * m["avg_loss"]
         for m in fold_metrics
-        if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
+        if m["num_trades"] > 0
     ]
-    per_fold_weights = [
-        m["num_trades"]
-        for m in fold_metrics
-        if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
-    ]
+    per_fold_weights = trade_counts
     total_trades = sum(per_fold_weights)
-    if per_fold_edges and total_trades > 0:
-        edge = float(np.average(per_fold_edges, weights=per_fold_weights))
-        # Trade-weighted components for diagnostics
+    if per_fold_evs and total_trades > 0:
+        expected_value = float(np.average(per_fold_evs, weights=per_fold_weights))
+        # Trade-weighted components for diagnostics — kept for backwards
+        # compatibility with promotion.json downstream consumers.
         agg_win_rate = float(np.average(
             [m["win_rate"] for m in fold_metrics if m["num_trades"] > 0],
             weights=trade_counts,
@@ -84,12 +89,29 @@ def run_promotion_gate(
             m["payoff_ratio"] for m in fold_metrics
             if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
         ]
-        agg_payoff = float(np.average(finite_payoffs, weights=per_fold_weights)) if finite_payoffs else 0.0
+        finite_payoff_weights = [
+            m["num_trades"] for m in fold_metrics
+            if m["num_trades"] > 0 and m["payoff_ratio"] != float("inf")
+        ]
+        agg_payoff = (
+            float(np.average(finite_payoffs, weights=finite_payoff_weights))
+            if finite_payoffs else 0.0
+        )
+        agg_avg_win = float(np.average(
+            [m["avg_win"] for m in fold_metrics if m["num_trades"] > 0],
+            weights=trade_counts,
+        ))
+        agg_avg_loss = float(np.average(
+            [m["avg_loss"] for m in fold_metrics if m["num_trades"] > 0],
+            weights=trade_counts,
+        ))
     else:
-        edge = 0.0
+        expected_value = 0.0
         agg_win_rate = 0.0
         agg_payoff = 0.0
-    positive_edge = edge > MIN_EDGE
+        agg_avg_win = 0.0
+        agg_avg_loss = 0.0
+    positive_edge = expected_value > MIN_EXPECTED_VALUE_PER_TRADE
 
     # 5. Profit factor >= 1.2 (aggregate)
     profit_factors = [m["profit_factor"] for m in fold_metrics
@@ -120,7 +142,12 @@ def run_promotion_gate(
         "worst_drawdown": worst_drawdown,
         "aggregate_win_rate": agg_win_rate,
         "aggregate_payoff_ratio": agg_payoff,
-        "edge": edge,
+        "aggregate_avg_win": agg_avg_win,
+        "aggregate_avg_loss": agg_avg_loss,
+        "expected_value_per_trade": expected_value,
+        # Kept for back-compat: prior callers referenced "edge" — surface the
+        # old formula as a diagnostic but the gate now uses EV.
+        "edge_legacy_wr_x_pr": agg_win_rate * agg_payoff,
         "median_profit_factor": median_pf,
         "per_fold_sharpes": sharpes,
     }

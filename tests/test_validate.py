@@ -7,10 +7,17 @@ class TestPromotionGate:
     """Test all 6 promotion criteria."""
 
     def _passing_metrics(self):
-        """Fold metrics that should pass the gate."""
+        """Fold metrics that should pass the gate.
+
+        avg_win/avg_loss are required since the gate now computes per-trade
+        expected value directly. Values chosen so EV =
+        0.55 * 0.024 - 0.45 * 0.010 = 0.0132 - 0.0045 = 0.0087 per trade,
+        well above the 0.005 minimum.
+        """
         return [
             {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
              "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
+             "avg_win": 0.024, "avg_loss": 0.010,
              "num_trades": 20, "test_year": 2013 + i * 2}
             for i in range(7)
         ]
@@ -56,11 +63,18 @@ class TestPromotionGate:
         assert result["criteria"]["drawdown_acceptable"] is False
 
     def test_fail_negative_edge(self):
-        """Win rate x payoff ratio below MIN_EDGE (1.2) should fail."""
+        """Per-trade expected value below MIN_EXPECTED_VALUE_PER_TRADE (50bps) fails.
+
+        EV = WR * avg_win - (1-WR) * avg_loss. With WR=0.55, avg_win=0.010,
+        avg_loss=0.010: EV = 0.0055 - 0.0045 = 0.0010 = 10bps, well under
+        the 50bps minimum.
+        """
         metrics = self._passing_metrics()
         for m in metrics:
             m["win_rate"] = 0.55
-            m["payoff_ratio"] = 2.0  # 0.55 * 2.0 = 1.10 < 1.20 cushion
+            m["avg_win"] = 0.010
+            m["avg_loss"] = 0.010
+            m["payoff_ratio"] = 1.0  # diagnostic only now
         result = run_promotion_gate(metrics, self._passing_shap())
         assert result["passed"] is False
         assert result["criteria"]["positive_edge"] is False
@@ -98,6 +112,7 @@ class TestPromotionGate:
         for i in range(9):
             m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
                  "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
+                 "avg_win": 0.024, "avg_loss": 0.010,
                  "num_trades": 20, "test_year": 2013 + i * 2}
             if i < 4:  # 4 unprofitable, 5 profitable → 5/9 = 55%
                 m["net_return"] = -0.01
@@ -113,6 +128,7 @@ class TestPromotionGate:
         for i in range(9):
             m = {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
                  "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
+                 "avg_win": 0.024, "avg_loss": 0.010,
                  "num_trades": 20, "test_year": 2013 + i * 2}
             if i < 2:
                 m["net_return"] = -0.01

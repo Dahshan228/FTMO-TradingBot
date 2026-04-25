@@ -21,7 +21,7 @@ from src.config import load_config
 from src.data.database import Database
 from src.data.fetcher import fetch_ex_dividend_dates
 from src.features.engine import compute_features
-from src.features.labels import generate_labels
+from src.features.labels import generate_labels, triple_barrier_labels
 from src.model.train import (
     NoWalkForwardTradesError,
     aggregate_sizing_stats,
@@ -212,12 +212,32 @@ def main():
     ex_div_dates = fetch_ex_dividend_dates("SPY")
     if ex_div_dates:
         logger.info(f"Excluding {len(ex_div_dates)} SPY ex-dividend dates from labels")
-    labels = generate_labels(
-        spy_bars,
-        lookahead=config["model"]["lookahead_bars"],
-        flat_zone_bps=config["model"]["flat_zone_bps"],
-        ex_dividend_dates=ex_div_dates,
-    )
+
+    label_method = config["model"].get("label_method", "fixed_horizon")
+    if label_method == "triple_barrier":
+        tp_mult = float(config["model"].get("triple_barrier_tp_atr_mult", 3.0))
+        sl_mult = float(config["model"].get("triple_barrier_sl_atr_mult", 1.5))
+        max_hold = int(config["model"].get("triple_barrier_max_holding_bars", 4))
+        logger.info(
+            f"Generating triple-barrier labels: TP={tp_mult}*ATR, "
+            f"SL={sl_mult}*ATR, max_hold={max_hold} bars"
+        )
+        labels = triple_barrier_labels(
+            spy_bars,
+            tp_atr_mult=tp_mult,
+            sl_atr_mult=sl_mult,
+            max_holding_bars=max_hold,
+            ex_dividend_dates=ex_div_dates,
+        )
+    else:
+        labels = generate_labels(
+            spy_bars,
+            lookahead=config["model"]["lookahead_bars"],
+            flat_zone_bps=config["model"]["flat_zone_bps"],
+            ex_dividend_dates=ex_div_dates,
+        )
+    label_dist = labels.value_counts(dropna=False).to_dict()
+    logger.info(f"Label distribution ({label_method}): {label_dist}")
     prices = spy_bars["close"].reset_index(drop=True)
 
     # OHLC view used by the execution-engine-based promotion backtest
@@ -411,9 +431,11 @@ def main():
     print(f"  Profitable folds: {d['folds_profitable_count']}/{total_folds}")
     print(f"  Median Sharpe:    {d['median_sharpe']:.2f}")
     print(f"  Worst drawdown:   {d['worst_drawdown']:.2%}")
-    print(f"  Edge (WR x PR):   {d['edge']:.2f}")
+    print(f"  EV per trade:     {d['expected_value_per_trade']*1e4:+.0f} bps")
+    print(f"  WR / payoff:      {d['aggregate_win_rate']:.3f} / {d['aggregate_payoff_ratio']:.2f}")
     print(f"  Profit factor:    {d['median_profit_factor']:.2f}")
-    print(f"  SHAP stable:      {'YES' if shap_rpt['_all_stable'] else 'NO'}")
+    stable_frac = shap_rpt.get("_stable_fraction", 0.0)
+    print(f"  SHAP stable:      {'YES' if shap_rpt.get('_majority_stable', False) else 'NO'} ({stable_frac*100:.0f}% of features)")
     print("=" * 60)
     print(f"  GATE: {'PASSED' if gate['passed'] else 'FAILED'}")
     print("=" * 60)

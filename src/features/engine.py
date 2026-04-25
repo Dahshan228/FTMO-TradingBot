@@ -48,6 +48,15 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     hyg = bars["HYG"].set_index("timestamp").sort_index()
     lqd = bars["LQD"].set_index("timestamp").sort_index()
     dxy = bars["DXY=F"].set_index("timestamp").sort_index()
+    # Options-implied series — present in newer DBs only. Use .get() so older
+    # databases still load; missing series produce NaN features which the
+    # downstream dropna filter will drop alongside other warmup rows.
+    vvix = bars.get("^VVIX")
+    skew = bars.get("^SKEW")
+    if vvix is not None:
+        vvix = vvix.set_index("timestamp").sort_index()
+    if skew is not None:
+        skew = skew.set_index("timestamp").sort_index()
 
     features = pd.DataFrame(index=spy.index)
 
@@ -154,6 +163,45 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     low_20 = spy["low"].rolling(20).min()
     range_20 = (high_20 - low_20).replace(0, np.nan)
     features["close_pos_20d"] = (spy["close"] - low_20) / range_20
+
+    # --- Options-implied features (19-22) ---
+    # VVIX (vol-of-VIX) and SKEW (tail-risk premium from OTM put pricing).
+    # Both come from CBOE option chains and carry information that's not
+    # present in spot/cross-asset features — options markets price-discover
+    # uncertainty and tail risk before spot moves. Adding 4 features rather
+    # than 6+ to limit feature-count blow-up; chose ones with clearest
+    # signal: raw level + a vol-relative or rolling-z transform per source.
+    if vvix is not None:
+        vvix_close = _reindex_ffill(vvix["close"], spy.index)
+        vix_close_aligned = vix_aligned  # reuse from regime block above
+        # 19. VVIX level — absolute uncertainty-of-uncertainty.
+        features["vvix_level"] = vvix_close
+        # 20. VVIX/VIX ratio — high without elevated VIX often precedes
+        # vol regime shifts (uncertainty about future vol without current
+        # stress). Normalizing by VIX strips out level effects already in
+        # vix_level so the feature carries genuinely new info.
+        features["vvix_to_vix_ratio"] = vvix_close / vix_close_aligned.replace(0, np.nan)
+    else:
+        features["vvix_level"] = np.nan
+        features["vvix_to_vix_ratio"] = np.nan
+
+    if skew is not None:
+        skew_close = _reindex_ffill(skew["close"], spy.index)
+        # 21. SKEW level (typically 110-160). 100 = no skew; >130 = elevated
+        # tail-risk demand. Persistent high SKEW historically precedes
+        # selloffs — but isolated spikes can be noise. Letting the model
+        # decide via interaction with regime + vol features.
+        features["skew_level"] = skew_close
+        # 22. SKEW 60d z-score — captures regime-relative extremes.
+        # Absolute SKEW can drift with structural changes in option-buyer
+        # composition (pension hedging vs. retail puts); the z-score keeps
+        # the feature meaningful when the level baseline shifts.
+        skew_mean_60 = skew_close.rolling(60).mean()
+        skew_std_60 = skew_close.rolling(60).std().replace(0, np.nan)
+        features["skew_zscore_60d"] = (skew_close - skew_mean_60) / skew_std_60
+    else:
+        features["skew_level"] = np.nan
+        features["skew_zscore_60d"] = np.nan
 
     # Clamp infinities to NaN before returning. Division-by-zero in any rolling
     # denominator (volume_change, rv_iv_spread, etc.) produces ±inf which

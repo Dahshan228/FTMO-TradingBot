@@ -17,6 +17,13 @@ data:
     - HYG
     - LQD
     - DXY=F
+    # Options-implied — VVIX (vol-of-VIX, 2007+) and SKEW (CBOE Skew, 1990+).
+    # Carry orthogonal information from options markets — VVIX captures
+    # uncertainty-of-uncertainty (vol regime instability), SKEW measures
+    # tail-risk premium (out-of-money put demand). Both reliably accessible
+    # via yfinance unlike CBOE PUT/CALL ratios which are 404'd.
+    - ^VVIX
+    - ^SKEW
   history_start: "2006-01-01"
   db_path: data/trading.db
   # Raw prices match Alpaca's live feed — training/live must agree on
@@ -64,6 +71,32 @@ model:
   # tested whether the daily features have edge at that horizon (last test:
   # zero net trades across 13 walk-forward folds — they don't).
   lookahead_bars: 4
+  # Label method: "fixed_horizon" (default — forward return at lookahead_bars
+  # vs an ATR-adaptive flat zone) or "triple_barrier" (López de Prado — first
+  # barrier hit among ATR-scaled TP / SL / time). Triple-barrier was tested
+  # on this dataset (symmetric 2/2 ATR barriers, max_hold 8): produced lower
+  # Sharpe (1.06 vs 1.87 fixed-horizon) and fewer trades (165 vs 458) with
+  # wider per-fold variance. Daily OHLC labels are noisier than close-to-close
+  # forward returns — without intraday path data, triple-barrier's path
+  # dependence becomes a labeling-noise source. Keeping fixed_horizon.
+  label_method: fixed_horizon
+  # Triple-barrier parameters — only consulted when label_method=triple_barrier.
+  # Defaults align with the engine's current ATR mults so labels and execution
+  # tell the same story. max_holding_bars is in DAILY bars (training horizon).
+  # Symmetric labeling barriers (2 ATR up / 2 ATR down). Asymmetric (e.g.
+  # 3/1.5 to mirror engine TP/SL) crushes UP-class to ~10% — for any random-
+  # walk price the closer barrier touches more often. Symmetric labels cleanly
+  # answer "did the next 8 bars deliver a meaningful directional move?"
+  # without structural class collapse. Execution still uses asymmetric stops
+  # (separate Optuna search) — labels and execution play different roles.
+  triple_barrier_tp_atr_mult: 2.0
+  triple_barrier_sl_atr_mult: 2.0
+  # Set to 8 daily bars so labels cover the range of time-stops Optuna might
+  # pick (search space is 2-10 daily bars). With max_holding=4 we'd label
+  # outcomes only over 4 days — trades held to 8-day time stop would have no
+  # label-based supervision for bars 5-8. 8 keeps labels aligned with the
+  # widest realistic execution horizon.
+  triple_barrier_max_holding_bars: 8
   features:
     - vix_level
     - vix_term_structure
@@ -83,6 +116,10 @@ model:
     - range_expansion
     - vix_change_5d
     - close_pos_20d
+    - vvix_level
+    - vvix_to_vix_ratio
+    - skew_level
+    - skew_zscore_60d
 
 execution:
   kelly_fraction: 0.10

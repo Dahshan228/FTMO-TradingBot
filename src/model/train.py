@@ -42,12 +42,14 @@ FOLD_DEFS = [
     (2024, 2025),
 ]
 
-# Trading days between train and test. Must strictly exceed lookahead_bars:
-# a label at t references returns through t + lookahead, so the last
-# `lookahead` training rows overlap the test window. Default 7 covers the
-# 4-day lookahead with a 3-day margin for weekends/holidays folded into the
-# label window; overlap-driven leakage would otherwise inflate fold Sharpe.
-EMBARGO_DAYS = 7
+# Trading days between train and test. Must strictly exceed the label
+# generation horizon: a label at t references future bars through
+# t + horizon, so the last `horizon` training rows would otherwise overlap
+# the test window and leak signal. 14 covers fixed-horizon lookahead=4 plus
+# a margin AND triple-barrier max_holding up to 10 daily bars. If you bump
+# max_holding higher than 12, also bump this — embargo must strictly exceed
+# the max forward dependency or fold Sharpe inflates from look-ahead.
+EMBARGO_DAYS = 14
 
 
 def generate_fold_defs(
