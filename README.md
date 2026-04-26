@@ -43,10 +43,10 @@ streamlit run src/broker/dashboard.py # Terminal 3: dashboard
                              ↑           ↑
                              |           |
               ┌──────────────┘           └──────────────┐
-              |                                          |
+              |                                         |
     ┌─────────┴─────────┐                  ┌────────────┴───────────┐
-    |   EQUITY BOT       |                  |     BTC BOT             |
-    |   src.broker.main  |                  |  src.broker.btc_main    |
+    |   EQUITY BOT      |                  |     BTC BOT            |
+    |   src.broker.main |                  |  src.broker.btc_main   |
     ├───────────────────┤                  ├────────────────────────┤
     | LightGBM ^GSPC    |                  | Rule-based 50/200 cross|
     | Full Kelly 26%    |                  | Long-only, 10% size    |
@@ -54,11 +54,11 @@ streamlit run src/broker/dashboard.py # Terminal 3: dashboard
     | News-gated        |                  | ATR 3x stop            |
     | provider="mt5"    |                  | provider="mt5_btc"     |
     └─────────┬─────────┘                  └────────────┬───────────┘
-              |                                          |
-              └──────────────┬───────────────────────────┘
+              |                                         |
+              └──────────────┬──────────────────────────┘
                              |
                   ┌──────────┴───────────┐
-                  | SHARED INFRASTRUCTURE |
+                  | SHARED INFRASTRUCTURE|
                   ├──────────────────────┤
                   | MT5Adapter           |
                   | FTMO Compliance      |
