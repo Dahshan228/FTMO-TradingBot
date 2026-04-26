@@ -384,3 +384,83 @@ def test_hedging_open_does_not_use_position_field(mock_mt5, monkeypatch):
     assert "position" not in sent, "Open request must not include position field"
     assert sent["volume"] == 0.10
     assert sent["sl"] == 5450.0
+
+
+# ------------------------------------------------------------------ #
+# H3 — SL verification after successful submit                        #
+# ------------------------------------------------------------------ #
+
+def test_submit_order_verifies_sl_attached_after_fill(mock_mt5, monkeypatch):
+    """After submit_order success, must verify the broker actually attached
+    the requested SL. If missing (sl=0), attempt modify_stops as a defensive
+    fallback."""
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    # Position landed but SL was silently dropped by the broker (sl=0)
+    dropped_position = SimpleNamespace(
+        ticket=999_111, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5500.0, profit=0.0, magic=0, sl=0.0, tp=5600.0,
+    )
+    mock_mt5.positions_get.return_value = (dropped_position,)
+
+    # First order_send fills the trade; second is the defensive SLTP modify.
+    mock_mt5.order_send.side_effect = [
+        SimpleNamespace(
+            retcode=mock_mt5.TRADE_RETCODE_DONE, order=999_111, deal=999_112,
+            volume=0.10, price=5500.0, comment="ok",
+        ),
+        SimpleNamespace(retcode=mock_mt5.TRADE_RETCODE_DONE, comment="sltp ok"),
+    ]
+
+    order = a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+
+    assert order.status == "filled"
+    # Two order_send calls: the DEAL, then the defensive SLTP.
+    assert mock_mt5.order_send.call_count == 2
+    sltp_call = mock_mt5.order_send.call_args_list[1][0][0]
+    assert sltp_call["action"] == mock_mt5.TRADE_ACTION_SLTP
+    assert sltp_call["sl"] == 5450.0
+
+
+def test_submit_order_no_sl_verify_when_stops_not_requested(mock_mt5, monkeypatch):
+    """When sl and tp are both None (close order), SL verification is skipped."""
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=42, deal=43,
+        volume=0.10, price=5500.0, comment="ok",
+    )
+    # No positions to verify (flat after close)
+    mock_mt5.positions_get.return_value = ()
+
+    a.submit_order(side="sell", qty=0.10, symbol="US500", sl=None, tp=None)
+
+    # Only one order_send — no defensive SLTP call.
+    assert mock_mt5.order_send.call_count == 1
+
+
+def test_submit_order_raises_when_defensive_modify_also_fails(mock_mt5, monkeypatch):
+    """If the position is naked AND the defensive modify_stops also fails,
+    BrokerAPIError must be raised so the live loop can halt."""
+    from src.broker.adapter import BrokerAPIError
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    dropped_position = SimpleNamespace(
+        ticket=77, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5500.0, profit=0.0, magic=0, sl=0.0, tp=0.0,
+    )
+    mock_mt5.positions_get.return_value = (dropped_position,)
+
+    # First call fills the trade; second (defensive modify) fails.
+    mock_mt5.order_send.side_effect = [
+        SimpleNamespace(
+            retcode=mock_mt5.TRADE_RETCODE_DONE, order=77, deal=78,
+            volume=0.10, price=5500.0, comment="ok",
+        ),
+        SimpleNamespace(retcode=mock_mt5.TRADE_RETCODE_NO_MONEY, comment="fail"),
+    ]
+
+    with pytest.raises(BrokerAPIError, match="naked"):
+        a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)

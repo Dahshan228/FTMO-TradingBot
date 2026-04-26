@@ -1,6 +1,11 @@
 """FTMOCompliance — daily / overall / consistency rule logic."""
 from __future__ import annotations
 
+import json
+import sqlite3
+import tempfile
+from pathlib import Path
+
 import pytest
 
 from src.risk.ftmo_compliance import FTMOCompliance
@@ -10,9 +15,12 @@ def test_daily_limit_uses_max_of_prev_close_and_initial_balance():
     fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10)
     # No prev-day close yet — baseline = initial_balance
     assert fc.daily_loss_baseline == 100_000.0
-    # 5% below initial = $95k floor
+    # 5% below initial = $95k floor; 1-cent buffer trips gate at $95_000.01
     assert fc.check_daily_limit(equity=95_001.0) is True
     assert fc.check_daily_limit(equity=94_999.0) is False
+    # Edge case: exactly at the floor (or within 1 cent) must also trip — defensive.
+    assert fc.check_daily_limit(equity=95_000.005) is False
+    assert fc.check_daily_limit(equity=95_000.01) is False   # exactly at buffer boundary
 
 
 def test_daily_baseline_uses_higher_of_two_after_winning_day():
@@ -67,3 +75,98 @@ def test_progress_reports_distance_to_targets():
     assert progress["profit_to_target_pct"] == pytest.approx(
         (102_500.0 - 100_000.0) / (100_000.0 * 0.10), rel=1e-6
     )
+
+
+# ---------------------------------------------------------------------------
+# H2 — Consistency tracking: FTMOStateStore round-trips + load_ftmo_progress
+# ---------------------------------------------------------------------------
+
+def _make_test_db(tmp_path: Path):
+    """Return a minimal Database with ftmo_state table for store tests."""
+    from src.data.database import Database
+    db = Database(str(tmp_path / "test.db"))
+    db.create_tables()
+    return db
+
+
+def test_ftmo_state_store_daily_pnl_history_round_trips(tmp_path):
+    """FTMOStateStore must persist and reload the daily PnL history correctly."""
+    from src.risk.ftmo_compliance import FTMOStateStore
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+
+    # Initially empty.
+    assert store.load_daily_pnl_history() == []
+
+    # Save a two-day history.
+    history = [("2026-04-24", 500.0), ("2026-04-25", 300.0)]
+    store.save_daily_pnl_history(history)
+
+    loaded = store.load_daily_pnl_history()
+    loaded_dict = dict(loaded)
+    assert loaded_dict["2026-04-24"] == pytest.approx(500.0)
+    assert loaded_dict["2026-04-25"] == pytest.approx(300.0)
+
+
+def test_load_ftmo_progress_surfaces_consistency_status(tmp_path):
+    """load_ftmo_progress must compute consistency fields from daily history."""
+    from src.data.database import Database
+    from src.risk.ftmo_compliance import FTMOStateStore
+    from src.broker.dashboard_data import load_ftmo_progress
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+
+    # Day 1: $1000, day 2: $600 (60% of $1600 total — violates 50% rule)
+    from datetime import date
+    today = date.today().isoformat()
+    yesterday = "2026-04-24"
+    store.save_daily_pnl_history([(yesterday, 1000.0), (today, 600.0)])
+
+    progress = load_ftmo_progress(
+        db=db,
+        provider="mt5",
+        current_equity=101_600.0,
+        initial_balance=100_000.0,
+        profit_target_pct=0.10,
+    )
+
+    assert "today_realized_pnl" in progress
+    assert "total_profit" in progress
+    assert "largest_day_pct_of_total" in progress
+    assert "consistency_violation" in progress
+    assert progress["total_profit"] == pytest.approx(1600.0)
+    assert progress["today_realized_pnl"] == pytest.approx(600.0)
+    # largest_day_pct_of_total: $1000 / $1600 = 62.5%
+    assert progress["largest_day_pct_of_total"] == pytest.approx(1000.0 / 1600.0)
+    # today (600) > 50% of 1600 (800) is False, so no violation on today alone.
+    # But the check uses today_realized_pnl vs total_profit:
+    # 600 > 0.5 * 1600 = 800? No. So consistency_violation should be False.
+    assert progress["consistency_violation"] is False
+
+
+def test_load_ftmo_progress_consistency_violation_flagged(tmp_path):
+    """When today's PnL exceeds 50% of total, consistency_violation must be True."""
+    from src.data.database import Database
+    from src.risk.ftmo_compliance import FTMOStateStore
+    from src.broker.dashboard_data import load_ftmo_progress
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+
+    from datetime import date
+    today = date.today().isoformat()
+    # Total $1000, today $600 → 600/1000 = 60% > 50%.
+    store.save_daily_pnl_history([("2026-04-24", 400.0), (today, 600.0)])
+
+    progress = load_ftmo_progress(
+        db=db,
+        provider="mt5",
+        current_equity=101_000.0,
+        initial_balance=100_000.0,
+        profit_target_pct=0.10,
+    )
+
+    assert progress["consistency_violation"] is True
+    assert progress["today_realized_pnl"] == pytest.approx(600.0)
+    assert progress["total_profit"] == pytest.approx(1000.0)

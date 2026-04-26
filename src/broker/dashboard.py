@@ -483,6 +483,24 @@ def _render_ftmo_panel(db: Database, config: dict) -> None:
         st.write(f"Daily loss baseline: ${progress['daily_loss_baseline']:,.2f}")
         st.write(f"Daily loss floor: ${progress['daily_loss_floor']:,.2f}")
         st.write(f"Overall loss floor: ${progress['overall_loss_floor']:,.2f}")
+
+        # Consistency rule display.
+        largest_pct = progress.get("largest_day_pct_of_total", 0.0)
+        total_profit = progress.get("total_profit", 0.0)
+        today_pnl = progress.get("today_realized_pnl", 0.0)
+        consistency_violation = progress.get("consistency_violation", False)
+        if consistency_violation:
+            st.error(
+                f"Consistency rule WARNING: today's realized PnL "
+                f"${today_pnl:+,.2f} exceeds 50% of total challenge profit "
+                f"${total_profit:,.2f} ({largest_pct:.0%}). "
+                "FTMO may flag payout — consider reducing size."
+            )
+        else:
+            st.write(
+                f"Consistency: largest day {largest_pct:.0%} of total profit "
+                f"${total_profit:,.2f} (limit: 50%)"
+            )
     except Exception as e:
         st.error(f"FTMO Compliance panel error: {e}")
 

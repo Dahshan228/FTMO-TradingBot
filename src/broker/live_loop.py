@@ -191,6 +191,12 @@ class LiveTradingLoop:
         self._alert_throttle_window_s = float(
             live_cfg.get("alert_throttle_window_s", 900.0)  # 15 min default
         )
+        # Bar-handler exception circuit breaker. Three consecutive exceptions
+        # in _evaluate_signal_and_decide auto-pause the loop and send a Discord
+        # alert so real bugs don't silently degrade execution. Reset to 0 on
+        # any successful bar handler invocation.
+        self._consecutive_bar_exceptions: int = 0
+
         # Data-outage circuit breaker: pause the loop after N consecutive
         # fetch failures so we do not operate half-degraded indefinitely.
         self._fetch_failure_count: int = 0
@@ -821,6 +827,11 @@ class LiveTradingLoop:
         now = self._now()
 
         self._update_unrealized_pnl(close)
+        # FTMO gates must fire on every CFD bar — not only during the NYSE
+        # cash session — so positions cannot drift past FTMO floors overnight.
+        # Checked BEFORE the inner-ring MTM kill-switch so an FTMO trip takes
+        # precedence and the correct halt path (kill vs pause) is taken.
+        self._enforce_ftmo_gates()
         _halted, pending_flatten = self._check_mtm_kill_switch(now)
 
         if pending_flatten is not None:
@@ -897,8 +908,23 @@ class LiveTradingLoop:
         # Alpaca streaming path.
         try:
             self._on_stream_bar(bar)
+            # Success — reset consecutive failure counter.
+            self._consecutive_bar_exceptions = 0
         except Exception:
             logger.exception("_evaluate_signal_and_decide: _on_stream_bar raised")
+            self._consecutive_bar_exceptions += 1
+            if self._consecutive_bar_exceptions >= 3:
+                logger.error(
+                    "3 consecutive bar handler exceptions — auto-pausing loop"
+                )
+                try:
+                    self._notifier.send_error(
+                        "3 consecutive bar handler exceptions — pausing",
+                        context="bar_handler_circuit",
+                    )
+                except Exception:
+                    logger.exception("notifier failed on bar_handler_circuit")
+                self._set_paused(True)
 
     # ------------------------------------------------------------------
     # FTMO gate enforcement
@@ -956,6 +982,44 @@ class LiveTradingLoop:
             except Exception:
                 logger.exception("notifier failed on FTMO daily limit")
             self._set_paused(True)
+
+    def _track_ftmo_daily_pnl(
+        self,
+        dollar_pnl: float,
+    ) -> None:
+        """Accumulate today's realized PnL into the FTMO daily history store.
+
+        Called after every position close (full or partial) so that the
+        consistency rule check in the dashboard has accurate per-day PnL.
+        No-op when ``_ftmo_store`` is None (Alpaca / non-FTMO path).
+
+        The history is a list of ``(date_iso, cumulative_dollar_pnl)`` tuples
+        keyed by UTC date. Each call upserts today's bucket by summing into it
+        so multiple intra-day closes accumulate correctly.
+        """
+        if self._ftmo_store is None:
+            return
+        from datetime import timezone as _tz_mod
+        today_utc = datetime.now(_tz_mod.utc).date().isoformat()
+        try:
+            history: list[tuple[str, float]] = self._ftmo_store.load_daily_pnl_history()
+            # Build a dict so we can upsert today's bucket in O(1).
+            history_dict: dict[str, float] = dict(history)
+            history_dict[today_utc] = history_dict.get(today_utc, 0.0) + dollar_pnl
+            self._ftmo_store.save_daily_pnl_history(list(history_dict.items()))
+            # Warn-only consistency check — never blocks trading.
+            if self._ftmo_compliance is not None:
+                positive_days = [v for v in history_dict.values() if v > 0]
+                total_profit = sum(positive_days)
+                today_bucket = history_dict[today_utc]
+                if not self._ftmo_compliance.check_consistency(today_bucket, total_profit):
+                    logger.warning(
+                        f"FTMO CONSISTENCY WARNING: today's realized PnL "
+                        f"${today_bucket:+,.2f} exceeds 50% of total challenge "
+                        f"profit ${total_profit:,.2f} — consider sizing down."
+                    )
+        except Exception:
+            logger.exception("_track_ftmo_daily_pnl: failed to update history")
 
     def on_bar_tick(self) -> None:
         """Called every 15 minutes by the scheduler.
@@ -1891,6 +1955,9 @@ class LiveTradingLoop:
                     )
                 self._exits_since_kelly_update += 1
                 self._maybe_recalibrate_kelly()
+                # Track realized PnL in FTMO daily history for consistency rule.
+                _dollar_pnl = pnl_pct * float(close_qty) * float(pos.avg_entry_price)
+                self._track_ftmo_daily_pnl(_dollar_pnl)
                 return fill_price
 
         except Exception as e:
@@ -2430,6 +2497,9 @@ class LiveTradingLoop:
             )
         self._exits_since_kelly_update += 1
         self._maybe_recalibrate_kelly()
+        # Track realized PnL in FTMO daily history for consistency rule.
+        _dollar_pnl = pnl_pct * float(total_filled_qty) * float(pos_avg_entry_price)
+        self._track_ftmo_daily_pnl(_dollar_pnl)
         return avg_fill_price
 
     def _size_to_shares(

@@ -294,12 +294,24 @@ class MT5Adapter(BrokerAdapter):
                 )
 
             if result.retcode == m.TRADE_RETCODE_DONE:
-                return Order(
+                filled_order = Order(
                     id=str(result.order), symbol=symbol, side=side,
                     qty=float(qty), filled_qty=float(qty),
                     status="filled",
                     filled_avg_price=float(result.price),
                 )
+                # Verify the broker actually attached the requested SL.
+                # MT5 can silently drop SL/TP (e.g. on netting-mode close
+                # trades, or when the level violates stop-level restrictions).
+                # Skip check when no SL/TP was requested (pure close order).
+                if sl is not None or tp is not None:
+                    self._verify_sl_attached(
+                        ticket=result.order,
+                        symbol=symbol,
+                        sl=sl,
+                        tp=tp,
+                    )
+                return filled_order
 
             # Non-retryable retcodes raise immediately
             if self._is_non_retryable(result.retcode):
@@ -388,6 +400,66 @@ class MT5Adapter(BrokerAdapter):
     # ------------------------------------------------------------------ #
     # Helpers                                                              #
     # ------------------------------------------------------------------ #
+
+    def _verify_sl_attached(
+        self,
+        ticket: int,
+        symbol: str,
+        sl: float | None,
+        tp: float | None,
+    ) -> None:
+        """Confirm the broker attached the requested SL to the new position.
+
+        After a successful fill, query positions_get and check that sl > 0
+        when an SL was requested. If the broker silently dropped it, attempt
+        a defensive modify_stops call. If that also fails, raise
+        ``BrokerAPIError`` so the live loop knows the position is naked.
+
+        Only runs when at least one of sl/tp was requested by the caller.
+        If positions_get returns nothing or the position lacks an ``sl``
+        attribute (unusual response format), the check is skipped with a
+        warning rather than raising — defensive but non-crashing.
+        """
+        m = self._mt5
+        try:
+            positions = m.positions_get(symbol=self._resolved_symbol)
+        except Exception as exc:
+            logger.warning(f"_verify_sl_attached: positions_get raised: {exc} — skipping check")
+            return
+        if not positions:
+            # No position found — netting-mode close cleared it; nothing to verify.
+            return
+        positions_list = list(positions)
+        if not positions_list:
+            return
+        # Find the position we just opened by ticket; fall back to the first on the book.
+        pos = next(
+            (p for p in positions_list if getattr(p, "ticket", None) == ticket),
+            positions_list[0],
+        )
+        # Only check for explicit zero — a missing attribute means the broker
+        # response format is unusual; warn but don't trigger defensive modify.
+        sl_on_broker = getattr(pos, "sl", None)
+        tp_on_broker = getattr(pos, "tp", None)
+        sl_missing = sl is not None and sl_on_broker is not None and float(sl_on_broker) == 0.0
+        tp_missing = tp is not None and tp_on_broker is not None and float(tp_on_broker) == 0.0
+        if not sl_missing and not tp_missing:
+            return  # stops attached correctly (or not inspectable)
+
+        logger.error(
+            f"MT5 silently dropped SL/TP after fill: ticket={ticket} "
+            f"sl_requested={sl} sl_on_broker={sl_on_broker} "
+            f"tp_requested={tp} tp_on_broker={tp_on_broker} "
+            "— attempting defensive modify_stops"
+        )
+        try:
+            self.modify_stops(position_ref=str(pos.ticket), sl=sl, tp=tp)
+            logger.info(f"Defensive modify_stops succeeded for ticket={ticket}")
+        except BrokerAPIError as exc:
+            raise BrokerAPIError(
+                f"Position {ticket} is naked — SL/TP attach and defensive "
+                f"modify_stops both failed: {exc}"
+            ) from exc
 
     def _is_non_retryable(self, retcode: int) -> bool:
         m = self._mt5

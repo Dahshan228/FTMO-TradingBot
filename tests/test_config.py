@@ -20,7 +20,8 @@ def test_config_has_expected_values():
     config = load_config()
     assert config["broker"]["alpaca"]["symbol"] == "SPY"
     assert config["model"]["type"] == "lightgbm"
-    assert config["execution"]["kelly_fraction"] == 0.10
+    # Sized to full Kelly for FTMO funded viability (was 0.10 tenth-Kelly).
+    assert config["execution"]["kelly_fraction"] == 1.00
     assert config["risk"]["kill_switch_pct"] == 0.06
 
 

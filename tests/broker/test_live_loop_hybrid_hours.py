@@ -2,7 +2,7 @@
 FTMO gate enforcement: daily-limit pauses, overall-limit kills."""
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 
 def test_off_cash_session_skips_signal_eval_but_runs_stops():
@@ -157,3 +157,106 @@ def test_daily_reset_clears_pause_when_alpaca_provider():
     LiveTradingLoop._daily_reset(loop)
 
     loop._save_halt_flags.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# H1 — FTMO gates fire on every CFD bar (not only NYSE cash session)
+# ---------------------------------------------------------------------------
+
+def test_ftmo_gates_fire_during_off_cash_session():
+    """FTMO daily/overall limits must be checked on every CFD bar, not only
+    during NYSE cash session."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._is_cfd_session_open = MagicMock(return_value=True)
+    loop._is_cash_session_open = MagicMock(return_value=False)
+    loop._update_mtm_and_stops = MagicMock()
+    loop._enforce_ftmo_gates = MagicMock()
+    loop._evaluate_signal_and_decide = MagicMock()
+
+    LiveTradingLoop._on_bar(loop, bar=MagicMock())
+
+    # _update_mtm_and_stops runs (which internally calls _enforce_ftmo_gates).
+    # Signal eval is skipped because cash session is closed.
+    loop._update_mtm_and_stops.assert_called_once()
+    loop._evaluate_signal_and_decide.assert_not_called()
+
+
+def test_update_mtm_and_stops_calls_ftmo_gates_first():
+    """_update_mtm_and_stops must call _enforce_ftmo_gates before
+    _check_mtm_kill_switch so FTMO trip path takes precedence."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    call_order: list[str] = []
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    bar = MagicMock()
+    bar.close = 5500.0
+    loop._update_unrealized_pnl = MagicMock(
+        side_effect=lambda _: call_order.append("unrealized_pnl")
+    )
+    loop._enforce_ftmo_gates = MagicMock(
+        side_effect=lambda: call_order.append("ftmo_gates")
+    )
+    loop._check_mtm_kill_switch = MagicMock(
+        side_effect=lambda _: call_order.append("mtm_kill") or (False, None)
+    )
+    loop._maybe_push_sl_to_broker = MagicMock()
+    loop._now = MagicMock()
+
+    LiveTradingLoop._update_mtm_and_stops(loop, bar)
+
+    assert loop._enforce_ftmo_gates.call_count == 1
+    assert loop._check_mtm_kill_switch.call_count == 1
+    # FTMO gate must run BEFORE MTM kill switch check.
+    assert call_order.index("ftmo_gates") < call_order.index("mtm_kill")
+
+
+# ---------------------------------------------------------------------------
+# M1 — Bar-handler exception circuit breaker
+# ---------------------------------------------------------------------------
+
+def test_bar_handler_circuit_breaker_pauses_after_three_failures():
+    """After 3 consecutive _on_stream_bar exceptions, the loop must auto-pause
+    and send a Discord alert. The counter resets on success."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._consecutive_bar_exceptions = 0
+    loop._notifier = MagicMock()
+    loop._set_paused = MagicMock()
+    # _on_stream_bar raises on every call.
+    loop._on_stream_bar = MagicMock(side_effect=RuntimeError("boom"))
+
+    bar = MagicMock()
+    # First two failures — no pause yet.
+    LiveTradingLoop._evaluate_signal_and_decide(loop, bar)
+    assert loop._consecutive_bar_exceptions == 1
+    loop._set_paused.assert_not_called()
+
+    LiveTradingLoop._evaluate_signal_and_decide(loop, bar)
+    assert loop._consecutive_bar_exceptions == 2
+    loop._set_paused.assert_not_called()
+
+    # Third consecutive failure — circuit trips.
+    LiveTradingLoop._evaluate_signal_and_decide(loop, bar)
+    assert loop._consecutive_bar_exceptions == 3
+    loop._set_paused.assert_called_once_with(True)
+    loop._notifier.send_error.assert_called_once()
+
+
+def test_bar_handler_circuit_breaker_resets_on_success():
+    """A successful bar handler call must reset the consecutive failure counter."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._consecutive_bar_exceptions = 2  # one away from tripping
+    loop._notifier = MagicMock()
+    loop._set_paused = MagicMock()
+    loop._on_stream_bar = MagicMock()  # succeeds
+
+    LiveTradingLoop._evaluate_signal_and_decide(loop, MagicMock())
+
+    assert loop._consecutive_bar_exceptions == 0
+    loop._set_paused.assert_not_called()

@@ -39,9 +39,15 @@ class FTMOCompliance:
         self._prev_day_close_equity = close_equity
 
     def check_daily_limit(self, equity: float) -> bool:
-        """True = OK to keep trading; False = daily-loss limit hit."""
+        """True = OK to keep trading; False = daily-loss limit hit (or within 1 cent of it).
+
+        The 1-cent buffer trips the gate slightly early so float comparison
+        noise never allows a trade when equity is at the exact FTMO floor.
+        FTMO counts equity AT the floor as a violation, so being defensive
+        here is strictly safer.
+        """
         floor = self.daily_loss_baseline * (1.0 - self.daily_loss_pct)
-        return equity > floor
+        return equity > floor + 0.01
 
     def check_overall_limit(self, equity: float) -> bool:
         """True = OK; False = overall-loss limit hit."""

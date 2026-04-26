@@ -572,6 +572,19 @@ def load_ftmo_progress(
     """Compute FTMO progress + risk-distance metrics for the dashboard panel.
 
     Pure data function — testable without Streamlit.
+
+    In addition to the standard ``fc.progress()`` fields, this function
+    enriches the result with consistency-rule tracking data so the dashboard
+    can warn when any single day's profit approaches 50% of total challenge
+    profit (FTMO consistency rule):
+
+    Extra keys returned:
+      - ``today_realized_pnl``: dollar PnL booked today (UTC).
+      - ``total_profit``: sum of all positive daily PnL buckets in history.
+      - ``largest_day_pct_of_total``: largest single-day PnL as a fraction
+        of total_profit (0.0 when total_profit <= 0).
+      - ``consistency_violation``: True when today's realized PnL exceeds
+        50% of total_profit and total_profit > 0 (warn-only).
     """
     from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
     store = FTMOStateStore(db, provider=provider)
@@ -580,7 +593,34 @@ def load_ftmo_progress(
         profit_target_pct=profit_target_pct,
         store=store,
     )
-    return fc.progress(current_equity)
+    result = fc.progress(current_equity)
+
+    # Consistency-rule enrichment.
+    try:
+        history = store.load_daily_pnl_history()
+        from datetime import timezone as _tz_mod
+        today_utc = date.today().isoformat()
+        history_dict: dict[str, float] = dict(history)
+        today_realized_pnl = history_dict.get(today_utc, 0.0)
+        positive_days = [v for v in history_dict.values() if v > 0]
+        total_profit = sum(positive_days)
+        if total_profit > 0 and history_dict:
+            largest_day = max(history_dict.values())
+            largest_day_pct_of_total = largest_day / total_profit
+        else:
+            largest_day_pct_of_total = 0.0
+        consistency_violation = fc.check_consistency(today_realized_pnl, total_profit) is False
+        result["today_realized_pnl"] = today_realized_pnl
+        result["total_profit"] = total_profit
+        result["largest_day_pct_of_total"] = largest_day_pct_of_total
+        result["consistency_violation"] = consistency_violation
+    except Exception:
+        result["today_realized_pnl"] = 0.0
+        result["total_profit"] = 0.0
+        result["largest_day_pct_of_total"] = 0.0
+        result["consistency_violation"] = False
+
+    return result
 
 
 def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:

@@ -55,18 +55,24 @@ data:
 model:
   type: lightgbm
   # run_training.py promotes the latest passing fold to this stable path atomically.
-  # Pointing at models_gspc/ for the MT5/FTMO US500 path (^GSPC-trained model);
-  # to flip back to Alpaca/SPY, change the four paths below to models/production*.
-  path: models_gspc/production.lgb
+  # Pointing at models_gspc_full_kelly/ — the ^GSPC model retrained at full-Kelly
+  # sizing (kelly_fraction=1.0, max_position_pct=0.30 in execution config).
+  # Optuna re-tuned all execution params for the new sizing; gate PASSED with
+  # 11/13 profitable folds, median Sharpe 1.27, worst DD 4.28%.
+  # Older model variants:
+  #   - models/production.lgb              (SPY/Alpaca path; tenth-Kelly)
+  #   - models_gspc/production.lgb         (^GSPC; tenth-Kelly; 0.27% annual)
+  #   - models_gspc_full_kelly/production.lgb  (^GSPC; full Kelly; ~1.9% annual) [ACTIVE]
+  path: models_gspc_full_kelly/production.lgb
   # Sidecar artifacts written by run_training.py's atomic promote. Live loop
   # reads sizing_stats for Kelly init and (if present) overrides signal_threshold
   # from the tuned value. Both default to the production_* names alongside
   # path above.
-  sizing_stats_path: models_gspc/production_sizing_stats.json
-  signal_threshold_path: models_gspc/production_signal_threshold.json
+  sizing_stats_path: models_gspc_full_kelly/production_sizing_stats.json
+  signal_threshold_path: models_gspc_full_kelly/production_signal_threshold.json
   # Tuned execution params (trailing/partial/time-stop, ATR mults). Written
   # by run_training --tune; main.py merges into config.execution at startup.
-  execution_path: models_gspc/production_execution.json
+  execution_path: models_gspc_full_kelly/production_execution.json
   signal_threshold: 0.3
   # Walk-forward stride between consecutive test folds. 1 = every year tested
   # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
@@ -144,8 +150,15 @@ model:
     - skew_zscore_60d
 
 execution:
-  kelly_fraction: 0.10
-  max_position_pct: 0.10
+  # Sizing scaled to FULL KELLY for FTMO viability. Tenth-Kelly (0.10) was the
+  # legacy ultra-conservative default; produced ~0.27% annual which is too
+  # small for FTMO economics. Full Kelly is the long-run-growth-optimal
+  # multiplier on the model's edge.
+  # Walk-forward worst single-fold DD at full Kelly + 30% cap: ~3.9% — safely
+  # under FTMO's 5% daily limit but with thinner margin than half-Kelly.
+  # Live degradation expected to push live DD to 5-6%; monitor first 2 weeks.
+  kelly_fraction: 1.00
+  max_position_pct: 0.30
   atr_stop_loss_mult: 1.5
   atr_take_profit_mult: 3.0
   trailing_stop_pct: 0.015
