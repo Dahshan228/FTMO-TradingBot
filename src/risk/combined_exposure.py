@@ -26,19 +26,21 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# The two known single-key state-provider namespaces for the MT5 account.
-# Forex is handled separately because it stores N keys (one per symbol).
-_KNOWN_PROVIDERS = ("mt5", "mt5_btc")
-
-# KV key suffix written by _persist_position in btc_runner.py and
-# analogous logic in live_loop / engine.  Pattern: "<provider>:btc_position"
-# or open_position in the positions table.  We read from the KV store's
-# JSON blob for simplicity (avoids coupling to the positions table schema).
+# Each bot persists its open position differently:
+#  - Equity bot (provider="mt5"): SQL ``positions`` table via StateManager.save_position;
+#    the ``size`` column is the fraction-of-equity sized at entry.
+#  - BTC bot   (provider="mt5_btc"): KV row "mt5_btc:btc_position", JSON with
+#    {lots, entry_price, ...}; lots*entry_price = notional because BTCUSD
+#    contract_size = 1.0.
+#  - Forex bot (provider="mt5_forex"): N KV rows "mt5_forex:position:{symbol}",
+#    JSON with {lots, entry_price, size_pct, ...}; size_pct is the authoritative
+#    exposure fraction since lots*entry_price would undercount by 100,000x
+#    (forex contract_size is 100,000 base-currency units per lot).
 _BTC_POSITION_KEY_SUFFIX = ":btc_position"
-
-# Forex bot stores one KV row per open pair under this prefix.  We scan all
-# matching keys and sum each pair's notional independently.
 _FOREX_POSITION_KEY_PREFIX = "mt5_forex:position:"
+_EQUITY_PROVIDER = "mt5"
+_BTC_PROVIDER = "mt5_btc"
+_FOREX_PROVIDER = "mt5_forex"
 
 
 def compute_combined_exposure_pct(
@@ -73,43 +75,78 @@ def compute_combined_exposure_pct(
 
     combined = this_size_pct
 
-    # Check the BTC bot's persisted position.
-    for provider in _KNOWN_PROVIDERS:
-        if provider == this_provider:
-            # Skip our own provider — we're computing what the *other* bots hold.
-            continue
-        try:
-            raw = db.get_state(f"{provider}{_BTC_POSITION_KEY_SUFFIX}")
-            if not raw:
-                continue
-            data = json.loads(raw)
-            lots = float(data.get("lots", 0.0))
-            entry_price = float(data.get("entry_price", 0.0))
-            if lots > 0 and entry_price > 0:
-                notional = lots * entry_price
-                other_pct = notional / equity
-                combined += other_pct
-                logger.debug(
-                    "combined_exposure: provider=%s lots=%.4f entry=%.2f "
-                    "notional=%.2f pct=%.4f",
-                    provider, lots, entry_price, notional, other_pct,
-                )
-        except Exception as exc:
-            logger.warning(
-                "combined_exposure: could not read position for provider=%s: %s",
-                provider, exc,
-            )
+    # Equity bot (provider="mt5") stores its position in the SQL ``positions``
+    # table, NOT a KV row.  Read it separately when the caller is not the
+    # equity bot itself.
+    if this_provider != _EQUITY_PROVIDER:
+        combined += _read_equity_exposure_pct(db)
 
-    # Forex positions are stored per-symbol; sum them all.  Always included —
-    # the proposed forex entry is not yet persisted, so the open-pairs scan
-    # never double-counts the size_pct passed in by the caller.
+    # BTC bot (provider="mt5_btc") stores in a single KV row.
+    if this_provider != _BTC_PROVIDER:
+        combined += _read_btc_exposure_pct(db, equity)
+
+    # Forex (provider="mt5_forex") stores N rows under a prefix.  Always
+    # included because the proposed forex entry is not yet persisted, so
+    # scanning all open pairs never double-counts ``this_size_pct``.
     combined += _read_forex_exposure_pct(db, equity)
 
     return combined
 
 
+def _read_equity_exposure_pct(db) -> float:
+    """Return the equity bot's open-position exposure as a fraction of equity.
+
+    Reads the SQL ``positions`` table (provider='mt5').  ``size`` column is
+    fraction-of-equity sized at entry — exactly what we want for the cap
+    check.  Returns 0.0 when the equity bot is flat or the positions table
+    is missing (legacy DBs).
+    """
+    try:
+        cur = db.conn.execute(
+            "SELECT size FROM positions WHERE provider = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (_EQUITY_PROVIDER,),
+        )
+        row = cur.fetchone()
+    except Exception as exc:
+        logger.warning("combined_exposure: equity positions read failed: %s", exc)
+        return 0.0
+    if row is None:
+        return 0.0
+    size = float(row[0]) if row[0] is not None else 0.0
+    return max(0.0, size)
+
+
+def _read_btc_exposure_pct(db, equity: float) -> float:
+    """Return the BTC bot's open-position exposure as a fraction of equity.
+
+    BTCUSD contract_size = 1.0, so lots * entry_price gives correct notional.
+    """
+    try:
+        raw = db.get_state(f"{_BTC_PROVIDER}{_BTC_POSITION_KEY_SUFFIX}")
+        if not raw:
+            return 0.0
+        data = json.loads(raw)
+        lots = float(data.get("lots", 0.0))
+        entry_price = float(data.get("entry_price", 0.0))
+        if lots <= 0 or entry_price <= 0:
+            return 0.0
+        notional = lots * entry_price
+        return notional / equity
+    except Exception as exc:
+        logger.warning("combined_exposure: BTC position read failed: %s", exc)
+        return 0.0
+
+
 def _read_forex_exposure_pct(db, equity: float) -> float:
-    """Sum notional of all open forex positions as a fraction of equity.
+    """Sum exposure (fraction of equity) across all open forex positions.
+
+    Forex contract_size is 100,000 base-currency units per lot, so the
+    naive ``lots * entry_price`` formula undercounts notional by 100,000x.
+    The forex runner stores ``size_pct`` directly in the position dict —
+    that's the authoritative exposure fraction at entry time.  Falls back
+    to the (incorrect) lots*price formula only for legacy positions written
+    before ``size_pct`` was added.
 
     Returns 0.0 if no positions are open or the database is missing the
     list_state_keys helper (older Database instances in legacy tests).
@@ -128,16 +165,31 @@ def _read_forex_exposure_pct(db, equity: float) -> float:
             continue
         try:
             data = json.loads(raw)
+            # Authoritative path: size_pct stored at entry.
+            size_pct_raw = data.get("size_pct")
+            if size_pct_raw is not None:
+                pair_pct = float(size_pct_raw)
+                if pair_pct > 0:
+                    total += pair_pct
+                    logger.debug(
+                        "combined_exposure: forex key=%s size_pct=%.4f",
+                        key, pair_pct,
+                    )
+                continue
+            # Legacy fallback (pre-size_pct positions): lots*entry_price/equity.
+            # Note this WILL undercount forex exposure by ~100,000x.  Logged
+            # at WARNING level so the gap is visible.
             lots = float(data.get("lots", 0.0))
             entry_price = float(data.get("entry_price", 0.0))
             if lots > 0 and entry_price > 0:
                 notional = lots * entry_price
                 pair_pct = notional / equity
                 total += pair_pct
-                logger.debug(
-                    "combined_exposure: forex key=%s lots=%.4f entry=%.5f "
-                    "notional=%.2f pct=%.4f",
-                    key, lots, entry_price, notional, pair_pct,
+                logger.warning(
+                    "combined_exposure: forex %s missing size_pct field — "
+                    "falling back to lots*price (under-counts forex notional). "
+                    "lots=%.4f entry=%.5f legacy_pct=%.6f",
+                    key, lots, entry_price, pair_pct,
                 )
         except Exception as exc:
             logger.warning(

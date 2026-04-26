@@ -17,6 +17,19 @@ def _make_db(tmp_path, state_entries: dict | None = None):
     return db
 
 
+def _seed_equity_position(db, size_pct: float, entry_price: float = 5500.0):
+    """Insert a row in the SQL ``positions`` table for the equity bot —
+    matches what StateManager.save_position(provider='mt5') would write."""
+    db.conn.execute(
+        "INSERT INTO positions (provider, side, entry_price, entry_bar, "
+        "entry_time, size, qty, sl_price, tp_price, atr) VALUES "
+        "('mt5','long',?,0,'2026-04-25T10:00:00+00:00',?,?,?,?,?)",
+        (entry_price, size_pct, size_pct * 100_000 / entry_price,
+         entry_price * 0.98, entry_price * 1.04, 50.0),
+    )
+    db.conn.commit()
+
+
 # ---------------------------------------------------------------------------
 # compute_combined_exposure_pct
 # ---------------------------------------------------------------------------
@@ -33,17 +46,15 @@ def test_returns_own_size_when_no_other_positions(tmp_path):
 
 
 def test_includes_other_bots_position(tmp_path):
-    """Reads the other provider's KV entry and adds its notional fraction."""
+    """Reads the equity bot's SQL positions row and adds its size fraction."""
     from src.risk.combined_exposure import compute_combined_exposure_pct
 
-    # Equity bot position: 10 lots at price 5000 = $50k = 50% of $100k equity.
-    db = _make_db(tmp_path, {
-        "mt5:btc_position": json.dumps({"entry_price": 5000.0, "lots": 10.0}),
-    })
+    db = _make_db(tmp_path)
+    _seed_equity_position(db, size_pct=0.50)  # equity bot at 50%
     combined = compute_combined_exposure_pct(db, equity=100_000.0,
                                              this_provider="mt5_btc",
                                              this_size_pct=0.10)
-    # 0.10 + (10 * 5000 / 100_000) = 0.10 + 0.50 = 0.60
+    # 0.10 (proposed BTC) + 0.50 (equity bot) = 0.60
     assert combined == pytest.approx(0.60)
 
 
@@ -102,11 +113,9 @@ def test_check_allows_when_under_cap(tmp_path):
 def test_check_blocks_when_over_cap(tmp_path):
     """allowed=False when combined exceeds cap."""
     from src.risk.combined_exposure import check_combined_exposure
-    # Other bot holds 35% → combined 0.10 + 0.35 = 0.45 > 0.40
-    db = _make_db(tmp_path, {
-        "mt5:btc_position": json.dumps({"entry_price": 5000.0, "lots": 7.0}),
-    })
-    # 7 * 5000 / 100_000 = 0.35
+    db = _make_db(tmp_path)
+    _seed_equity_position(db, size_pct=0.35)  # equity at 35%
+    # BTC proposes 10%; combined 35 + 10 = 45 > 40 cap.
     allowed, combined = check_combined_exposure(
         db=db, equity=100_000.0, this_provider="mt5_btc",
         this_size_pct=0.10, cap_pct=0.40,
@@ -118,11 +127,9 @@ def test_check_blocks_when_over_cap(tmp_path):
 def test_check_allows_exactly_at_cap(tmp_path):
     """allowed=True when combined equals the cap exactly."""
     from src.risk.combined_exposure import check_combined_exposure
-    # Other bot holds 30% → combined 0.10 + 0.30 = 0.40 (at cap, allowed)
-    db = _make_db(tmp_path, {
-        "mt5:btc_position": json.dumps({"entry_price": 5000.0, "lots": 6.0}),
-    })
-    # 6 * 5000 / 100_000 = 0.30
+    db = _make_db(tmp_path)
+    _seed_equity_position(db, size_pct=0.30)  # equity at 30%
+    # BTC proposes 10%; combined 30 + 10 = 40 at cap.
     allowed, combined = check_combined_exposure(
         db=db, equity=100_000.0, this_provider="mt5_btc",
         this_size_pct=0.10, cap_pct=0.40,

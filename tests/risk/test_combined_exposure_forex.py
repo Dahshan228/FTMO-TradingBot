@@ -153,3 +153,185 @@ def test_database_list_state_keys_empty_when_no_match(tmp_path):
     db.create_tables()
     db.set_state("mt5:btc_position", "v1")
     assert db.list_state_keys("mt5_forex:position:") == []
+
+
+# ---------------------------------------------------------------------------
+# Real-world bug fixes from the final pre-launch audit (2026-04-26)
+# ---------------------------------------------------------------------------
+
+
+class TestEquityBotExposureVisible:
+    """Pre-fix bug: combined_exposure read equity bot's position from a KV
+    key that the equity bot never writes to (it uses the SQL positions table).
+    Result: combined cap couldn't block when equity bot was at max sizing."""
+
+    def test_btc_sees_equity_bot_position_via_sql_table(self, tmp_path):
+        """When BTC bot checks combined exposure, it must see the equity bot's
+        open position from the positions SQL table (where equity actually saves)."""
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        # Simulate equity bot at 25% sized position via the actual SQL table.
+        db.conn.execute(
+            "INSERT INTO positions (provider, side, entry_price, entry_bar, "
+            "entry_time, size, qty, sl_price, tp_price, atr) VALUES "
+            "('mt5','long',5500.0,0,'2026-04-25T10:00:00+00:00',0.25,4.5,5400,5700,50)"
+        )
+        db.conn.commit()
+
+        # BTC bot proposes a new 12% entry. Combined should be 25% + 12% = 37%.
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5_btc", this_size_pct=0.12,
+        )
+        assert combined == pytest.approx(0.37)
+
+    def test_forex_sees_equity_bot_position(self, tmp_path):
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        db.conn.execute(
+            "INSERT INTO positions (provider, side, entry_price, entry_bar, "
+            "entry_time, size, qty, sl_price, tp_price, atr) VALUES "
+            "('mt5','long',5500.0,0,'2026-04-25T10:00:00+00:00',0.30,5.4,5400,5700,50)"
+        )
+        db.conn.commit()
+
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5_forex", this_size_pct=0.05,
+        )
+        # 0.30 (equity SQL) + 0 (no BTC) + 0.05 (proposed forex) = 0.35
+        assert combined == pytest.approx(0.35)
+
+    def test_equity_does_not_double_count_own_position(self, tmp_path):
+        """If equity bot is the caller, its own position must NOT be added back."""
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        db.conn.execute(
+            "INSERT INTO positions (provider, side, entry_price, entry_bar, "
+            "entry_time, size, qty, sl_price, tp_price, atr) VALUES "
+            "('mt5','long',5500.0,0,'2026-04-25T10:00:00+00:00',0.30,5.4,5400,5700,50)"
+        )
+        db.conn.commit()
+
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5", this_size_pct=0.10,
+        )
+        # Only this_size_pct=0.10; own position (0.30) is excluded.
+        assert combined == pytest.approx(0.10)
+
+
+class TestForexNotionalUsesSizePct:
+    """Pre-fix bug: forex contract_size = 100,000 made lots*entry_price
+    undercount notional by 100,000x. Now the runner stores size_pct directly
+    and combined_exposure uses it."""
+
+    def test_forex_size_pct_used_when_present(self, tmp_path):
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        # Realistic forex position from forex_runner._enter_long: 5% size.
+        # lots = (5000 / (1.10 * 100000)) ~= 0.0455.
+        db.set_state(
+            "mt5_forex:position:EURUSD.sim",
+            json.dumps({
+                "lots": 0.0455, "entry_price": 1.10, "size_pct": 0.05,
+            }),
+        )
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5", this_size_pct=0.0,
+        )
+        # Should see 0.05 (the size_pct), NOT 0.0455 * 1.10 / 100000 = 5e-7.
+        assert combined == pytest.approx(0.05)
+
+    def test_three_forex_pairs_at_5pct_total_15pct(self, tmp_path):
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        for sym, price in [("EURUSD.sim", 1.10), ("GBPJPY.sim", 180.0), ("USDJPY.sim", 110.0)]:
+            db.set_state(
+                f"mt5_forex:position:{sym}",
+                json.dumps({"lots": 0.05, "entry_price": price, "size_pct": 0.05}),
+            )
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5", this_size_pct=0.0,
+        )
+        assert combined == pytest.approx(0.15)
+
+    def test_forex_legacy_position_falls_back(self, tmp_path):
+        """A position written before size_pct was added still parses (just
+        with the old undercount behavior — flagged in the warning log)."""
+        from src.data.database import Database
+        from src.risk.combined_exposure import compute_combined_exposure_pct
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+        # Legacy: no size_pct field.
+        db.set_state(
+            "mt5_forex:position:EURUSD.sim",
+            json.dumps({"lots": 0.0455, "entry_price": 1.10}),
+        )
+        combined = compute_combined_exposure_pct(
+            db, equity=100_000, this_provider="mt5", this_size_pct=0.0,
+        )
+        # Falls back to lots*price formula (incorrect but doesn't crash).
+        assert combined > 0.0
+
+
+class TestRealisticAllThreeBotsCap:
+    """End-to-end: all 3 bots open at production sizing — combined cap math
+    should be ~57%, well under 60% cap."""
+
+    def test_full_stack_at_realistic_sizing(self, tmp_path):
+        from src.data.database import Database
+        from src.risk.combined_exposure import check_combined_exposure
+
+        db = Database(str(tmp_path / "exp.db"))
+        db.create_tables()
+
+        # Equity bot at full Kelly 30%.
+        db.conn.execute(
+            "INSERT INTO positions (provider, side, entry_price, entry_bar, "
+            "entry_time, size, qty, sl_price, tp_price, atr) VALUES "
+            "('mt5','long',5500.0,0,'2026-04-25T10:00:00+00:00',0.30,5.4,5400,5700,50)"
+        )
+        db.conn.commit()
+        # BTC at 12% — lots*price = notional because BTC contract_size=1.
+        db.set_state(
+            "mt5_btc:btc_position",
+            json.dumps({"lots": 0.24, "entry_price": 50_000.0}),
+        )
+        # 3 forex pairs at 5% each.
+        for sym in ("GBPJPY.sim", "USDJPY.sim", "GBPUSD.sim"):
+            db.set_state(
+                f"mt5_forex:position:{sym}",
+                json.dumps({"lots": 0.05, "entry_price": 1.10, "size_pct": 0.05}),
+            )
+
+        # Any of the 3 bots running a check should see ~57% combined.
+        # Use mt5_forex caller (proposing 0% — just querying).
+        allowed, combined = check_combined_exposure(
+            db=db, equity=100_000, this_provider="mt5_forex",
+            this_size_pct=0.0, cap_pct=0.60,
+        )
+        # 0.30 (equity) + 0.12 (btc) + 0.15 (3 forex) = 0.57
+        assert combined == pytest.approx(0.57)
+        assert allowed is True
+
+        # If a 4th forex pair tried to enter: 57% + 5% = 62% > 60% cap.
+        allowed, combined = check_combined_exposure(
+            db=db, equity=100_000, this_provider="mt5_forex",
+            this_size_pct=0.05, cap_pct=0.60,
+        )
+        assert allowed is False
+        assert combined == pytest.approx(0.62)

@@ -435,6 +435,10 @@ class ForexTrendRunner:
                 "entry_atr_price": atr_price,
                 "atr_stop_mult": atr_stop_mult,
                 "lots": lots,
+                # ``size_pct`` is the authoritative exposure fraction for the
+                # cross-bot combined-exposure cap check.  Forex contract_size
+                # (100,000) makes lots*entry_price unreliable as a proxy.
+                "size_pct": size_pct,
                 "broker_ref": order.id,
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,

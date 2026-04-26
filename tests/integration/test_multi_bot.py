@@ -194,66 +194,91 @@ def test_concurrent_state_writes_no_corruption(tmp_path):
 
 
 def test_combined_exposure_blocks_btc_entry_when_equity_bot_full(tmp_path):
-    """If equity bot holds a large position, BTC entry is blocked by combined cap."""
-    import json
+    """If equity bot holds a large position, BTC entry is blocked by combined cap.
+
+    Equity bot persists its position to the SQL ``positions`` table via
+    StateManager.save_position (NOT a KV row).  combined_exposure must read
+    from that table, not assume a KV pattern.  This test exercises the
+    actual production storage path.
+    """
+    from src.broker.state import StateManager
     from src.data.database import Database
+    from src.execution.engine import Position
+    from src.execution.stops import StopState
+    from datetime import datetime, timezone
 
     db_path = str(tmp_path / "exp.db")
     db = Database(db_path)
     db.create_tables()
 
-    # Simulate equity bot holding 35% of equity (notional = 0.35 * 100k = 35k).
-    # Price 5500 * contract_size 1.0 * lots.  lots = 35000/5500 ~= 6.36.
-    equity = 100_000.0
-    eq_lots = 6.36
-    eq_entry = 5500.0
-    db.set_state(
-        "mt5:btc_position",
-        json.dumps({
-            "entry_price": eq_entry,
-            "lots": eq_lots,
-        }),
+    # Use the REAL production save path: StateManager(provider="mt5").save_position.
+    eq_state = StateManager(db, provider="mt5")
+    pos = Position(
+        side="long",
+        entry_price=5500.0,
+        entry_bar=0,
+        entry_time=datetime.now(timezone.utc),
+        size=0.35,         # equity bot holds 35% of equity
+        qty=6.36,
+        stop_state=StopState(
+            side="long", entry_price=5500.0, entry_bar=0,
+            stop_loss_price=5400.0, take_profit_price=5700.0,
+            trailing_stop_pct=0.015, trailing_active=False,
+            trailing_stop_price=0.0, highest_price=5500.0, lowest_price=5500.0,
+            partial_profit_pct=0.5, partial_profit_threshold=0.04,
+            partial_taken=False, time_stop_bars=104, atr=50.0,
+        ),
+        broker_ref="ticket123",
     )
+    eq_state.save_position(pos)
 
     # BTC bot wants to enter 10%.
     from src.risk.combined_exposure import check_combined_exposure
     allowed, combined = check_combined_exposure(
-        db=db,
-        equity=equity,
-        this_provider="mt5_btc",
-        this_size_pct=0.10,
-        cap_pct=0.40,
+        db=db, equity=100_000.0, this_provider="mt5_btc",
+        this_size_pct=0.10, cap_pct=0.40,
     )
 
-    # combined = 0.10 + (6.36 * 5500 / 100_000) = 0.10 + 0.3498 ≈ 0.45 > 0.40
-    assert not allowed, f"Expected blocked but allowed=True combined={combined:.4f}"
-    assert combined > 0.40
+    # combined = 0.10 (proposed BTC) + 0.35 (equity bot) = 0.45 > 0.40 cap
+    assert not allowed, f"Expected blocked, got allowed=True combined={combined:.4f}"
+    assert combined == pytest.approx(0.45)
 
 
 def test_combined_exposure_allows_entry_when_under_cap(tmp_path):
     """When other bot's position is small, entry is allowed."""
-    import json
+    from src.broker.state import StateManager
     from src.data.database import Database
+    from src.execution.engine import Position
+    from src.execution.stops import StopState
     from src.risk.combined_exposure import check_combined_exposure
+    from datetime import datetime, timezone
 
     db_path = str(tmp_path / "exp2.db")
     db = Database(db_path)
     db.create_tables()
 
-    # Equity bot holds only 5% (tiny position).
-    equity = 100_000.0
-    db.set_state(
-        "mt5:btc_position",
-        json.dumps({"entry_price": 5500.0, "lots": 0.91}),  # ~5%
+    eq_state = StateManager(db, provider="mt5")
+    pos = Position(
+        side="long", entry_price=5500.0, entry_bar=0,
+        entry_time=datetime.now(timezone.utc),
+        size=0.05,         # tiny position
+        qty=0.91,
+        stop_state=StopState(
+            side="long", entry_price=5500.0, entry_bar=0,
+            stop_loss_price=5400.0, take_profit_price=5700.0,
+            trailing_stop_pct=0.015, trailing_active=False,
+            trailing_stop_price=0.0, highest_price=5500.0, lowest_price=5500.0,
+            partial_profit_pct=0.5, partial_profit_threshold=0.04,
+            partial_taken=False, time_stop_bars=104, atr=50.0,
+        ),
+        broker_ref="t",
     )
+    eq_state.save_position(pos)
 
     allowed, combined = check_combined_exposure(
-        db=db,
-        equity=equity,
-        this_provider="mt5_btc",
-        this_size_pct=0.10,
-        cap_pct=0.40,
+        db=db, equity=100_000.0, this_provider="mt5_btc",
+        this_size_pct=0.10, cap_pct=0.40,
     )
 
     assert allowed, f"Expected allowed but allowed=False combined={combined:.4f}"
-    assert combined <= 0.40
+    assert combined == pytest.approx(0.15)  # 0.05 (equity) + 0.10 (proposed BTC)
