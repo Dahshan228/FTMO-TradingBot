@@ -95,13 +95,18 @@ models_*/
 # Live runtime artifacts — regenerable from training/baseline scripts.
 config/signal_baseline.json
 
-# Logs — runtime tail; trading.log explicitly because it's at repo root.
+# Logs — runtime tail; trading.log + btc_trading.log explicitly because
+# they live at repo root. Per-bot logs follow the pattern <name>_trading.log
+# (e.g. btc_trading.log from src/broker/btc_main.py).
 logs/*.log
 logs/*.txt
 logs/jobs/
 logs/sentinels/
 !logs/.gitkeep
 trading.log
+*_trading.log
+# Live MT5 smoke test log (operator-driven, transient)
+mt5_smoke.log
 # Training run logs at repo root (e.g., training_gspc.log from
 # `python -m src.model.run_training | tee training_<symbol>.log`).
 training*.log
@@ -143,6 +148,8 @@ state/*.json
 
 # Optuna
 optuna_studies/
+# CatBoost auto-generated training metadata (regenerable per training run)
+catboost_info/
 *.db
 !data/.gitkeep
 /.claude

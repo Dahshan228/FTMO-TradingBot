@@ -26,6 +26,17 @@ broker:
     reconcile_qty_tolerance: 0
     reconcile_price_tolerance_bps: 25.0
 
+  btc:
+    symbol: BTCUSD.sim             # FTMO Demo crypto symbol; funded accounts use BTCUSD
+    timeframe: D1                  # daily bars for MA computation
+    position_size_pct: 0.10        # 10% of equity per trade (FTMO-safe per backtest)
+    atr_stop_mult: 3.0             # close if price drops 3x daily ATR from entry
+    fast_ma_window: 50
+    slow_ma_window: 200
+    signal_check_hour_utc: 0       # check fresh signal once per day at 00:05 UTC
+    signal_check_minute_utc: 5
+    monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
+
 data:
   # Tickers to fetch historical data for
   tickers:
