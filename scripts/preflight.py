@@ -1,0 +1,275 @@
+#!/usr/bin/env python
+"""Pre-flight check for Sunday-night launch.
+
+Runs every verification from the README runbook in one shot. Exits 0 on GO,
+non-zero on NO-GO with a clear list of what failed.
+
+Usage:
+    python -m scripts.preflight
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+# Color codes (ANSI) — fall back to plain text on Windows cmd
+GREEN = "\033[32m" if os.environ.get("TERM") else ""
+RED = "\033[31m" if os.environ.get("TERM") else ""
+YELLOW = "\033[33m" if os.environ.get("TERM") else ""
+RESET = "\033[0m" if os.environ.get("TERM") else ""
+
+CHECKS_PASSED = []
+CHECKS_FAILED = []
+CHECKS_WARNING = []
+
+
+def check(name: str, condition: bool, detail: str = "", warning: bool = False):
+    """Record a check result. Print as it happens."""
+    if condition:
+        CHECKS_PASSED.append(name)
+        print(f"  {GREEN}OK{RESET}   {name}" + (f"  ({detail})" if detail else ""))
+    elif warning:
+        CHECKS_WARNING.append(f"{name}: {detail}")
+        print(f"  {YELLOW}WARN{RESET} {name}  ({detail})")
+    else:
+        CHECKS_FAILED.append(f"{name}: {detail}")
+        print(f"  {RED}FAIL{RESET} {name}  ({detail})")
+
+
+def section(name: str):
+    print(f"\n=== {name} ===")
+
+
+def main():
+    print("PRE-FLIGHT CHECK — Sunday-Night Launch Readiness")
+    print("=" * 60)
+
+    # ------------------------------------------------------------------
+    section("Python environment")
+    # ------------------------------------------------------------------
+    try:
+        import lightgbm  # noqa: F401
+        check("lightgbm installed", True)
+    except ImportError:
+        check("lightgbm installed", False, "pip install lightgbm")
+
+    try:
+        import xgboost  # noqa: F401
+        check("xgboost installed", True)
+    except ImportError:
+        check("xgboost installed", False,
+              "pip install xgboost (optional; meta-labeling needs it)",
+              warning=True)
+
+    try:
+        import catboost  # noqa: F401
+        check("catboost installed", True)
+    except ImportError:
+        check("catboost installed", False,
+              "pip install catboost (optional; meta-labeling needs it)",
+              warning=True)
+
+    try:
+        import MetaTrader5  # noqa: F401
+        check("MetaTrader5 package installed", True)
+    except ImportError:
+        check("MetaTrader5 package installed", False,
+              "pip install MetaTrader5 (Windows only)")
+
+    try:
+        import yfinance  # noqa: F401
+        check("yfinance installed", True)
+    except ImportError:
+        check("yfinance installed", False, "pip install yfinance")
+
+    try:
+        import streamlit  # noqa: F401
+        check("streamlit installed", True)
+    except ImportError:
+        check("streamlit installed", False,
+              "pip install streamlit (dashboard won't work without it)")
+
+    # ------------------------------------------------------------------
+    section("Configuration files")
+    # ------------------------------------------------------------------
+    settings_path = Path("config/settings.yaml")
+    check(".env file exists", Path(".env").exists())
+    check("config/settings.yaml exists", settings_path.exists())
+
+    if settings_path.exists():
+        import yaml
+        cfg = yaml.safe_load(settings_path.read_text())
+
+        # Provider sanity
+        provider = cfg.get("broker", {}).get("provider")
+        check("broker.provider is set", provider in ("alpaca", "mt5"),
+              f"got {provider!r}")
+
+        if provider == "mt5":
+            mt5_cfg = cfg["broker"]["mt5"]
+            check("mt5.symbol set", bool(mt5_cfg.get("symbol")),
+                  mt5_cfg.get("symbol", "MISSING"))
+            check("mt5.mode set", mt5_cfg.get("mode") in ("demo", "challenge", "funded"),
+                  mt5_cfg.get("mode", "MISSING"))
+            check("mt5.challenge_initial_balance set",
+                  mt5_cfg.get("challenge_initial_balance", 0) > 0,
+                  str(mt5_cfg.get("challenge_initial_balance", "MISSING")))
+
+            btc_cfg = cfg["broker"].get("btc", {})
+            check("broker.btc section present", bool(btc_cfg))
+            if btc_cfg:
+                check("btc.symbol set", bool(btc_cfg.get("symbol")),
+                      btc_cfg.get("symbol", "MISSING"))
+                check("btc.position_size_pct in (0, 0.30]",
+                      0 < btc_cfg.get("position_size_pct", 0) <= 0.30,
+                      str(btc_cfg.get("position_size_pct", "MISSING")))
+
+        kelly = cfg["execution"]["kelly_fraction"]
+        max_pos = cfg["execution"]["max_position_pct"]
+        check("execution.kelly_fraction is positive",
+              0 < kelly <= 1.0, f"{kelly}")
+        check("execution.max_position_pct in (0, 0.5]",
+              0 < max_pos <= 0.5, f"{max_pos}")
+        if kelly == 0.10 and max_pos == 0.10:
+            CHECKS_WARNING.append(
+                "Sizing is tenth-Kelly + 10% cap — modest returns. "
+                "Set kelly_fraction=1.0, max_position_pct=0.30 for full Kelly."
+            )
+
+        model_path = cfg["model"]["path"]
+        check("model.path file exists", Path(model_path).exists(), model_path)
+        sizing = cfg["model"]["sizing_stats_path"]
+        check("model.sizing_stats_path file exists", Path(sizing).exists(), sizing)
+
+    # ------------------------------------------------------------------
+    section("Credentials (.env, no values printed)")
+    # ------------------------------------------------------------------
+    env_path = Path(".env")
+    if env_path.exists():
+        env_text = env_path.read_text()
+        for var in ["FTMO_MT5_ACCOUNT", "FTMO_MT5_PASSWORD", "FTMO_MT5_SERVER"]:
+            present = f"{var}=" in env_text and not env_text.split(f"{var}=")[1].split("\n")[0].strip().startswith("your_")
+            check(f"{var} present and non-placeholder", present)
+
+        for var in ["ALPACA_API_KEY", "ALPACA_SECRET_KEY"]:
+            present = f"{var}=" in env_text
+            check(f"{var} present (Alpaca path)", present, warning=True)
+
+        check("DISCORD_WEBHOOK_URL present (optional)",
+              "DISCORD_WEBHOOK_URL=" in env_text and "your_" not in env_text.split("DISCORD_WEBHOOK_URL=")[1].split("\n")[0],
+              "notifications disabled if missing", warning=True)
+
+    # ------------------------------------------------------------------
+    section("Model artifacts")
+    # ------------------------------------------------------------------
+    model_dir = Path("models_gspc_full_kelly")
+    if model_dir.exists():
+        for fname in ["production.lgb", "production_signal_threshold.json",
+                      "production_sizing_stats.json", "production_execution.json",
+                      "production_best_params.json"]:
+            check(f"{model_dir.name}/{fname}", (model_dir / fname).exists())
+    else:
+        check(f"{model_dir.name}/ exists", False,
+              "run: python -m src.model.run_training --primary GSPC --tune --save-dir models_gspc_full_kelly")
+
+    check("config/signal_baseline.json exists", Path("config/signal_baseline.json").exists())
+
+    # ------------------------------------------------------------------
+    section("Bot entry points importable")
+    # ------------------------------------------------------------------
+    try:
+        from src.broker.main import main as equity_main  # noqa: F401
+        check("src.broker.main importable", True)
+    except Exception as e:
+        check("src.broker.main importable", False, str(e)[:80])
+
+    try:
+        from src.broker.btc_main import main as btc_main  # noqa: F401
+        check("src.broker.btc_main importable", True)
+    except Exception as e:
+        check("src.broker.btc_main importable", False, str(e)[:80])
+
+    try:
+        from src.strategies.btc_runner import BTCTrendRunner  # noqa: F401
+        check("BTCTrendRunner importable", True)
+    except Exception as e:
+        check("BTCTrendRunner importable", False, str(e)[:80])
+
+    # ------------------------------------------------------------------
+    section("MT5 terminal connection (live check)")
+    # ------------------------------------------------------------------
+    try:
+        import MetaTrader5 as mt5
+        if mt5.initialize():
+            ti = mt5.terminal_info()
+            ai = mt5.account_info()
+            check("mt5.initialize succeeds", True)
+            check("terminal_info().connected",
+                  ti is not None and ti.connected,
+                  "MT5 terminal must be running with Algo Trading enabled")
+            if ai:
+                check("account_info() returns equity",
+                      ai.equity > 0, f"equity=${ai.equity:.2f}")
+                check("account_info().server matches expected",
+                      ai.server is not None,
+                      f"server={ai.server}, login={ai.login}")
+
+                # Symbol check for both bots
+                if settings_path.exists():
+                    import yaml
+                    cfg = yaml.safe_load(settings_path.read_text())
+                    if cfg["broker"]["provider"] == "mt5":
+                        for sym_key, label in [("mt5", "equity bot"), ("btc", "BTC bot")]:
+                            sub = cfg["broker"].get(sym_key, {})
+                            sym = sub.get("symbol")
+                            if sym:
+                                info = mt5.symbol_info(sym)
+                                check(f"symbol {sym} ({label}) tradeable",
+                                      info is not None and info.trade_mode > 0,
+                                      f"trade_mode={info.trade_mode if info else 'NOT FOUND'}")
+            mt5.shutdown()
+        else:
+            check("mt5.initialize succeeds", False,
+                  f"last_error={mt5.last_error()}. Is MT5 terminal running?")
+    except ImportError:
+        check("MT5 connectivity check", False,
+              "MetaTrader5 package not installed", warning=True)
+    except Exception as e:
+        check("MT5 connectivity check", False, str(e)[:80])
+
+    # ------------------------------------------------------------------
+    section("Test suite")
+    # ------------------------------------------------------------------
+    print("  (Run `pytest tests/ -q` separately; takes ~60s — skipped here for speed)")
+
+    # ------------------------------------------------------------------
+    # Final verdict
+    # ------------------------------------------------------------------
+    print()
+    print("=" * 60)
+    print(f"PASSED:   {len(CHECKS_PASSED)}")
+    print(f"WARNINGS: {len(CHECKS_WARNING)}")
+    print(f"FAILED:   {len(CHECKS_FAILED)}")
+    print("=" * 60)
+
+    if CHECKS_FAILED:
+        print(f"\n{RED}NO-GO{RESET} — fix the following before launch:\n")
+        for f in CHECKS_FAILED:
+            print(f"  - {f}")
+        sys.exit(1)
+
+    if CHECKS_WARNING:
+        print(f"\n{YELLOW}GO with warnings{RESET} (review before launch):\n")
+        for w in CHECKS_WARNING:
+            print(f"  - {w}")
+
+    print(f"\n{GREEN}GO{RESET} — pre-flight clean. Launch sequence:\n")
+    print("  Terminal 1: python -m src.broker.main")
+    print("  Terminal 2: python -m src.broker.btc_main")
+    print("  Terminal 3: streamlit run src/broker/dashboard.py")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

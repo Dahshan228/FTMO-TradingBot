@@ -100,3 +100,19 @@ def test_insert_trade(tmp_db):
     assert len(trades) == 1
     assert trades.iloc[0]["pnl"] == 47.0
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-3: busy_timeout
+# ---------------------------------------------------------------------------
+
+
+def test_database_busy_timeout_set_to_5000(tmp_db):
+    """PRAGMA busy_timeout must be 5000 ms so concurrent writes block rather than fail."""
+    from src.data.database import Database
+
+    db = Database(tmp_db)
+    row = db.conn.execute("PRAGMA busy_timeout").fetchone()
+    assert row is not None, "PRAGMA busy_timeout returned no rows"
+    assert int(row[0]) == 5000, f"Expected 5000 ms busy_timeout, got {row[0]}"
+    db.close()

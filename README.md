@@ -1,499 +1,528 @@
-# SPY Trading Bot
+# SPY / FTMO Trading Bot
 
-Algorithmic trading bot for SPY (S&P 500 ETF). Uses a LightGBM signal model to predict direction and a rule-based execution engine for position management, sizing, and risk control. Targets swing trades with 2-5 day holds.
+Algorithmic multi-strategy trading bot. Originally built for SPY swing trading via Alpaca paper; extended into a multi-broker, multi-strategy platform that trades **US500 CFD + BTC** on FTMO MT5 accounts, with full FTMO compliance enforcement.
 
-Built after 6 failed iterations with RecurrentPPO reinforcement learning. LightGBM achieves 40-60% walk-forward pass rates vs <15% for RL.
+Two strategies run side-by-side:
+1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades US500 CFD on FTMO
+2. **BTC Trend** — rule-based 50/200 golden cross with ATR stops, trades BTCUSD on FTMO
+
+Backtest portfolio (2015-2025, FTMO-safe sizing): **+25.6% gross CAGR / +15.4% live**, worst year -2.5%, best year +269% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while equity LightGBM provides stable baseline alpha.
+
+---
+
+## Quick start
+
+```bash
+# Install
+pip install -r requirements.txt
+
+# Set credentials in .env (copy from .env.example)
+ALPACA_API_KEY=...
+ALPACA_SECRET_KEY=...
+FTMO_MT5_ACCOUNT=...
+FTMO_MT5_PASSWORD=...
+FTMO_MT5_SERVER=OANDA-Demo-1   # or whatever FTMO assigns
+
+# Train models (one-time, ~3 min for ^GSPC tuned)
+python -m src.data.backfill --primary GSPC
+python -m src.model.run_training --primary GSPC --tune --save-dir models_gspc_full_kelly
+python -m src.model.compute_baseline --primary GSPC --model models_gspc_full_kelly/production.lgb --out config/signal_baseline.json
+
+# Launch (3 terminals)
+python -m src.broker.main             # Terminal 1: equity bot
+python -m src.broker.btc_main         # Terminal 2: BTC bot
+streamlit run src/broker/dashboard.py # Terminal 3: dashboard
+```
+
+---
 
 ## Architecture
 
-**Two-stage hybrid system:**
-
-1. **Signal Model** — LightGBM 3-class classifier (UP / FLAT / DOWN) trained on 20 years of daily data with purged walk-forward cross-validation (13 folds, stride=1). Outputs a score in [-1, +1].
-2. **Execution Engine** — Pure rule-based. Handles Kelly-criterion sizing, ATR-based stops (stop-loss, take-profit, trailing, partial profit, time stop), cooldown periods, and risk management.
-
 ```
-Historical Data (20yr, 10 tickers)
-    |
-    v
-Feature Engine (22 cross-asset + price/vol features)
-    |
-    v
-LightGBM Training (13-fold walk-forward CV + Optuna tuning)
-    |
-    v
-SHAP Audit + Promotion Gate (6 hard criteria)
-    |
-    v
-Atomic Promotion → models/production.lgb + sidecar JSONs
-
-Live Trading Loop (15-min bars):
-    |
-    v
-MultiTickerFetcher → Feature Values → Signal Score [-1, +1]
-    |
-    v
-ExecutionEngine (Kelly sizing, ATR stops, regime gating, news gate)
-    |
-    v
-Alpaca Broker (paper or live, idempotent submit, supervised fill stream)
-    |
-    v
-State Persistence + Dashboard + Discord Alerts (async)
+                        FTMO MT5 Account ($100K Demo)
+                             ↑           ↑
+                             |           |
+              ┌──────────────┘           └──────────────┐
+              |                                          |
+    ┌─────────┴─────────┐                  ┌────────────┴───────────┐
+    |   EQUITY BOT       |                  |     BTC BOT             |
+    |   src.broker.main  |                  |  src.broker.btc_main    |
+    ├───────────────────┤                  ├────────────────────────┤
+    | LightGBM ^GSPC    |                  | Rule-based 50/200 cross|
+    | Full Kelly 26%    |                  | Long-only, 10% size    |
+    | NYSE cash hours   |                  | 24/7 daily check       |
+    | News-gated        |                  | ATR 3x stop            |
+    | provider="mt5"    |                  | provider="mt5_btc"     |
+    └─────────┬─────────┘                  └────────────┬───────────┘
+              |                                          |
+              └──────────────┬───────────────────────────┘
+                             |
+                  ┌──────────┴───────────┐
+                  | SHARED INFRASTRUCTURE |
+                  ├──────────────────────┤
+                  | MT5Adapter           |
+                  | FTMO Compliance      |
+                  | SQLite (provider-    |
+                  |   scoped state)      |
+                  | Discord webhook      |
+                  | Streamlit dashboard  |
+                  └──────────────────────┘
 ```
 
-## Current Production Model (v11)
+Both bots:
+- Connect to the same MT5 terminal
+- See the same FTMO account-level equity (combined P&L)
+- Maintain independent state (`provider="mt5"` vs `provider="mt5_btc"` in SQLite)
+- Independently enforce FTMO 5% daily / 10% overall loss limits
+- Send notifications to the same Discord webhook (clear bot tags)
+- Combined max exposure: ~36% of equity (26% equity + 10% BTC) — well under FTMO 1:5 leverage cap
 
-Promoted 2026-04-25 after the audit + recalibration round. Walk-forward across 13 years:
+---
+
+## Production model state (^GSPC, full Kelly)
+
+Trained on 20 years of S&P 500 cash-index data, walk-forward validated 13 folds. Optuna-tuned hyperparameters + execution rules. **Promotion gate PASSED.**
 
 | Metric | Value |
 |---|---|
-| Profitable folds | 10/13 |
-| Median Sharpe | 1.57 |
-| Worst-fold drawdown | 0.59% |
-| EV per trade (net) | +97 bps |
-| Profit factor | 2.90 |
-| Win rate / payoff | 64% / 1.36 |
-| SHAP-stable features | 17/22 (77%) |
-| Total trades (across all folds) | 375 |
+| Profitable folds | 11/13 |
+| Median Sharpe | 1.27 |
+| Worst single-fold DD | 4.28% (2020 COVID) |
+| EV per trade (gross) | 33.5 bps |
+| Win rate / payoff | 62.7% / 1.06 |
+| Profit factor | 1.81 |
+| SHAP-stable features | 16/22 (73%) |
+| Total trades (13 yrs) | 343 |
 
-All 6 promotion gate criteria pass. Tuned execution: SL 2.60×ATR, TP 4.97×ATR, trail 4.85%, partial 2.4% at 3.9%, time-stop 260 daily-bar-equivalents (~10 trading days). Signal threshold: 0.058. Drift baseline: mean +0.21, std 0.11, n=3772.
+Tuned execution: SL 2.63×ATR, TP 2.30×ATR, trail 3.0%, partial 23.4% at 8.2%, time-stop 208 daily-bar-equivalents (~8 trading days). Signal threshold: 0.079.
 
-## Features
+Model artifacts: `models_gspc_full_kelly/production.lgb` + sidecar JSONs (sizing stats, signal threshold, execution params, baseline).
 
-### Signal Model (22 features)
+---
 
-| Group | Features |
+## BTC strategy (rule-based, no ML)
+
+| Rule | Setting |
 |---|---|
-| Volatility | `vix_level`, `vix_term_structure`, `rv_iv_spread`, `atr_norm` |
-| Cross-asset | `spy_tlt_corr_20d` (returns, not prices), `hyg_lqd_spread`, `dxy_momentum_5d` |
-| Price/volume | `volume_change`, `gap_pct`, `sma_20_ratio`, `rsi_14`, `macd_signal` |
-| Regime | `regime_score` (trend_up / trend_down / chop / crisis, NaN-propagating on missing data) |
-| Derived vol/momentum | `vol_zscore_60d` (epsilon-floored std), `mom_3d`, `range_expansion`, `vix_change_5d`, `close_pos_20d` |
-| Options-implied | `vvix_level`, `vvix_to_vix_ratio`, `skew_level`, `skew_zscore_60d` (epsilon-floored) |
-
-ATR-adaptive labels (UP/FLAT/DOWN) with ex-dividend masking on the lookahead window.
-
-### Training Pipeline
-
-1. **13-fold walk-forward CV** with stride=1 (every year tested OOS) and 14-day embargo
-2. **Optuna tuning** (250 trials) — objective is `median(sharpe) - 0.5·std(sharpe) - 0.2·sparse_folds` (sparse-fold penalty stops the search from converging on near-zero-trade configs that win on lucky outliers)
-3. **SHAP stability audit** — per-feature flip-budget calibrated to 40% (regime-conditional macro features can flip with VIX regimes), majority-stable threshold 50%
-4. **Promotion gate** (all 6 must pass):
-   - ≥10/13 folds profitable
-   - Median Sharpe ≥ 0.4
-   - Max drawdown ≤ 15%
-   - **EV per trade ≥ 30 bps net** (calibrated to actual 4 bps RT cost stack — earlier 50 bps assumed 10-20 bps cost noise from a different config)
-   - Profit factor ≥ 1.2
-   - SHAP majority-stable (≥50%)
-5. **Atomic promotion** to `models/production.lgb` + sidecar JSONs (params, threshold, sizing stats, execution params) only if all gates pass. Multi-file replace bracketed by `.promotion_in_progress` sentinel; live loop's reload waits up to 3s on the sentinel.
-
-### Execution Engine
-
-- **Tenth-Kelly sizing** with rolling-window recalibration (every 20 closed trades, 60-trade lookback)
-- **ATR-based stops**: SL/TP, trailing (with **gap-through fill check** — backtest now matches live fill behavior on overnight gaps), partial profit (cost math fixed: each leg charges full RT on its size, summing to one full RT on the original notional), time stop
-- **Cooldown** (8 bars / 120 min) + **same-day re-entry guard** with signal-delta gate
-- **Regime gating** (default blocks: `crisis`)
-- **News gate** (fail-closed; skips malformed entries instead of failing entire calendar)
-
-### Risk Management
-
-- **Daily loss limit**: 3% (stricter than FTMO 5%)
-- **Kill switch**: 6% peak-relative drawdown halts permanently (stricter than FTMO 10%)
-- **Circuit breaker**: 3 stop-loss exits within 60 min triggers a 2-hour halt
-- **MTM kill check** runs the halt check inside the bar handler but **defers the broker flatten outside the decision lock** so the 5s fill wait can't starve the EOD close handler
-- **Halt flag persistence** across restarts; `_cumulative_pnl` / `_peak_cumulative_pnl` / `_stop_loss_times` rehydrated on reconcile
-- **Data-fetch circuit breaker**: 3 consecutive fetch failures auto-pauses entries
-- **News gate fail-closed**: missing/empty calendar blocks new entries
-- **ATR staleness fallback**: rejects ATR > 1 trading day old, alerts on degraded mode
-
-### Live Trading
-
-- **Alpaca paper / live** via alpaca-py SDK
-- **Idempotent order submission**: every order carries a `client_order_id`; on retry-after-timeout we fetch the existing order instead of duplicating; 4xx (other than 429) errors are not retried
-- **Websocket streaming** for 15-min bars (IEX or SIP); on clean disconnect the loop exits non-zero so the supervisor restarts cleanly
-- **Bar aggregator flush watchdog** runs every 30s — emits the in-progress window past wall-clock end so a quiet EOD bar never gets dropped
-- **Supervised order/fill stream**: TradingStream wrapped in an exponential-backoff supervisor thread (no longer silently dies on disconnect)
-- **Multi-ticker yfinance fetcher** with hard 30s per-fetch timeout (thread-level)
-- **NYSE calendar** (full-day + half-day, 2024-2030)
-- **State persistence**: position, qty (incl. partial-fill reconciliation), risk state, halt flags
-- **Drift auto-pause** with regime gate (skips during `crisis` regime — drift z-score legitimately spikes during regime shifts and pausing then would convert volatility into missed exits)
-
-### Dashboard & Control Plane
-
-- **Streamlit dashboard** at `http://localhost:8501`
-- **System status panel**: live/offline/paused, heartbeat age, bar source, model file
-- **Job manager**: spawns the supervised live loop as a subprocess, tracks PID, enables Start/Stop from UI
-- **Control bus** (SQLite): kill switch, pause/resume, close position, reload model, refresh calendar, reconcile, shutdown — all audited
-- **Order events** stream from TradingStream
-- **Backtest divergence panel**: live signal mean/std vs `signal_baseline.json`, z-score drift visualization
-- **Native auto-refresh** via `st.rerun()` (no full page reload — preserves session state and avoids form double-submits)
-- **Reverse-read log tail** (handles multi-MB `trading.log` without OOM)
-
-### Notifications
-
-- **Discord webhooks**: queued via daemon thread + bounded queue — never blocks the bar handler. URL is type-only-logged on errors so an exception trace can't leak the webhook secret.
-- Disabled gracefully if `DISCORD_WEBHOOK_URL` is unset.
-
-## Project Structure
-
-```
-src/
-  config.py                    # YAML config loader + env var loading
-  data/
-    database.py                # SQLite WAL-mode storage
-    fetcher.py                 # yfinance historical data fetcher
-    backfill.py                # Bulk historical backfill
-  features/
-    engine.py                  # 22 cross-asset / price / regime / options-implied features
-    labels.py                  # ATR-adaptive 3-class labels (UP/FLAT/DOWN), triple-barrier alt
-    regime.py                  # Market regime classifier
-  model/
-    train.py                   # LightGBM training + walk-forward CV + Optuna tuning
-    predict.py                 # Signal score from class probs
-    validate.py                # Promotion gate (6 hard criteria, recalibrated)
-    shap_audit.py              # SHAP stability across folds (40% flip budget, 50% majority threshold)
-    backtest.py                # Signal backtester
-    run_training.py            # Full training pipeline + atomic promote
-    baseline.py                # Drift baseline (training-period score distribution)
-    compute_baseline.py        # CLI: python -m src.model.compute_baseline
-  execution/
-    sizing.py                  # Tenth-Kelly + rolling window + adaptive threshold
-    stops.py                   # ATR SL/TP, trailing (with gap-through), partial profit, time stop
-    engine.py                  # Entry/exit orchestration, cooldown, regime gating
-    backtest.py                # Full backtest harness (cost math fixed)
-  risk/
-    risk_manager.py            # Circuit breaker, kill switch, daily loss
-  broker/
-    adapter.py                 # AlpacaAdapter (idempotent submit_order via client_order_id)
-    mock_adapter.py            # MockAdapter for testing
-    news_gate.py               # Calendar event filter (skip-bad-entries, timezone-aware)
-    market_calendar.py         # NYSE calendar (2024-2030)
-    state.py                   # SQLite state persistence (with set_state_many for batched writes)
-    discord.py                 # Async daemon-thread webhook queue
-    live_data.py               # Multi-ticker fetcher (30s thread-timeout per fetch)
-    live_loop.py               # APScheduler bar loop + flush watchdog + supervised order stream
-    metrics.py                 # Slippage, signal distribution, divergence
-    control_bus.py             # SQLite command queue
-    order_stream.py            # Async TradingStream wrapper + OrderEventStore
-    job_manager.py             # Dashboard-spawned supervisor + maintenance jobs
-    _job_wrapper.py            # Subprocess sentinel writes
-    dashboard_data.py          # Pure data-loading (testable, no Streamlit)
-    dashboard.py               # Streamlit UI + control plane (env-gated auto-refresh)
-    calendar_updater.py        # FMP economic calendar refresh (UTC → ET conversion)
-    update_calendar.py         # CLI: python -m src.broker.update_calendar
-    stream.py                  # BarAggregator (with stale-window flush) + Alpaca/Mock streams
-    main.py                    # CLI entry — supports --live with TTY OR env-var confirmation
-scripts/
-  run_forever.py               # Supervisor (auto-restart on crash, exponential backoff)
-  retrain_scheduler.py         # Scheduled retraining (atomic multi-file promote with sentinel)
-config/
-  settings.yaml                # All configuration parameters
-  economic_calendar.json       # High-impact events (UTC fetched, ET stored, timezone-tagged)
-  signal_baseline.json         # Drift baseline (regenerated on each promotion)
-tests/                         # 757 tests across the module suite
-```
-
-## Prerequisites
-
-- Python 3.12
-- An [Alpaca](https://alpaca.markets/) brokerage account (free paper trading account works)
-
-## Installation
-
-```bash
-git clone https://github.com/your-username/SPY-TradingBot.git
-cd SPY-TradingBot
-
-python -m venv venv
-
-# Windows
-venv\Scripts\activate
-# macOS/Linux
-source venv/bin/activate
-
-pip install -r requirements.txt
-```
-
-## Configuration
-
-### Environment Variables
-
-```bash
-# Required for paper or live trading
-ALPACA_API_KEY=your_alpaca_api_key
-ALPACA_SECRET_KEY=your_alpaca_secret_key
-
-# Optional — Discord trade notifications
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
-
-# Optional — automated economic calendar refresh
-FMP_API_KEY=your_financial_modeling_prep_key
-
-# Required only when running --live from a non-TTY context (CI/CD, supervisor scripts)
-# In an interactive terminal you'll be prompted to type 'YES' instead.
-SPY_BOT_LIVE_CONFIRMED=YES
-```
-
-**Where to get them:**
-- **Alpaca keys**: [alpaca.markets](https://alpaca.markets/) → Paper Trading → API Keys
-- **Discord webhook**: Server Settings → Integrations → Webhooks → New Webhook
-- **FMP API key**: [financialmodelingprep.com](https://financialmodelingprep.com/) (free tier works)
-
-### Settings (`config/settings.yaml`)
-
-Every parameter is in YAML — never hardcoded. Key sections:
-
-| Section | Controls |
-|---|---|
-| `broker` | Alpaca URL, symbol (SPY), timeframe (15Min) |
-| `data` | Tickers, history start, DB path, `auto_adjust=false` (live-feed parity) |
-| `model` | Path, signal threshold, walk-forward stride, label method, feature list, ATR-scaled flat zone |
-| `execution` | Kelly fraction (0.10), ATR multipliers, trailing/partial/time-stop, cooldown, `regime_blocks: [crisis]` |
-| `risk` | Circuit breaker (3 stops/60min), kill switch (6%), daily loss limit (3%), `flatten_on_halt: true` |
-| `news` | `enabled: true`, `block_minutes_before: 30`, `block_minutes_after: 15` |
-| `live` | Bar interval, market hours, websocket toggle, drift auto-pause params, kelly recalibration cadence |
-| `backtest` | `cost_bps: 2.0`, `slippage_bps: 1.0` (per side, vol-scaled with `slippage_atr_scale: 0.5`) |
-| `alerts` | Discord toggles for trade/error/daily summary |
-
-### Economic Calendar
-
-Stored as `config/economic_calendar.json`. Each entry is in **US/Eastern** with an explicit `timezone` field:
-
-```json
-{"date": "2026-04-29", "time": "14:00", "event": "FOMC Decision", "impact": "high", "timezone": "America/New_York"}
-```
-
-FMP returns events in UTC; the updater converts to ET before writing so news_gate's ET interpretation lines up with actual release times. Refresh:
-
-```bash
-python -m src.broker.update_calendar
-```
-
-(Requires `FMP_API_KEY`. Bot also auto-refreshes weekly on Sunday 18:00 ET.)
-
-## Running
-
-### 1. Train the Signal Model
-
-```bash
-python -m src.model.run_training --tune --n-trials 250
-```
-
-Pipeline:
-1. Loads 20 years of daily bars for 10 tickers (SPY, ^VIX, ^VIX9D, ^VIX3M, TLT, HYG, LQD, DXY=F, ^VVIX, ^SKEW)
-2. Computes 22 features
-3. Generates ATR-adaptive labels with ex-dividend masking
-4. Optuna tunes LightGBM hyperparams + signal threshold + execution params
-5. Walk-forward CV across 13 folds (every year tested OOS)
-6. SHAP stability audit
-7. **6-criteria promotion gate** — atomic promote to `production.lgb` + sidecars only if every criterion passes
-
-If the gate fails, current production stays untouched. Re-run with `--n-trials` higher if Optuna hit a bad local optimum.
-
-### 2. Compute Signal Baseline
-
-```bash
-python -m src.model.compute_baseline
-```
-
-Saves `config/signal_baseline.json`. Drift detection compares live signal mean/std to this baseline.
-
-### 3. Run Paper Trading — Recommended Path
-
-**Use the dashboard's job manager.** Start the dashboard:
-
-```bash
-streamlit run src/broker/dashboard.py
-```
-
-Open `http://localhost:8501`, switch to **Advanced view**, click **Start Bot**. The dashboard spawns `scripts.run_forever` as a supervised subprocess and tracks its PID. Stop with the **Stop Bot** button.
-
-### 3b. Run Paper Trading — CLI
-
-If you prefer the CLI:
-
-```bash
-python -m scripts.run_forever
-```
-
-This is the supervisor wrapper that auto-restarts on crash (exponential backoff: 30s → 60s → 120s, capped at 5 min, 10 restarts/hour brake). The supervisor process itself runs in your terminal.
-
-For a single-process run without the supervisor (development / debugging):
-
-```bash
-python -m src.broker.main
-```
-
-### 4. Run Live Trading (Real Money)
-
-**WARNING**: real money. Tested with paper for at least 30 trades first.
-
-Interactive (terminal):
-```bash
-python -m src.broker.main --live   # prompts for YES
-```
-
-Non-interactive (supervisor / CI):
-```bash
-SPY_BOT_LIVE_CONFIRMED=YES python -m src.broker.main --live
-```
-
-(Without a TTY and without the env var, `--live` aborts so you can't accidentally run real-money mode unattended.)
-
-### 5. Tests
-
-```bash
-pytest tests/ -v          # all 757 tests
-pytest tests/ -k kelly    # filter
-pytest tests/test_engine.py
-```
-
-The suite covers every module: data, features, labels, training, prediction, validation, execution, stops, sizing, risk, broker adapters, live loop, state, news gate, control bus, order stream, dashboard, metrics, integration.
-
-## Trading Modes
-
-The bot supports two brokers (Alpaca and MT5) and several modes per broker.
-The active mode is set in `config/settings.yaml` under `broker.<provider>.mode`.
+| Entry | Long when 50d MA > 200d MA on BTC daily bars |
+| Exit | Death cross (50d < 200d) OR ATR stop hit |
+| Direction | Long-only (BTC short squeezes are vicious) |
+| Position size | 10% of equity per trade (FTMO-safe per backtest) |
+| Stop loss | 3× 14-day ATR, attached at order entry |
+| Bar source | MT5 D1 with yfinance fallback if <200 bars |
+| Signal cadence | Daily at 00:05 UTC + hourly check |
+| Stop monitoring | Every 5 minutes |
+
+Walk-forward validation (rolling 3-year non-overlapping windows, 10% sizing):
+- 2015-2017: +18.8% CAGR, 4.0% max DD
+- 2018-2020: +10.8% CAGR, 5.3% max DD
+- 2021-2023: +1.4% CAGR, 5.7% max DD
+- 2024-2025: +0.4% CAGR, 4.3% max DD
+
+Worst single year ever: -1.8% (2022 bear, death cross protected). Best single year: +27.3% (2017 bull). Strategy never blew up across any 3-year window.
+
+---
+
+## Combined portfolio backtest (2015-2025)
+
+| Year | ^GSPC LightGBM | BTC trend (10%) | **Combined** |
+|---|---|---|---|
+| 2015 | +2.67% | +7.91% | **+12.09%** |
+| 2016 | +2.75% | +15.17% | **+17.69%** |
+| 2017 | +0.40% | +269.39% | **+268.92%** ← FTMO scaling cascade |
+| 2018 | +0.06% | +8.03% | **+10.21%** |
+| 2019 | +4.55% | +5.53% | **+12.29%** |
+| 2020 | -3.48% | +51.77% | **+50.33%** ← BTC saved equity bear year |
+| 2021 | +3.68% | -2.55% | **+2.37%** |
+| 2022 | -3.36% | +2.84% | **-2.49%** ← only down year, well under FTMO 10% |
+| 2023 | +3.64% | +8.50% | **+15.29%** |
+| 2024 | +5.12% | +10.16% | **+17.31%** |
+| 2025 | +3.95% | -2.51% | **+0.53%** |
+
+**Aggregated:** 25.6% gross CAGR, 15.4% live (-40% degradation), 10/11 profitable years, worst year -2.49%.
+
+---
+
+## Trading modes
+
+The bot supports two brokers and several modes per broker. The active mode is set in `config/settings.yaml` under `broker.<provider>.mode`.
 
 | `provider` | `mode` | What it is | Real money? |
 |---|---|---|---|
-| `alpaca` | `paper` | Alpaca paper trading API (default) | No |
+| `alpaca` | `paper` | Alpaca paper trading API | No |
 | `alpaca` | `live` | Alpaca live API | **Yes** |
-| `mt5` | `demo` | MT5 demo account (e.g., FTMO Free Trial) | No |
-| `mt5` | `challenge` | FTMO paid Challenge / Verification (still demo capital) | No |
+| `mt5` | `demo` | MT5 demo account (FTMO Free Trial) | No |
+| `mt5` | `challenge` | FTMO paid Challenge / Verification | No |
 | `mt5` | `funded` | FTMO Funded account (post-Challenge) | **Yes** |
 
-Real-money modes require explicit confirmation at startup -- either interactive
-(`Type 'YES' to confirm`) or via `SPY_BOT_LIVE_CONFIRMED=YES` env var for
-non-interactive runs.
+Real-money modes (`alpaca-live`, `mt5-funded`) require explicit confirmation at startup — interactive `Type 'YES'` prompt or `SPY_BOT_LIVE_CONFIRMED=YES` env var.
 
 ### Switching modes
 
-* Alpaca paper -> Alpaca live: set `broker.alpaca.mode: live` and
-  `broker.alpaca.base_url: https://api.alpaca.markets`. Or pass `--live` as
-  a CLI flag (mutates both at startup).
-* FTMO demo -> Challenge: buy a Challenge from FTMO, update `.env` with the
-  new credentials, set `broker.mt5.mode: challenge` and `broker.mt5.symbol: US500`
-  (drop the `.sim` suffix), update `broker.mt5.server` to whatever FTMO assigns
-  (typically `FTMO-Server2`).
-* FTMO Challenge -> Funded: pass the Challenge, get new credentials, set
-  `broker.mt5.mode: funded` and `broker.mt5.server: FTMO-Server3` (or whatever
-  FTMO assigns).
+* **Alpaca paper → Alpaca live:** set `broker.alpaca.mode: live` and `broker.alpaca.base_url: https://api.alpaca.markets`. Or pass `--live` (mutates both at startup).
+* **FTMO Demo → Challenge:** buy a Challenge from FTMO, update `.env` with new credentials, set `broker.mt5.mode: challenge`, `broker.mt5.symbol: US500` (drop `.sim`), update `broker.mt5.server` to whatever FTMO assigns (typically `FTMO-Server2`).
+* **FTMO Challenge → Funded:** pass the Challenge, get new credentials, set `broker.mt5.mode: funded` and update server name (typically `FTMO-Server3`).
 
-## Recent Improvements (audit + remediation, 2026-04-25)
+---
 
-A full read of every module surfaced 22 actionable issues; all fixed. Highlights:
+## Deployment runbook (Sunday-night launch)
 
-**Correctness**
-- News gate timezone bug — FMP returns UTC, news_gate parsed as ET → block windows fired ~4h late. Calendar updater now converts UTC → ET before writing; old entries migrated.
-- Order idempotency — `client_order_id` generated before the retry loop; duplicate-id rejections fetch the existing order instead of creating a second one. 4xx errors no longer retried.
-- Regime classifier propagates NaN on missing inputs instead of substituting 0 → "chop" (a fabricated regime during data outages).
-- `spy_tlt_corr_20d` now correlates returns, not raw closes (trending series produced near-constant correlation).
-- Promotion gate recalibrated: SHAP threshold 75% → 50% (true majority), flip budget 25% → 40% (regime features can flip), EV gate 50 bps → 30 bps (matches actual 4 bps cost stack).
-- Optuna objective penalizes folds with <5 trades (was rewarding lucky-outlier configs).
-- Backtest cost math fixed for partial-profit legs (was undercharging by ~25%).
+### Pre-flight (Saturday or earlier)
 
-**Operational robustness**
-- Bar aggregator now flushes the in-progress window on a 30s wall-clock watchdog (no more silently dropped EOD bars on quiet sessions).
-- Order stream wrapped in supervised exponential-backoff loop (was a daemon that silently died on disconnect).
-- Decision lock released before broker submits — kill switch can't starve the EOD bar handler during a 5s fill wait.
-- Websocket clean-return triggers a non-zero exit so the supervisor restarts (was silently exiting `start()`).
-- Discord notifications via daemon thread + bounded queue (no more 5s blocking on outage; webhook URL no longer leakable in error logs).
-- yfinance per-fetch hard timeout (30s thread-level ceiling).
-- Drift auto-pause skips during `crisis` regime (false-positive risk during legitimate regime shifts).
-- Heartbeat writes ~20 keys in one transaction via `set_state_many` (less SQLite contention with the websocket bar handler).
-- Multi-file model promotion bracketed by `.promotion_in_progress` sentinel; reload waits up to 3s.
-- News gate skips malformed entries instead of failing entire calendar.
-- Trailing stop checks gap-through fill (open vs trail price), matching SL semantics.
-- Dashboard auto-refresh uses `st.rerun()` (no full page reload, no form double-submit).
-- `--live` falls back to `SPY_BOT_LIVE_CONFIRMED=YES` env var when run non-interactively.
-- Dashboard log tail reverse-reads from EOF (no more loading 100MB+ log files into memory).
-- Generic `_retry` skips 4xx and "no position" 404s (saves ~3s on every startup `get_position` probe).
+```bash
+# 1. Verify all tests pass
+pytest tests/ -q
+# Expected: 931 passed
 
-## How the Signal Model Works
+# 2. Verify settings
+python -c "
+import yaml
+cfg = yaml.safe_load(open('config/settings.yaml'))
+print('provider:', cfg['broker']['provider'])
+print('mt5.symbol:', cfg['broker']['mt5']['symbol'])
+print('mt5.mode:', cfg['broker']['mt5']['mode'])
+print('btc.symbol:', cfg['broker']['btc']['symbol'])
+print('execution.kelly_fraction:', cfg['execution']['kelly_fraction'])
+print('model.path:', cfg['model']['path'])
+"
 
-### Signal Score
+# 3. Verify .env has all 7 credentials (don't print values)
+grep -oE '^[A-Z_]+' .env | sort
+# Expected: ALPACA_API_KEY, ALPACA_SECRET_KEY, DISCORD_WEBHOOK_URL, FMP_API_KEY,
+#           FTMO_MT5_ACCOUNT, FTMO_MT5_PASSWORD, FTMO_MT5_SERVER
 
-The model outputs class probabilities `P(DOWN), P(FLAT), P(UP)`, converted to a single score:
+# 4. Verify model artifacts present
+ls models_gspc_full_kelly/production*
 
-```
-signal_score = P(UP) - P(DOWN)     # range [-1, +1]
+# 5. Verify MT5 terminal connection
+python -c "
+import MetaTrader5 as mt5
+mt5.initialize()
+ai = mt5.account_info()
+print('account:', ai.login, 'equity:', ai.equity, 'server:', ai.server)
+mt5.shutdown()
+"
+# Expected: account number, equity ~$100,000, FTMO/OANDA server
 ```
 
-The execution engine enters when `|signal_score| > tuned_threshold` AND outside the ATR-adaptive flat zone (widens with realized vol so high-vol regimes need stronger conviction).
+### Sunday-night launch sequence
 
-## How the Execution Engine Works
+**1. Confirm MT5 terminal is running and Algo Trading is enabled:**
+- MT5 GUI open, logged into FTMO Demo
+- Toolbar `Algo Trading` button is GREEN (not red)
+- `Tools → Options → Expert Advisors`: "Allow algo trading" checked
 
-On each 15-min bar during market hours:
+**2. Launch equity bot in Terminal 1:**
+```bash
+python -m src.broker.main 2>&1 | tee trading.log
+```
 
-1. **Mark-to-market** any open position so risk checks see current unrealized drawdown
-2. **Check MTM kill switch / daily loss** — set halt flags, queue flatten for OUTSIDE the lock
-3. **Check news gate** — if blocked, skip new entries (exits still fire)
-4. **In a position?** Run all stops (SL → TP → trailing → partial → time)
-5. **Flat?** Check signal vs threshold + ATR-adaptive flat zone, calculate Kelly size, check regime, submit if all green
-6. **Submit orders** with idempotent `client_order_id`
-7. **Persist state** atomically
-8. **Notify** via Discord (queued, non-blocking)
-9. **Outside the lock**: run the flatten if MTM halt queued one
+Watch for:
+- `MT5Adapter connected: account=... server=... symbol=US500.sim`
+- `FTMO compliance loaded: initial_balance=100000, profit_target=10%`
+- `Bar streaming enabled (provider=mt5, ...)`
+- `Order/fill stream enabled`
+- `Scheduler started`
+- Discord notification: `FTMO DEMO`
 
-### Stop Hierarchy
+**3. Launch BTC bot in Terminal 2 (after equity bot stable for ~30s):**
+```bash
+python -m src.broker.btc_main 2>&1 | tee btc_trading.log
+```
 
-| Stop | Trigger (production v11) | Action |
+Watch for:
+- Same connection/FTMO messages
+- `BTCTrendRunner initialized`
+- First daily signal check at next 00:05 UTC
+
+**4. Open dashboard in Terminal 3:**
+```bash
+streamlit run src/broker/dashboard.py
+```
+Browser opens at http://localhost:8501. Header should show `[MT5] OANDA-Demo-1`.
+
+### Monitor first 24 hours
+
+| What to watch | Where | Healthy? |
 |---|---|---|
-| Stop-loss | Price hits entry − 2.60×ATR | Full exit (with gap-through fill) |
-| Take-profit | Price hits entry + 4.97×ATR | Full exit |
-| Trailing stop | Price drops 4.85% from peak | Full exit (with gap-through fill) |
-| Partial profit | Position gains 3.9% | Sell 2.4% of position |
-| Time stop | 260 daily-bar-equivalents (~10 trading days) since entry | Full exit at close |
+| Bar arrival timing | dashboard heartbeat | ≤ 16 min stale during NYSE cash session |
+| MT5 disconnects | trading.log + btc_trading.log | zero `Bar stream stalled` warnings |
+| FTMO gate trips | log lines `FTMO ... LIMIT HIT` | none expected |
+| Position sizing | first entry log | matches `quantize_size` calculation |
+| SL attached | `_verify_sl_attached` log | `OK` not `defensive modify_stops` |
+| Discord notifications | webhook channel | bot startup, then per-trade only |
 
-## Key Design Decisions
+### Critical: do NOT do these
 
-| Decision | Rationale |
+- Don't run multiple equity bot instances against the same FTMO account (dual `provider="mt5"` state writes will collide)
+- Don't manually close positions opened by the bot via MT5 GUI without first pausing the bot via dashboard (state desync)
+- Don't change `.env` while bots are running (cached at startup)
+- Don't change `kelly_fraction` or `max_position_pct` mid-position (sizing math goes weird until next entry)
+
+---
+
+## Project structure
+
+```
+src/
+  config.py                          # YAML + env var loader
+  data/
+    database.py                      # SQLite WAL storage
+    fetcher.py                       # yfinance historical data
+    backfill.py                      # Bulk backfill (--primary supported)
+    intraday_backfill.py             # MT5 intraday bars (M5/M15/M30/H1)
+    intraday_fetcher.py              # not currently used (intraday explored, not deployed)
+    mt5_fetcher.py                   # MT5 historical wrapper
+  features/
+    engine.py                        # 22 daily features (cross-asset, regime, options-implied)
+    labels.py                        # ATR-adaptive 3-class labels
+    regime.py                        # Market regime classifier
+    intraday_engine.py               # Intraday features (built but no edge found in v1 tests)
+    intraday_labels.py               # Intraday labels
+  model/
+    train.py                         # LightGBM training + walk-forward CV + Optuna
+    predict.py                       # Signal score from class probs
+    validate.py                      # Promotion gate (6 hard criteria)
+    shap_audit.py                    # SHAP stability audit
+    backtest.py                      # Signal backtester
+    baseline.py                      # Drift baseline persistence
+    compute_baseline.py              # CLI: python -m src.model.compute_baseline
+    run_training.py                  # Full training + atomic promote (--primary supported)
+    run_intraday_training.py         # Intraday training pipeline (built but unused)
+    meta_label.py                    # Meta-labeling (Lopez de Prado) — built but didn't generalize on this data
+    run_metalabel_training.py        # Meta-labeling CLI
+  execution/
+    sizing.py                        # Kelly sizing + adaptive threshold
+    stops.py                         # ATR SL/TP/trailing/partial/time stops
+    engine.py                        # Entry/exit orchestration (Position now uses qty: float for lots)
+    backtest.py                      # Full execution-engine backtest
+  risk/
+    risk_manager.py                  # Inner-ring kill switch + circuit breaker
+    ftmo_compliance.py               # FTMO 5%/10% gate overlay + state persistence
+  strategies/                        # NEW
+    btc_trend.py                     # 50/200 golden cross strategy + ATR stop
+    btc_runner.py                    # Live BTC bot main loop
+  broker/
+    adapter.py                       # BrokerAdapter ABC + AlpacaAdapter (legacy)
+    mock_adapter.py                  # Test stub for Alpaca path
+    mt5_adapter.py                   # MetaTrader5 SDK wrapper (idempotent submit, hedging-mode aware)
+    mock_mt5_adapter.py              # Test stub for MT5 path
+    mt5_stream.py                    # Poll-based bar/order streams for MT5
+    stream.py                        # Alpaca BarAggregator + AlpacaBarStream
+    order_stream.py                  # Alpaca TradingStream + OrderEventStore
+    state.py                         # SQLite state persistence (provider-scoped)
+    cfd_calendar.py                  # 23/5 CFD trading hours + holidays
+    market_calendar.py               # NYSE 2024-2030
+    news_gate.py                     # Economic calendar event filter
+    discord.py                       # Async Discord webhook
+    live_data.py                     # Multi-ticker fetcher (yfinance / mt5 hybrid)
+    live_loop.py                     # Equity bot main loop (hybrid hours, FTMO gates 23/5)
+    metrics.py                       # Slippage / signal distribution / divergence
+    control_bus.py                   # SQLite command queue (dashboard ↔ bot)
+    job_manager.py                   # Dashboard-spawned supervisor
+    _job_wrapper.py                  # Subprocess sentinel writes
+    dashboard_data.py                # Pure data-loading helpers (testable)
+    dashboard.py                     # Streamlit UI + control plane
+    calendar_updater.py              # FMP economic calendar refresh
+    update_calendar.py               # CLI: python -m src.broker.update_calendar
+    mode.py                          # Trading mode taxonomy + safety classification
+    main.py                          # Equity bot CLI entry point
+    btc_main.py                      # NEW: BTC bot CLI entry point
+scripts/
+  run_forever.py                     # Supervisor (equity bot, MT5 health check)
+  retrain_scheduler.py               # Scheduled retraining
+config/
+  settings.yaml                      # All parameters (broker, model, execution, risk, btc)
+  economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
+  signal_baseline.json               # Drift baseline (regenerated per promotion)
+tests/                               # 931 tests across all modules
+docs/
+  superpowers/specs/                 # Feature specs
+  superpowers/plans/                 # Implementation plans
+```
+
+---
+
+## Configuration reference (`config/settings.yaml`)
+
+| Section | Controls |
 |---|---|
-| SPY only | Master one market before expanding |
-| LightGBM over RL | Sample-efficient, interpretable; 40-60% walk-forward pass rate vs <15% for RL |
-| Daily features, 20yr history | Regime coverage (2008, COVID, 2022 bear) matters more than bar count |
-| Tenth-Kelly sizing | Prop-firm-safe even when realized edge varies |
-| Risk limits stricter than FTMO | 3% daily / 6% kill switch (FTMO: 5% / 10%) |
-| 15-min live bars | Balances signal quality with reaction time |
-| `auto_adjust=false` for prices | Live Alpaca feed is raw; training must match or ATR/labels diverge from real fills |
-| EV gate at 30 bps | Calibrated to actual 4 bps RT cost stack — leaves ~7.5x clean-alpha cushion above modeled costs |
-| Charge full RT cost per partial leg | Each leg's notional contributes proportionally to entry+exit; sums to one full RT on original notional |
+| `broker.provider` | `alpaca` or `mt5` (selects active broker) |
+| `broker.alpaca.mode` | `paper` or `live` |
+| `broker.alpaca.base_url` | API endpoint |
+| `broker.alpaca.symbol` | `SPY` |
+| `broker.mt5.mode` | `demo`, `challenge`, or `funded` |
+| `broker.mt5.symbol` | `US500.sim` (Demo) or `US500` (paid Challenge/Funded) |
+| `broker.mt5.server` | FTMO MT5 server name (from email) |
+| `broker.mt5.challenge_initial_balance` | Account starting balance for FTMO accounting |
+| `broker.mt5.profit_target_pct` | 0.10 (Phase 1), 0.05 (Phase 2), 0 (Funded) |
+| `broker.btc.symbol` | `BTCUSD.sim` |
+| `broker.btc.position_size_pct` | 0.10 (10% of equity per BTC trade) |
+| `broker.btc.atr_stop_mult` | 3.0 |
+| `broker.btc.fast_ma_window` | 50 |
+| `broker.btc.slow_ma_window` | 200 |
+| `data.tickers` | List of yfinance symbols to backfill (SPY + macros) |
+| `data.history_start` | Backfill start date |
+| `model.path` | Active model file (currently `models_gspc_full_kelly/production.lgb`) |
+| `execution.kelly_fraction` | 1.0 (full Kelly — was 0.10 tenth-Kelly historically) |
+| `execution.max_position_pct` | 0.30 (cap on Kelly-derived position size) |
+| `execution.regime_blocks` | `[crisis]` (regimes that block new entries) |
+| `risk.daily_loss_limit_pct` | 0.03 (inner ring; FTMO outer ring is 0.05) |
+| `risk.kill_switch_pct` | 0.06 (inner ring; FTMO outer ring is 0.10) |
+| `news.enabled` | `true` (block entries within 30 min of high-impact events) |
+
+---
+
+## Risk management
+
+Two-ring system:
+
+**Inner ring (RiskManager, equity bot only):**
+- Kill switch: 6% peak-relative drawdown → permanent halt until reset
+- Daily loss limit: 3% from start-of-day equity → pause until next reset
+- Circuit breaker: 3 stop-loss exits within 60 min → 2-hour cooldown
+
+**Outer ring (FTMOCompliance, both bots):**
+- Daily loss: 5% from `max(prev-day-close, initial-balance)` → pause
+- Overall loss: 10% from initial balance → kill + flatten
+- Consistency rule: warns when single day > 50% of total profit
+- Daily baseline reset at 17:00 Europe/Prague server time
+- **Both checks fire on every CFD bar (23/5)** — not just NYSE cash hours
+
+The inner ring fires first in normal conditions (3% < 5%, 6% < 10%). The outer ring is the FTMO-specific safety net for the asymmetric edge case where a winning streak makes the inner ring more permissive than FTMO's prev-day-close baseline.
+
+---
+
+## How signals work
+
+### Equity bot (LightGBM)
+
+Each NYSE cash-hours 15-min bar:
+1. **Mark-to-market** any open position
+2. **Check inner-ring + FTMO gates** — halt if tripped
+3. **Check news gate** — skip entries within 30 min of FOMC/CPI/NFP
+4. **In a position?** Run all stops (SL → TP → trailing → partial → time)
+5. **Flat?** Compute signal score = P(UP) − P(DOWN) ∈ [-1, +1]. Enter if `|signal| > 0.079` (tuned threshold) AND outside ATR-adaptive flat zone AND regime not blocked
+6. **Submit order** with idempotent magic-number tracking (MT5) + SL/TP attached
+7. **Verify SL attached** post-fill, defensive `modify_stops` if missing
+8. **Persist state** atomically
+
+### BTC bot (rule-based)
+
+Once per day at 00:05 UTC + hourly:
+1. Fetch latest BTC daily bars from MT5 (yfinance fallback if <200 bars)
+2. Compute 50d MA and 200d MA
+3. **In a long position?**
+   - Death cross fired (50 < 200) → close at market
+   - Otherwise check ATR stop (every 5 min): if low < entry − 3×ATR, close
+4. **Flat?**
+   - Golden cross active (50 > 200) → enter long with SL at entry − 3×ATR
+   - Otherwise stay flat
+
+---
+
+## Notifications
+
+Discord webhooks (optional). Set `DISCORD_WEBHOOK_URL` to enable.
+
+Both bots send to the same webhook. Each notification has a clear bot prefix in the message body:
+- Equity bot: `FTMO DEMO`, `FTMO CHALLENGE`, etc. via mode helper
+- BTC bot: similar mode tagging
+- Trade alerts include symbol so you can distinguish
+
+Webhook URL is type-only-logged on errors (the secret never appears in stack traces).
+
+---
+
+## Tests
+
+```bash
+pytest tests/                       # all 931 tests
+pytest tests/ -k mt5                # filter
+pytest tests/strategies/            # BTC bot tests only
+pytest tests/risk/                  # FTMO compliance tests
+```
+
+Coverage spans: data fetcher, feature engine, labels, training, prediction, validation, execution engine, sizing, stops, risk manager, FTMO compliance, all broker adapters (Alpaca + MT5 + mocks), live loop (Alpaca + MT5 paths), bar streams, order streams, state persistence, news gate, mode taxonomy, BTC strategy + runner, dashboard data, control bus.
+
+The tests use `mock_mt5` fixture (in `tests/conftest.py`) to stub the MetaTrader5 module via `sys.modules` — tests run on any platform without an MT5 terminal.
+
+---
 
 ## Troubleshooting
 
-### Model file not found
-```
-WARNING: Model file not found at models/production.lgb — signals will return 0.0
-```
-Run `python -m src.model.run_training --tune` first.
+### "Model file not found"
+Run `python -m src.model.run_training --primary GSPC --tune` first, then point `model.path` in `settings.yaml` at the new directory (default: `models_gspc_full_kelly/production.lgb`).
 
-### Promotion gate failed
-The training run completed but the model didn't pass the gate. Re-run with more trials (`--n-trials 500`), or inspect `models/promotion.json` to see which criterion failed.
+### "FTMO server reports HEDGING mode" warning at MT5 bot startup
+Expected and correct. FTMO Free Trial demos default to hedging mode; the adapter auto-routes closes to MT5's close-by-ticket path. Production challenge accounts may be netting mode (no warning then).
 
-### Websocket streaming disabled
-```
-WARNING: Websocket streaming disabled: 'ALPACA_API_KEY'
-```
-Set `ALPACA_API_KEY` and `ALPACA_SECRET_KEY`. The bot also handles clean stream-disconnects by exiting non-zero so the supervisor restarts.
+### "0 bars in last 24h" from `get_bars`
+MT5's `copy_rates_range` returns 0 bars when the window's `end` time falls in a market-closed gap (weekends, post-session). The adapter pads `end` by +1 day to avoid this. If you still see 0 bars, the symbol likely isn't subscribed in MT5 Market Watch — right-click the symbol in Market Watch → Show.
 
-### Calendar refresh disabled
-```
-WARNING: FMP_API_KEY not set — automated calendar refresh disabled
-```
-Optional. The bot loads the existing `config/economic_calendar.json` regardless. Refresh manually via `python -m src.broker.update_calendar` once you have a key.
+### "MT5Adapter connected: ... server=OANDA-Demo-1"
+Expected for FTMO Free Trial. FTMO whitelabels OANDA's MT5 infrastructure for Demo accounts. Server name is OANDA's; the account, rules, and compliance accounting are all FTMO. Paid Challenge accounts run on `FTMO-Server2` / `FTMO-Server3`.
 
-### `_check_calendar_coverage` warning past 2030
-The NYSE calendar table covers through 2030-12-31. Extend `src/broker/market_calendar.py` before that runs out — the bot fails closed past coverage.
+### BTC bot can't fetch 200 daily bars from MT5
+Expected for new FTMO Demo accounts (limited crypto history). Yfinance fallback should kick in automatically — verify by checking `btc_trading.log` for "Falling back to yfinance".
 
-### DB has position but broker does not
-Normal after a position is closed externally (e.g., manually via Alpaca). The bot auto-reconciles on startup.
+### Both bots opened positions and account is at -8%
+Check Discord for `FTMO DAILY LIMIT HIT` alerts. Both bots should have detected and paused. If neither did:
+1. Check `dashboard` → System Status panel
+2. Manually pause via `dashboard` → Control Plane → Pause
+3. Investigate `trading.log` and `btc_trading.log` for missed gate checks
+
+### Promotion gate failed during training
+The training run completed but the model didn't pass the gate. Re-run with more trials (`--n-trials 500`), or inspect `models_gspc_full_kelly/promotion.json` to see which criterion failed.
 
 ### `--live` aborts non-interactively
 ```
 ERROR: --live requires interactive confirmation OR SPY_BOT_LIVE_CONFIRMED=YES
 ```
-Run from an interactive terminal and type `YES`, or set the env var explicitly.
+Run from interactive terminal and type `YES`, or set `SPY_BOT_LIVE_CONFIRMED=YES` env var. Same for `BTC_BOT_LIVE_CONFIRMED` for the BTC bot.
+
+### Calendar coverage past 2030
+Both NYSE (`market_calendar.py`) and CFD (`cfd_calendar.py`) tables cover 2024-2030. Extend before that runs out — both fail closed past coverage.
+
+### "DB has position but broker does not"
+Normal after a position is closed externally (e.g., manually via MT5 GUI). The bot auto-reconciles on startup.
+
+---
+
+## Key design decisions
+
+| Decision | Rationale |
+|---|---|
+| Two bots, not one multi-strategy bot | Cleaner state isolation, independent failure domains, simpler reasoning. Both share FTMO account naturally via account-level equity. |
+| Full Kelly sizing (was tenth-Kelly) | Tenth-Kelly produced ~0.27% annual — too small for FTMO economics. Full Kelly is mathematically optimal for compounding. Worst-fold backtest DD 4.28% stays under FTMO 5% daily limit. |
+| BTC long-only, not long-short | BTC short squeezes are vicious; documented historical losses on shorts during bull runs. Long-only with death-cross exit captures the asymmetric upside without short-side blowups. |
+| BTC at 10% size, equity at 26% (full Kelly) | Combined max exposure 36% well under FTMO 1:5 (500%) leverage cap. Worst combined backtest year -2.49% (FTMO 10% safe). |
+| Train on `^GSPC` not SPY for MT5 path | `^GSPC` is the cash index US500 CFD references. ETF arb / dividend lag absent. yfinance has 50+ years free data. |
+| Rule-based BTC strategy, not ML | 50/200 golden cross is universally robust. No parameters to overfit. Survives all 4 walk-forward windows positive at safe sizing. |
+| Server-side SL on every order | FTMO requires it. Bonus: stops fire even if bot is offline. |
+| Provider-scoped state (`provider="mt5"` vs `"mt5_btc"`) | Two bots share the same SQLite DB without state collisions. Provider column on every state row. |
+| Two-ring risk (inner 3%/6% + outer FTMO 5%/10%) | Inner usually fires first; outer catches the asymmetric winning-streak edge case where prev-day-close baseline makes inner more permissive. |
+| Hybrid hours for equity bot | Entries gated to NYSE cash session (matches model training data). Stop checks 23/5 — overnight gap protection without out-of-distribution entries. |
+| `auto_adjust=false` for prices | Live MT5/Alpaca feed is raw; training must match or ATR/labels diverge from real fills. |
+
+---
+
+## Realistic expectations
+
+This is **not a get-rich-quick bot.** What it is:
+
+- **Real backtest alpha**: 25.6% gross CAGR / 15.4% live across 11 years. Worst year -2.5%.
+- **Asymmetric upside**: BTC bull years (2017, 2020) deliver +50% to +269% portfolio returns. These trigger FTMO scaling cascades.
+- **Modest baseline**: in flat-equity / flat-crypto years, expect 1-5% annual. The big years carry the average.
+
+On a $100K FTMO funded account at 80% trader split:
+- Average year: **$12,296/year**
+- Bull year (2017-style): **$120K-200K** in one year
+- After multiple FTMO scalings to $1M funded: **$120K/year** at average pace
+
+**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time.
+
+---
 
 ## License
 

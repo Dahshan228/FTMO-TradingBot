@@ -25,12 +25,13 @@ import logging
 import os
 import sys
 
+from src.broker.control_bus import ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.mode import get_trading_mode
 from src.broker.state import StateManager
 from src.config import load_config
 from src.data.database import Database
-from src.strategies.btc_runner import BTCTrendRunner
+from src.strategies.btc_runner import BTCTrendRunner, reconcile_btc_startup
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +149,9 @@ def main() -> None:
 
     notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))
 
+    # BLOCKING-5: ControlBus so the dashboard can send kill_switch / shutdown.
+    control_bus = ControlBus(db)
+
     notifier.send_startup(f"BTC Trend Bot | {display_mode} | {symbol}")
 
     runner = BTCTrendRunner(
@@ -156,7 +160,22 @@ def main() -> None:
         state_manager=state_manager,
         notifier=notifier,
         ftmo_compliance=ftmo_compliance,
+        ftmo_store=ftmo_store,
+        control_bus=control_bus,
     )
+
+    # BLOCKING-2: startup reconciliation before any scheduled jobs run.
+    status, msg = reconcile_btc_startup(runner)
+    if status == "clear_db":
+        logger.warning("BTC startup reconcile: %s", msg)
+        runner._position = None
+        runner._persist_position()
+    elif status == "halt":
+        logger.error("BTC startup reconcile HALT: %s", msg)
+        notifier.send_error(msg, context="btc_reconcile_halt")
+        sys.exit(1)
+    else:
+        logger.info("BTC startup reconcile: OK")
 
     try:
         runner.start()

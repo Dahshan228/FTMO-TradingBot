@@ -109,3 +109,62 @@ class TestDiscordSending:
             notifier.send_startup("paper")
             notifier.wait_for_drain(timeout=2.0)
         assert any("400" in r.message for r in caplog.records)
+
+
+class TestDiscordBotDisambiguation:
+    """HIGH-bonus-2: BTC bot trade alerts must be prefixed with [BTC]."""
+
+    @patch("src.broker.discord.requests.post")
+    def test_btc_trade_open_title_prefixed(self, mock_post):
+        """send_trade with bot='BTC' prefixes the title with [BTC]."""
+        mock_post.return_value = MagicMock(status_code=204)
+        notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
+        notifier.send_trade({
+            "bot": "BTC",
+            "side": "long",
+            "entry_price": 50_000.0,
+            "size": 0.01,
+            "reason": "golden_cross",
+        })
+        assert notifier.wait_for_drain(timeout=2.0)
+        mock_post.assert_called_once()
+        payload = mock_post.call_args.kwargs.get("json") or mock_post.call_args.args[0] if mock_post.call_args.args else mock_post.call_args.kwargs["json"]
+        title = payload["embeds"][0]["title"]
+        assert title.startswith("[BTC]"), f"Expected '[BTC]' prefix, got: {title!r}"
+
+    @patch("src.broker.discord.requests.post")
+    def test_btc_trade_close_title_prefixed(self, mock_post):
+        """send_trade close with bot='BTC' prefixes the title with [BTC]."""
+        mock_post.return_value = MagicMock(status_code=204)
+        notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
+        notifier.send_trade({
+            "bot": "BTC",
+            "side": "long",
+            "entry_price": 50_000.0,
+            "exit_price": 55_000.0,
+            "size": 0.01,
+            "pnl": 0.10,
+            "exit_reason": "death_cross",
+        })
+        assert notifier.wait_for_drain(timeout=2.0)
+        mock_post.assert_called_once()
+        payload = mock_post.call_args.kwargs.get("json") or mock_post.call_args.kwargs["json"]
+        title = payload["embeds"][0]["title"]
+        assert title.startswith("[BTC]"), f"Expected '[BTC]' prefix, got: {title!r}"
+
+    @patch("src.broker.discord.requests.post")
+    def test_equity_trade_defaults_to_equity_prefix(self, mock_post):
+        """send_trade without bot field defaults to [Equity] prefix."""
+        mock_post.return_value = MagicMock(status_code=204)
+        notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
+        notifier.send_trade({
+            "side": "long",
+            "entry_price": 500.0,
+            "size": 10,
+            "reason": "signal_long",
+        })
+        assert notifier.wait_for_drain(timeout=2.0)
+        mock_post.assert_called_once()
+        payload = mock_post.call_args.kwargs.get("json") or mock_post.call_args.kwargs["json"]
+        title = payload["embeds"][0]["title"]
+        assert title.startswith("[Equity]"), f"Expected '[Equity]' prefix, got: {title!r}"

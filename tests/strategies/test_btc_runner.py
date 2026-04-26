@@ -541,3 +541,488 @@ def test_import():
     """BTCTrendRunner can be imported without a live MT5 connection."""
     from src.strategies.btc_runner import BTCTrendRunner  # noqa: F401
     assert BTCTrendRunner is not None
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-1: FTMO halt persistence
+# ---------------------------------------------------------------------------
+
+
+def test_btc_runner_halts_on_ftmo_overall_limit(tmp_db_path, mock_ftmo):
+    """_enforce_ftmo sets _halted=True when overall limit trips."""
+    mock_ftmo.check_overall_limit.return_value = False
+    mock_ftmo.check_daily_limit.return_value = True
+
+    runner = _make_runner(tmp_db_path, ftmo=mock_ftmo)
+    assert runner._halted is False
+
+    runner._enforce_ftmo()
+
+    assert runner._halted is True
+
+
+def test_btc_runner_halts_on_ftmo_daily_limit(tmp_db_path, mock_ftmo):
+    """_enforce_ftmo sets _halted=True when daily limit trips."""
+    mock_ftmo.check_overall_limit.return_value = True
+    mock_ftmo.check_daily_limit.return_value = False
+
+    runner = _make_runner(tmp_db_path, ftmo=mock_ftmo)
+    assert runner._halted is False
+
+    runner._enforce_ftmo()
+
+    assert runner._halted is True
+
+
+def test_btc_runner_halt_persists_across_restart(tmp_db_path, mock_ftmo):
+    """Halt flag written to KV store is rehydrated on a new BTCTrendRunner instance."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    config = _make_config(tmp_db_path)
+
+    broker = MockMT5Adapter(price=50_000.0)
+    state = StateManager(db, provider="mt5_btc")
+
+    mock_ftmo.check_overall_limit.return_value = False
+    mock_ftmo.check_daily_limit.return_value = True
+
+    runner1 = BTCTrendRunner(
+        config=config, broker=broker,
+        state_manager=state, notifier=MagicMock(),
+        ftmo_compliance=mock_ftmo,
+    )
+    runner1._enforce_ftmo()
+    assert runner1._halted is True
+
+    # New runner on same DB — should rehydrate halt flag.
+    state2 = StateManager(db, provider="mt5_btc")
+    runner2 = BTCTrendRunner(
+        config=config, broker=broker,
+        state_manager=state2, notifier=MagicMock(),
+    )
+    assert runner2._halted is True
+
+
+def test_btc_runner_skips_check_signal_when_halted(tmp_db_path):
+    """When _halted=True, _check_signal returns early without attempting entry."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MockMT5Adapter(price=float(bars["close"].iloc[-1]))
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._halted = True
+    runner._fetch_daily_bars = lambda: bars
+
+    runner._check_signal()
+
+    # No entry should have been attempted.
+    assert runner._position is None
+    notifier.send_trade.assert_not_called()
+
+
+def test_btc_runner_skips_daily_signal_when_halted(tmp_db_path):
+    """When _halted=True, _daily_signal_check returns early."""
+    bars = _make_daily_bars(n=250, trend="up")
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, notifier=notifier)
+
+    runner._halted = True
+    runner._fetch_daily_bars = lambda: bars
+
+    runner._daily_signal_check()
+
+    assert runner._position is None
+    notifier.send_trade.assert_not_called()
+
+
+def test_btc_runner_halt_flag_persisted_to_kv(tmp_db_path, mock_ftmo):
+    """After _enforce_ftmo trips, the halt key is in the KV store."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+
+    mock_ftmo.check_overall_limit.return_value = False
+    mock_ftmo.check_daily_limit.return_value = True
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_btc")
+    broker = MockMT5Adapter(price=50_000.0)
+    notifier = MagicMock()
+
+    from src.strategies.btc_runner import BTCTrendRunner, _HALTED_KEY
+    runner = BTCTrendRunner(
+        config=_make_config(tmp_db_path),
+        broker=broker,
+        state_manager=state,
+        notifier=notifier,
+        ftmo_compliance=mock_ftmo,
+    )
+    runner._enforce_ftmo()
+
+    assert db.get_state(_HALTED_KEY) == "1"
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-2: startup reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _make_runner_and_db(tmp_db_path, broker=None, position=None):
+    """Helper: return (runner, db) with optional seeded position."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_btc")
+
+    if broker is None:
+        broker = MockMT5Adapter(price=50_000.0)
+    config = _make_config(tmp_db_path)
+    runner = BTCTrendRunner(
+        config=config, broker=broker,
+        state_manager=state, notifier=MagicMock(),
+    )
+    if position is not None:
+        runner._position = position
+        runner._persist_position()
+    return runner, db
+
+
+def test_btc_reconcile_startup_both_flat_returns_ok(tmp_db_path):
+    """Both DB and broker flat => ok."""
+    from src.strategies.btc_runner import reconcile_btc_startup
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    runner, _ = _make_runner_and_db(tmp_db_path, broker=broker)
+
+    status, msg = reconcile_btc_startup(runner)
+    assert status == "ok"
+    assert msg == ""
+
+
+def test_btc_reconcile_startup_broker_has_orphan_position_returns_halt(tmp_db_path):
+    """Broker has position but DB is empty => halt."""
+    from src.strategies.btc_runner import reconcile_btc_startup
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.adapter import Order
+
+    broker = MockMT5Adapter(
+        price=50_000.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    # Submit a buy so broker has a position.
+    broker.submit_order(side="buy", qty=0.01, symbol="BTCUSD.sim")
+
+    runner, _ = _make_runner_and_db(tmp_db_path, broker=broker)
+    # DB has no position.
+    runner._position = None
+    runner._persist_position()
+
+    status, msg = reconcile_btc_startup(runner)
+    assert status == "halt"
+    assert "DB has no BTC position" in msg
+
+
+def test_btc_reconcile_startup_db_has_position_broker_flat_clears_db(tmp_db_path):
+    """DB has position but broker is flat => clear_db."""
+    from src.strategies.btc_runner import reconcile_btc_startup
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+
+    seeded_pos = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    runner, _ = _make_runner_and_db(tmp_db_path, broker=broker, position=seeded_pos)
+
+    status, msg = reconcile_btc_startup(runner)
+    assert status == "clear_db"
+    assert "clearing DB position" in msg
+
+
+def test_btc_reconcile_startup_qty_mismatch_returns_halt(tmp_db_path):
+    """Broker qty differs from DB by more than tolerance => halt."""
+    from src.strategies.btc_runner import reconcile_btc_startup
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(
+        price=50_000.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    # Broker has 0.05 lots.
+    broker.submit_order(side="buy", qty=0.05, symbol="BTCUSD.sim")
+
+    # DB says 0.01 lots — significant mismatch.
+    seeded_pos = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    runner, _ = _make_runner_and_db(tmp_db_path, broker=broker, position=seeded_pos)
+
+    status, msg = reconcile_btc_startup(runner)
+    assert status == "halt"
+    assert "lots mismatch" in msg
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-4: yfinance fallback skips entry when MT5 history insufficient
+# ---------------------------------------------------------------------------
+
+
+def test_btc_signal_skipped_when_insufficient_mt5_history(tmp_db_path):
+    """When _fetch_daily_bars falls back to yfinance, new entries are blocked."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MockMT5Adapter(price=float(bars["close"].iloc[-1]))
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    # Simulate _fetch_daily_bars_with_source returning yfinance data.
+    runner._fetch_daily_bars_with_source = lambda: (bars, True)
+
+    runner._check_signal()
+
+    # Entry must be blocked because source was yfinance.
+    assert runner._position is None
+    notifier.send_trade.assert_not_called()
+
+
+def test_btc_signal_runs_when_mt5_has_enough_bars(tmp_db_path):
+    """When MT5 returns enough bars (no fallback), entry is allowed."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MockMT5Adapter(
+        price=float(bars["close"].iloc[-1]),
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    # Simulate _fetch_daily_bars_with_source returning MT5 data.
+    runner._fetch_daily_bars_with_source = lambda: (bars, False)
+
+    runner._check_signal()
+
+    # Entry should proceed.
+    assert runner._position is not None
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-5: control-bus wiring
+# ---------------------------------------------------------------------------
+
+
+def _make_runner_with_control_bus(tmp_db_path, broker=None, notifier=None):
+    """Helper: return (runner, control_bus) with a live ControlBus."""
+    from src.broker.control_bus import ControlBus
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    if broker is None:
+        broker = MockMT5Adapter(price=50_000.0)
+    if notifier is None:
+        notifier = MagicMock()
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_btc")
+    config = _make_config(tmp_db_path)
+    control_bus = ControlBus(db)
+
+    runner = BTCTrendRunner(
+        config=config,
+        broker=broker,
+        state_manager=state,
+        notifier=notifier,
+        control_bus=control_bus,
+    )
+    return runner, control_bus
+
+
+def test_btc_processes_control_kill_switch(tmp_db_path):
+    """kill_switch command sets _halted=True."""
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+
+    cb.submit("kill_switch")
+    runner._poll_control()
+
+    assert runner._halted is True
+
+
+def test_btc_processes_control_close_position(tmp_db_path):
+    """close_position command closes an open position."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(
+        price=50_000.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    notifier = MagicMock()
+    runner, cb = _make_runner_with_control_bus(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+
+    cb.submit("close_position")
+    runner._poll_control()
+
+    assert runner._position is None
+
+
+def test_btc_processes_control_shutdown(tmp_db_path):
+    """shutdown command calls scheduler.shutdown when scheduler is set."""
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+
+    mock_scheduler = MagicMock()
+    runner._scheduler = mock_scheduler
+
+    cb.submit("shutdown")
+    runner._poll_control()
+
+    mock_scheduler.shutdown.assert_called_once_with(wait=False)
+
+
+def test_btc_unknown_command_marks_failed(tmp_db_path):
+    """Unknown control command is marked as failed, not silently dropped."""
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+
+    cmd_id = cb.submit("nonexistent_command")
+    runner._poll_control()
+
+    cmd = cb.get(cmd_id)
+    assert cmd.status == "failed"
+    assert "unknown command" in cmd.result
+
+
+# ---------------------------------------------------------------------------
+# HIGH-bonus-1: FTMO daily baseline reset
+# ---------------------------------------------------------------------------
+
+
+def test_btc_ftmo_baseline_reset_persists_to_store(tmp_db_path, mock_ftmo):
+    """_ftmo_daily_baseline_reset calls save_prev_day_close and update_daily_baseline."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_btc")
+    broker = MockMT5Adapter(initial_equity=105_000.0, price=50_000.0)
+    notifier = MagicMock()
+    ftmo_store = MagicMock()
+
+    runner = BTCTrendRunner(
+        config=_make_config(tmp_db_path),
+        broker=broker,
+        state_manager=state,
+        notifier=notifier,
+        ftmo_compliance=mock_ftmo,
+        ftmo_store=ftmo_store,
+    )
+
+    runner._ftmo_daily_baseline_reset()
+
+    ftmo_store.save_prev_day_close.assert_called_once_with(105_000.0)
+    mock_ftmo.update_daily_baseline.assert_called_once_with(105_000.0)
+
+
+def test_btc_ftmo_baseline_reset_noop_when_no_ftmo(tmp_db_path):
+    """_ftmo_daily_baseline_reset is a no-op when ftmo is None."""
+    runner = _make_runner(tmp_db_path)
+    # Should not raise.
+    runner._ftmo_daily_baseline_reset()
+
+
+# ---------------------------------------------------------------------------
+# HIGH-bonus-2: Discord trade disambiguation
+# ---------------------------------------------------------------------------
+
+
+def test_btc_enter_long_sends_bot_field(tmp_db_path):
+    """Trade notification from _enter_long includes bot='BTC'."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MockMT5Adapter(
+        price=float(bars["close"].iloc[-1]),
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._enter_long(price=50_000.0, atr_price=1_000.0)
+
+    notifier.send_trade.assert_called_once()
+    trade_dict = notifier.send_trade.call_args[0][0]
+    assert trade_dict.get("bot") == "BTC"
+
+
+def test_btc_close_position_sends_bot_field(tmp_db_path):
+    """Trade notification from _close_position includes bot='BTC'."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(
+        price=50_000.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+
+    runner._close_position(price=51_000.0, reason="test")
+
+    notifier.send_trade.assert_called_once()
+    trade_dict = notifier.send_trade.call_args[0][0]
+    assert trade_dict.get("bot") == "BTC"

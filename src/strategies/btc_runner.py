@@ -29,6 +29,13 @@ Stop logic:
     atr_stop_mult * ATR_value_in_price_terms below entry.
   - Death cross: close when 50d MA crosses below 200d MA.
   - No take-profit price target -- we exit on the death cross or ATR stop.
+
+Halt semantics:
+  - When an FTMO limit (daily or overall) trips, ``self._halted`` is set to True
+    and persisted to the KV store (key ``mt5_btc:halted``).  No new entries are
+    allowed until the flag is manually cleared by the operator.  The bot does
+    NOT auto-clear the halt -- operator must restart the process or run a SQL
+    UPDATE / control-bus command to resume.
 """
 
 import logging
@@ -42,13 +49,17 @@ from src.strategies.btc_trend import _atr_pct, golden_cross_signals
 
 if TYPE_CHECKING:
     from src.broker.adapter import BrokerAdapter
+    from src.broker.control_bus import ControlBus
     from src.broker.discord import DiscordNotifier
     from src.broker.state import StateManager
-    from src.risk.ftmo_compliance import FTMOCompliance
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
 
 logger = logging.getLogger(__name__)
 
 _MIN_BARS_FOR_SIGNAL = 200  # need at least slow_ma_window bars
+
+# Key used to persist FTMO halt across process restarts.
+_HALTED_KEY = "mt5_btc:halted"
 
 
 class BTCTrendRunner:
@@ -61,12 +72,16 @@ class BTCTrendRunner:
         state_manager: "StateManager",
         notifier: "DiscordNotifier",
         ftmo_compliance: "FTMOCompliance | None" = None,
+        ftmo_store: "FTMOStateStore | None" = None,
+        control_bus: "ControlBus | None" = None,
     ) -> None:
         self._config = config
         self._broker = broker
         self._state = state_manager
         self._notifier = notifier
         self._ftmo = ftmo_compliance
+        self._ftmo_store = ftmo_store
+        self._control_bus = control_bus
 
         btc_cfg = config["broker"]["btc"]
         self._symbol: str = btc_cfg["symbol"]
@@ -86,7 +101,15 @@ class BTCTrendRunner:
         self._running = False
         self._stop_event = threading.Event()
 
-        # Restore any persisted position across restarts.
+        # BLOCKING-1: persistent halt flag — set when FTMO limit trips, never
+        # auto-cleared.  Operator must restart the process or manually clear the
+        # ``mt5_btc:halted`` KV row to resume.
+        self._halted: bool = False
+
+        # Scheduler reference stored so _cmd_shutdown can stop it.
+        self._scheduler = None
+
+        # Restore any persisted state across restarts.
         self._restore_state()
 
     # ------------------------------------------------------------------
@@ -96,6 +119,7 @@ class BTCTrendRunner:
     def start(self) -> None:
         """Start the APScheduler loop and block until interrupted."""
         from apscheduler.schedulers.blocking import BlockingScheduler
+        from zoneinfo import ZoneInfo
 
         logger.info(
             "BTCTrendRunner starting: symbol=%s fast=%d slow=%d "
@@ -106,6 +130,7 @@ class BTCTrendRunner:
         )
 
         scheduler = BlockingScheduler(timezone="UTC")
+        self._scheduler = scheduler
 
         # MTM / stop / FTMO check every N minutes.
         scheduler.add_job(
@@ -132,6 +157,26 @@ class BTCTrendRunner:
             id="btc_daily_signal",
         )
 
+        # HIGH-bonus-1: FTMO daily baseline reset at 17:00 Europe/Prague.
+        scheduler.add_job(
+            self._ftmo_daily_baseline_reset,
+            "cron",
+            hour=17,
+            minute=0,
+            timezone=ZoneInfo("Europe/Prague"),
+            id="btc_ftmo_daily_baseline_reset",
+            misfire_grace_time=3600,
+        )
+
+        # BLOCKING-5: control-bus polling every 5 seconds.
+        if self._control_bus is not None:
+            scheduler.add_job(
+                self._poll_control,
+                "interval",
+                seconds=5,
+                id="btc_control_poll",
+            )
+
         self._running = True
         try:
             scheduler.start()
@@ -140,6 +185,7 @@ class BTCTrendRunner:
         finally:
             self._running = False
             scheduler.shutdown(wait=False)
+            self._scheduler = None
 
     # ------------------------------------------------------------------
     # Scheduled jobs
@@ -147,13 +193,22 @@ class BTCTrendRunner:
 
     def _daily_signal_check(self) -> None:
         """Run once per day at the configured UTC time for a fresh daily-bar check."""
+        # BLOCKING-1: skip if halted.
+        if self._halted:
+            logger.info("BTCTrendRunner: halted — skipping daily signal check")
+            return
         logger.info("BTCTrendRunner: daily signal check at %s UTC", datetime.now(timezone.utc).strftime("%H:%M"))
         self._check_signal(log_bars=True)
 
-    def _check_signal(self, *, log_bars: bool = False) -> None:
+    def _check_signal(self, *, log_bars: bool = False, _from_yfinance: bool = False) -> None:
         """Fetch daily bars, compute crossover, and enter or exit as needed."""
+        # BLOCKING-1: skip if halted.
+        if self._halted:
+            logger.info("BTCTrendRunner: halted — skipping signal check")
+            return
+
         try:
-            bars = self._fetch_daily_bars()
+            bars, from_yfinance = self._fetch_daily_bars_with_source()
         except Exception as exc:
             logger.error("BTCTrendRunner: bar fetch failed: %s", exc)
             self._notifier.send_error(str(exc), context="btc_bar_fetch")
@@ -164,6 +219,20 @@ class BTCTrendRunner:
             logger.warning(
                 "BTCTrendRunner: insufficient bars (%d < %d) — skipping signal",
                 bar_count, _MIN_BARS_FOR_SIGNAL,
+            )
+            return
+
+        # BLOCKING-4: if we fell back to yfinance AND do not yet have enough
+        # MT5 bars, skip entry decisions.  Stop monitoring for an open position
+        # is still useful (ATR check), but we must not ENTER using yfinance
+        # prices because yfinance BTC-USD differs from FTMO BTCUSD.sim by
+        # 0.5-2%, making the SL wrong basis at the broker.
+        if from_yfinance and self._position is None:
+            logger.warning(
+                "BTCTrendRunner: BTC signal degraded — insufficient MT5 history "
+                "(got %d bars via yfinance fallback, need %d from broker). "
+                "Skipping entry decisions until MT5 catches up.",
+                len(bars), self._slow_window,
             )
             return
 
@@ -283,6 +352,7 @@ class BTCTrendRunner:
         self._persist_position()
 
         self._notifier.send_trade({
+            "bot": "BTC",
             "side": "long",
             "entry_price": fill_price,
             "size": lots,
@@ -322,6 +392,7 @@ class BTCTrendRunner:
         pnl = (fill_price - entry_price) / entry_price * self._position_size_pct
 
         self._notifier.send_trade({
+            "bot": "BTC",
             "side": "long",
             "entry_price": entry_price,
             "exit_price": fill_price,
@@ -368,7 +439,8 @@ class BTCTrendRunner:
 
         Returns True if trading may continue, False if a limit was hit.
         When a limit is hit and a position is open, the position is closed
-        immediately.
+        immediately and ``self._halted`` is set to True (BLOCKING-1).
+        The halt persists across process restarts -- operator must clear it.
         """
         if self._ftmo is None:
             return True
@@ -384,12 +456,14 @@ class BTCTrendRunner:
                 "BTCTrendRunner: FTMO overall loss limit hit (equity=%.2f)", equity
             )
             self._notifier.send_error(
-                f"FTMO overall loss limit hit — equity={equity:.2f}",
+                f"FTMO overall loss limit hit — equity={equity:.2f}. "
+                "Bot halted. Operator must clear halt to resume.",
                 context="btc_ftmo_overall",
             )
             if self._position is not None:
                 price = self._get_current_price() or self._position["entry_price"]
                 self._close_position(price, reason="ftmo_overall_limit")
+            self._set_halted()
             return False
 
         if not self._ftmo.check_daily_limit(equity):
@@ -397,22 +471,46 @@ class BTCTrendRunner:
                 "BTCTrendRunner: FTMO daily loss limit hit (equity=%.2f)", equity
             )
             self._notifier.send_error(
-                f"FTMO daily loss limit hit — equity={equity:.2f}",
+                f"FTMO daily loss limit hit — equity={equity:.2f}. "
+                "Bot halted. Operator must clear halt to resume.",
                 context="btc_ftmo_daily",
             )
             if self._position is not None:
                 price = self._get_current_price() or self._position["entry_price"]
                 self._close_position(price, reason="ftmo_daily_limit")
+            self._set_halted()
             return False
 
         return True
+
+    def _set_halted(self) -> None:
+        """Persist the halt flag to the KV store and set in-memory flag."""
+        self._halted = True
+        try:
+            self._state.set_state(_HALTED_KEY, "1")
+        except Exception as exc:
+            logger.error("BTCTrendRunner: could not persist halt flag: %s", exc)
 
     # ------------------------------------------------------------------
     # Bar / price fetching
     # ------------------------------------------------------------------
 
     def _fetch_daily_bars(self) -> pd.DataFrame | None:
-        """Fetch 400+ daily bars from MT5; fall back to yfinance if too few."""
+        """Fetch 400+ daily bars from MT5; fall back to yfinance if too few.
+
+        Returns a DataFrame or None. Use _fetch_daily_bars_with_source() when
+        you need to know whether the result came from yfinance.
+        """
+        bars, _ = self._fetch_daily_bars_with_source()
+        return bars
+
+    def _fetch_daily_bars_with_source(self) -> tuple[pd.DataFrame | None, bool]:
+        """Fetch daily bars and indicate whether they came from yfinance fallback.
+
+        Returns:
+            (bars, from_yfinance) where from_yfinance=True means MT5 had too
+            few bars and we fell back to yfinance BTC-USD data.
+        """
         lookback_days = 400  # ~400 calendar days covers 200+ trading days
         start = datetime.now(timezone.utc) - timedelta(days=lookback_days)
 
@@ -427,7 +525,7 @@ class BTCTrendRunner:
             logger.warning("BTCTrendRunner: MT5 get_bars failed: %s — trying yfinance", exc)
 
         if bars is not None and len(bars) >= _MIN_BARS_FOR_SIGNAL:
-            return bars
+            return bars, False
 
         # Fall back to yfinance for BTC-USD.
         logger.info(
@@ -440,7 +538,7 @@ class BTCTrendRunner:
             yf_bars = ticker.history(period="2y", interval="1d", auto_adjust=False)
             if yf_bars is None or len(yf_bars) == 0:
                 logger.error("BTCTrendRunner: yfinance returned empty DataFrame")
-                return bars  # return whatever MT5 gave us (may be None)
+                return bars, False  # return whatever MT5 gave us (may be None)
             yf_bars = yf_bars.rename(columns=str.lower).reset_index()
             yf_bars = yf_bars.rename(columns={"date": "timestamp", "index": "timestamp"})
             if "timestamp" not in yf_bars.columns and "Date" in yf_bars.columns:
@@ -449,14 +547,14 @@ class BTCTrendRunner:
             for col in ("open", "high", "low", "close"):
                 if col not in yf_bars.columns:
                     logger.error("BTCTrendRunner: yfinance missing column %s", col)
-                    return bars
+                    return bars, False
             logger.info(
                 "BTCTrendRunner: yfinance returned %d bars for BTC-USD", len(yf_bars)
             )
-            return yf_bars
+            return yf_bars, True
         except Exception as exc:
             logger.error("BTCTrendRunner: yfinance fallback failed: %s", exc)
-            return bars
+            return bars, False
 
     def _get_current_price(self) -> float | None:
         """Return the current BTC price from the broker position or last bar."""
@@ -503,8 +601,19 @@ class BTCTrendRunner:
             )
 
     def _restore_state(self) -> None:
-        """Restore in-memory position from the KV store on startup."""
+        """Restore in-memory position and halt flag from the KV store on startup."""
         import json
+
+        # BLOCKING-1: rehydrate halt flag.
+        halted_raw = self._state.get_state(_HALTED_KEY)
+        if halted_raw == "1":
+            self._halted = True
+            logger.warning(
+                "BTCTrendRunner: FTMO halt flag detected in KV store — "
+                "bot is halted. Operator must clear '%s' to resume.",
+                _HALTED_KEY,
+            )
+
         raw = self._state.get_state(f"{self._state._provider}:btc_position")
         if not raw:
             return
@@ -521,3 +630,171 @@ class BTCTrendRunner:
         except Exception as exc:
             logger.warning("BTCTrendRunner: could not restore position state: %s", exc)
             self._position = None
+
+    # ------------------------------------------------------------------
+    # Control-bus polling (BLOCKING-5)
+    # ------------------------------------------------------------------
+
+    def _poll_control(self) -> None:
+        """Claim and dispatch pending control commands from the dashboard."""
+        if self._control_bus is None:
+            return
+        try:
+            pending = self._control_bus.claim_pending()
+        except Exception:
+            logger.exception("BTCTrendRunner: control_bus.claim_pending failed")
+            return
+        for cmd in pending:
+            self._handle_control_command(cmd)
+
+    def _handle_control_command(self, cmd) -> None:
+        handlers = {
+            "kill_switch": self._cmd_kill_switch,
+            "close_position": self._cmd_close_position,
+            "shutdown": self._cmd_shutdown,
+        }
+        handler = handlers.get(cmd.command)
+        if handler is None:
+            self._control_bus.mark_failed(cmd.id, f"unknown command: {cmd.command}")
+            return
+        try:
+            result = handler(cmd)
+            self._control_bus.mark_completed(cmd.id, result)
+            logger.info(
+                "BTCTrendRunner: control command %s (#%d): %s",
+                cmd.command, cmd.id, result,
+            )
+        except Exception as exc:
+            logger.exception("BTCTrendRunner: control command %s failed", cmd.command)
+            self._control_bus.mark_failed(cmd.id, str(exc))
+
+    def _cmd_kill_switch(self, cmd) -> str:
+        self._set_halted()
+        if self._position is not None:
+            price = self._get_current_price() or self._position["entry_price"]
+            self._close_position(price, reason="kill_switch")
+            return "halted and position closed"
+        return "halted (no open position)"
+
+    def _cmd_close_position(self, cmd) -> str:
+        if self._position is None:
+            return "no open position"
+        price = self._get_current_price() or self._position["entry_price"]
+        self._close_position(price, reason="control_close")
+        return "position closed"
+
+    def _cmd_shutdown(self, cmd) -> str:
+        logger.info("BTCTrendRunner: shutdown command received — stopping scheduler")
+        if self._scheduler is not None:
+            self._scheduler.shutdown(wait=False)
+        return "shutdown initiated"
+
+    # ------------------------------------------------------------------
+    # FTMO daily baseline reset (HIGH-bonus-1)
+    # ------------------------------------------------------------------
+
+    def _ftmo_daily_baseline_reset(self) -> None:
+        """Capture broker equity at 17:00 Europe/Prague as the FTMO daily baseline.
+
+        Mirrors the equity bot's _ftmo_daily_baseline_reset in live_loop.py.
+        Without this call the BTC bot's daily loss baseline never advances past
+        the initial balance, making the daily-loss gate more permissive than
+        FTMO's actual rule after a winning streak.
+        """
+        if self._ftmo is None or self._ftmo_store is None:
+            return
+        try:
+            equity = self._broker.get_account().equity
+        except Exception as exc:
+            logger.error("BTCTrendRunner: FTMO baseline reset: get_account failed: %s", exc)
+            return
+        self._ftmo_store.save_prev_day_close(equity)
+        self._ftmo.update_daily_baseline(equity)
+        logger.info("BTCTrendRunner: FTMO daily baseline reset: equity=%.2f", equity)
+
+
+# ---------------------------------------------------------------------------
+# BLOCKING-2: startup reconciliation helper (module-level for testability)
+# ---------------------------------------------------------------------------
+
+def reconcile_btc_startup(
+    runner: BTCTrendRunner,
+    *,
+    price_tolerance_bps: float = 25.0,
+    qty_tolerance: float = 0.01,
+) -> tuple[str, str]:
+    """Compare runner's restored DB position against the live broker position.
+
+    Called in btc_main.py after BTCTrendRunner is constructed but before
+    runner.start() so that a crash-recovery inconsistency is caught before
+    the first bar check.
+
+    Returns a (status, message) tuple:
+        "ok"        -> continue; caller calls runner.start()
+        "clear_db"  -> broker is flat; caller should clear runner._position
+                       and persist, then continue
+        "halt"      -> mismatch detected; caller should log error, send alert,
+                       and sys.exit(1)
+    """
+    try:
+        broker_pos = runner._broker.get_position(runner._symbol)
+    except Exception as exc:
+        return (
+            "halt",
+            f"reconcile_btc_startup: broker.get_position failed: {exc}",
+        )
+
+    saved_pos = runner._position
+
+    # Both flat: clean state.
+    if saved_pos is None and broker_pos is None:
+        return "ok", ""
+
+    # Broker has a position that DB does not know about (crash before persist).
+    if saved_pos is None and broker_pos is not None:
+        return (
+            "halt",
+            (
+                f"Broker holds {broker_pos.side} {broker_pos.qty} lots @ "
+                f"{broker_pos.avg_entry_price} but DB has no BTC position. "
+                "Halting startup. Close the position in MT5 GUI or update DB "
+                "manually, then restart."
+            ),
+        )
+
+    # DB has a position but broker is flat (e.g. position closed externally).
+    if saved_pos is not None and broker_pos is None:
+        return (
+            "clear_db",
+            "DB has BTC position but broker reports flat — clearing DB position",
+        )
+
+    # Both have a position — compare entry price within tolerance.
+    saved_price = float(saved_pos.get("entry_price", 0.0))
+    broker_price = float(broker_pos.avg_entry_price or 0.0)
+    if broker_price > 0 and saved_price > 0:
+        bps = abs(broker_price - saved_price) / saved_price * 10_000
+        if bps > price_tolerance_bps:
+            return (
+                "halt",
+                (
+                    f"BTC entry price mismatch: broker={broker_price:.2f} "
+                    f"DB={saved_price:.2f} ({bps:.1f} bps > {price_tolerance_bps} bps tolerance). "
+                    "Halting startup — reconcile manually."
+                ),
+            )
+
+    # Compare lots within tolerance.
+    saved_lots = float(saved_pos.get("lots", 0.0))
+    broker_lots = float(broker_pos.qty or 0.0)
+    if abs(broker_lots - saved_lots) > qty_tolerance:
+        return (
+            "halt",
+            (
+                f"BTC lots mismatch: broker={broker_lots:.4f} "
+                f"DB={saved_lots:.4f} (delta {abs(broker_lots - saved_lots):.4f} "
+                f"> {qty_tolerance} tolerance). Halting startup — reconcile manually."
+            ),
+        )
+
+    return "ok", ""

@@ -39,11 +39,13 @@ class DiscordNotifier:
             self._worker.start()
 
     def send_trade(self, trade: dict) -> None:
+        bot = trade.get("bot", "Equity")
+        prefix = f"[{bot}] "
         if trade.get("exit_price") is not None:
             pnl = trade.get("pnl", 0)
             pnl_pct = f"{pnl:+.2%}"
             color = 0x00FF00 if pnl > 0 else 0xFF0000
-            title = f"Trade Closed — {trade.get('exit_reason', 'unknown')}"
+            title = f"{prefix}Trade Closed — {trade.get('exit_reason', 'unknown')}"
             desc = (
                 f"**Side:** {trade.get('side', '?')}\n"
                 f"**Entry:** ${trade.get('entry_price', 0):.2f}\n"
@@ -53,7 +55,7 @@ class DiscordNotifier:
             )
         else:
             color = 0x3498DB
-            title = f"Trade Opened — {trade.get('reason', 'unknown')}"
+            title = f"{prefix}Trade Opened — {trade.get('reason', 'unknown')}"
             desc = (
                 f"**Side:** {trade.get('side', '?')}\n"
                 f"**Entry:** ${trade.get('entry_price', 0):.2f}\n"
