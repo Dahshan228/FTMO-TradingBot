@@ -188,6 +188,11 @@ def main():
     parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning first")
     parser.add_argument("--n-trials", type=int, default=100, help="Optuna trials (default 100)")
     parser.add_argument("--save-dir", type=str, default="models", help="Output directory")
+    parser.add_argument(
+        "--primary", default=None,
+        help="Override primary instrument (default: SPY). Shorthand 'GSPC' becomes '^GSPC'. "
+             "Use ^GSPC when training for the MT5/FTMO US500 path.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO,
@@ -196,22 +201,45 @@ def main():
     config = load_config()
     save_dir = args.save_dir
 
+    # Resolve primary instrument. Default = SPY (legacy Alpaca path).
+    # --primary GSPC selects ^GSPC (S&P 500 cash index) for the MT5/FTMO path.
+    primary_symbol = "SPY"
+    if args.primary:
+        primary_symbol = args.primary if args.primary.startswith("^") else f"^{args.primary}"
+    logger.info(f"Primary instrument: {primary_symbol}")
+
     # 1. Load data
     logger.info("Loading data from database...")
     db = Database(config["data"]["db_path"])
-    tickers = config["data"]["tickers"]
+    tickers = list(config["data"]["tickers"])
+    if primary_symbol not in tickers:
+        # Promote the primary symbol to be loaded alongside macros.
+        tickers.insert(0, primary_symbol)
     bars = {ticker: db.get_bars(ticker) for ticker in tickers}
     db.close()
 
     # 2. Compute features + labels
+    # The feature engine reads bars["SPY"] for the primary instrument's OHLC.
+    # When training on ^GSPC, alias it under the "SPY" key so the engine
+    # computes features on ^GSPC data without needing modification. Macros
+    # (TLT, HYG, LQD, etc.) stay under their real keys.
     logger.info("Computing features...")
-    features_df = compute_features(bars)
-    spy_bars = bars["SPY"]
+    features_bars = dict(bars)
+    if primary_symbol != "SPY":
+        features_bars["SPY"] = bars[primary_symbol]
+    features_df = compute_features(features_bars)
+    spy_bars = bars[primary_symbol]
     # SPY ex-dividend days produce fake DOWN labels on raw (unadjusted) closes.
     # Pull the ex-date list and let generate_labels null the tainted windows.
-    ex_div_dates = fetch_ex_dividend_dates("SPY")
-    if ex_div_dates:
-        logger.info(f"Excluding {len(ex_div_dates)} SPY ex-dividend dates from labels")
+    # ^GSPC is a cash index — no dividends — so skip the fetch when the primary
+    # is not an ETF that distributes.
+    if primary_symbol == "SPY":
+        ex_div_dates = fetch_ex_dividend_dates("SPY")
+        if ex_div_dates:
+            logger.info(f"Excluding {len(ex_div_dates)} SPY ex-dividend dates from labels")
+    else:
+        ex_div_dates = []
+        logger.info(f"{primary_symbol} is not an ETF — no ex-dividend filtering")
 
     label_method = config["model"].get("label_method", "fixed_horizon")
     if label_method == "triple_barrier":

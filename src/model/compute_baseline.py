@@ -34,6 +34,11 @@ def main() -> int:
     parser.add_argument("--model", default=None, help="Path to LightGBM model (default: model.path in config)")
     parser.add_argument("--out", default="config/signal_baseline.json")
     parser.add_argument(
+        "--primary", default=None,
+        help="Override primary instrument (default: SPY). Use ^GSPC for the MT5/FTMO US500 path. "
+             "Shorthand 'GSPC' becomes '^GSPC'.",
+    )
+    parser.add_argument(
         "--train-end-year",
         type=int,
         default=None,
@@ -51,8 +56,15 @@ def main() -> int:
         log.error(f"Model not found: {model_path}")
         return 1
 
+    primary_symbol = "SPY"
+    if args.primary:
+        primary_symbol = args.primary if args.primary.startswith("^") else f"^{args.primary}"
+    log.info(f"Primary instrument: {primary_symbol}")
+
     db = Database(config["data"]["db_path"])
-    tickers = config["data"].get("tickers", [])
+    tickers = list(config["data"].get("tickers", []))
+    if primary_symbol not in tickers:
+        tickers.insert(0, primary_symbol)
     bars: dict[str, pd.DataFrame] = {}
     for t in tickers:
         df = db.get_bars(t)
@@ -63,6 +75,10 @@ def main() -> int:
     if not bars:
         log.error("No bar data found in database — run backfill first")
         return 2
+
+    # Alias the primary as "SPY" for the feature engine (same pattern as run_training).
+    if primary_symbol != "SPY" and primary_symbol in bars:
+        bars["SPY"] = bars[primary_symbol]
 
     features = compute_features(bars)
     feature_cols = config.get("model", {}).get("features", [])

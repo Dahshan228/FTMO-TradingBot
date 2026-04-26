@@ -87,6 +87,11 @@ models/*.bin
 models/*.json
 !models/.gitkeep
 
+# Per-instrument model variant directories (e.g., models_gspc/ for MT5/FTMO
+# US500 retraining). Same rationale as models/ — fully regenerable from
+# `python -m src.model.run_training --primary <SYMBOL> --tune --save-dir <dir>`.
+models_*/
+
 # Live runtime artifacts — regenerable from training/baseline scripts.
 config/signal_baseline.json
 
@@ -97,6 +102,9 @@ logs/jobs/
 logs/sentinels/
 !logs/.gitkeep
 trading.log
+# Training run logs at repo root (e.g., training_gspc.log from
+# `python -m src.model.run_training | tee training_<symbol>.log`).
+training*.log
 
 # Node / Dashboard
 node_modules/
