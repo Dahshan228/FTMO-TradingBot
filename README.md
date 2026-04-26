@@ -148,6 +148,8 @@ Worst single year ever: -1.8% (2022 bear, death cross protected). Best single ye
 
 Prior table above (25.6% gross / 15.4% live) used the unoptimized 50/200 + 10% + 3x config. Numbers in the table cells are still illustrative of year-by-year shape; absolute magnitudes scale ~+42% with the optimized config.
 
+**Forex bot (added 2026-04-26):** adds ~+1.2% combined CAGR (~$1.2K/yr) on 3 pairs at 5% size each. Modest but uncorrelated diversification — JPY pairs tend to safe-haven during equity stress. Per-pair Sharpe 0.50–0.80 over the 13-year sweep, max DD < 1.5% per pair. **Three-bot estimate: ~$17.7K/year average** to trader on $100K funded.
+
 ---
 
 ## Trading modes
@@ -167,8 +169,27 @@ Real-money modes (`alpaca-live`, `mt5-funded`) require explicit confirmation at 
 ### Switching modes
 
 * **Alpaca paper → Alpaca live:** set `broker.alpaca.mode: live` and `broker.alpaca.base_url: https://api.alpaca.markets`. Or pass `--live` (mutates both at startup).
-* **FTMO Demo → Challenge:** buy a Challenge from FTMO, update `.env` with new credentials, set `broker.mt5.mode: challenge`, `broker.mt5.symbol: US500` (drop `.sim`), update `broker.mt5.server` to whatever FTMO assigns (typically `FTMO-Server2`).
+* **FTMO Demo → Challenge:** buy a Challenge from FTMO, update `.env` with new credentials, set `broker.mt5.mode: challenge`, strip `.sim` from EVERY symbol (see migration checklist below), update `broker.mt5.server` to whatever FTMO assigns (typically `FTMO-Server2`).
 * **FTMO Challenge → Funded:** pass the Challenge, get new credentials, set `broker.mt5.mode: funded` and update server name (typically `FTMO-Server3`).
+
+#### Demo → Funded symbol migration checklist
+
+FTMO Demo uses a `.sim` suffix on every symbol; funded accounts drop the suffix. Same MT5 server (OANDA-Demo-1) sources both books, but the suffix scopes which one your trade lands on.
+
+| Bot | Demo | Funded |
+|---|---|---|
+| Equity | `US500.sim` | `US500` |
+| BTC | `BTCUSD.sim` | `BTCUSD` |
+| Forex pairs | `EURUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim` | `EURUSD`, `GBPJPY`, `USDJPY`, `GBPUSD` |
+
+**Migration steps when you fund:**
+1. Edit `config/settings.yaml` — strip `.sim` from `broker.mt5.symbol`, `broker.btc.symbol`, every `broker.forex.pairs[].symbol`
+2. Set `broker.mt5.mode: funded` (or pass `--live` at launch)
+3. Update `.env` with funded credentials if they differ
+4. Run `python -m scripts.preflight` — the funded-symbol guard will FAIL with a list if any `.sim` is left in config
+5. Smoke test with equity bot first (one trade, verify it lands on `US500` not `US500.sim`) before re-enabling BTC + forex
+
+The MT5Adapter's `_resolve_symbol` will refuse to launch with `.sim` symbols against a funded server (raises `BrokerAPIError("No symbol matching ...")`) — fail-fast, not silent mistrade. The preflight guard catches it earlier.
 
 ---
 
@@ -176,51 +197,60 @@ Real-money modes (`alpaca-live`, `mt5-funded`) require explicit confirmation at 
 
 ### Pre-flight (Saturday or earlier)
 
+The single source of truth for "are we ready" is the preflight script — runs ~30 environment, config, credential, model-artifact, and MT5-connectivity checks in one shot.
+
 ```bash
-# 1. Verify all tests pass
+python -m scripts.preflight
+# Expected: PASSED 56  WARNINGS 0  FAILED 0  -> "GO"
+```
+
+If anything FAILs, fix it before launch. WARNs are advisory (e.g., a missing optional env var).
+
+```bash
+# Optional sanity checks (preflight already covers these):
+
+# Run full test suite
 pytest tests/ -q
-# Expected: 931 passed
+# Expected: 1100+ passed
 
-# 2. Verify settings
-python -c "
-import yaml
-cfg = yaml.safe_load(open('config/settings.yaml'))
-print('provider:', cfg['broker']['provider'])
-print('mt5.symbol:', cfg['broker']['mt5']['symbol'])
-print('mt5.mode:', cfg['broker']['mt5']['mode'])
-print('btc.symbol:', cfg['broker']['btc']['symbol'])
-print('execution.kelly_fraction:', cfg['execution']['kelly_fraction'])
-print('model.path:', cfg['model']['path'])
-"
-
-# 3. Verify .env has all 7 credentials (don't print values)
+# Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
 # Expected: ALPACA_API_KEY, ALPACA_SECRET_KEY, DISCORD_WEBHOOK_URL, FMP_API_KEY,
 #           FTMO_MT5_ACCOUNT, FTMO_MT5_PASSWORD, FTMO_MT5_SERVER
-
-# 4. Verify model artifacts present
-ls models_gspc_full_kelly/production*
-
-# 5. Verify MT5 terminal connection
-python -c "
-import MetaTrader5 as mt5
-mt5.initialize()
-ai = mt5.account_info()
-print('account:', ai.login, 'equity:', ai.equity, 'server:', ai.server)
-mt5.shutdown()
-"
-# Expected: account number, equity ~$100,000, FTMO/OANDA server
 ```
 
-### Sunday-night launch sequence
+### Sunday-night launch — PREFERRED: dashboard one-click
+
+**Single terminal, single click.**
 
 **1. Confirm MT5 terminal is running and Algo Trading is enabled:**
-- MT5 GUI open, logged into FTMO Demo
+- MT5 GUI open, logged into FTMO Demo (account 1600126449, server OANDA-Demo-1)
 - Toolbar `Algo Trading` button is GREEN (not red)
 - `Tools → Options → Expert Advisors`: "Allow algo trading" checked
+- Right-click each symbol in Market Watch → Show: `US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim`
+
+**2. Launch dashboard:**
+```bash
+streamlit run src/broker/dashboard.py
+```
+Browser opens at http://localhost:8501. Header should show `[MT5] OANDA-Demo-1`.
+
+**3. In the Bots panel click `▶ Start All`**
+
+The dashboard spawns all three supervisors as detached subprocesses (they survive a dashboard restart). To stop everything: `■ Stop All`. To start/stop one bot at a time, use the per-bot rows below the master buttons.
+
+Discord should fire one `Bot Started` notification per bot.
+
+### Sunday-night launch — FALLBACK: manual 4-terminal
+
+Use this if the dashboard is unavailable or you want to stream each bot's stdout to a separate window.
+
+**1. Confirm MT5 terminal is running** (same as above).
 
 **2. Launch equity bot in Terminal 1:**
 ```bash
+python -m scripts.run_forever                # supervisor (recommended)
+# OR
 python -m src.broker.main 2>&1 | tee trading.log
 ```
 
@@ -230,45 +260,60 @@ Watch for:
 - `Bar streaming enabled (provider=mt5, ...)`
 - `Order/fill stream enabled`
 - `Scheduler started`
-- Discord notification: `FTMO DEMO`
+- Discord notification: `[Equity] Bot Started — FTMO DEMO`
 
 **3. Launch BTC bot in Terminal 2 (after equity bot stable for ~30s):**
 ```bash
-# Recommended: use the supervisor (auto-restart on crash, MT5 health check)
-python -m scripts.run_forever_btc
-
-# Or, single-process for development / debugging:
+python -m scripts.run_forever_btc            # supervisor (recommended)
+# OR
 python -m src.broker.btc_main 2>&1 | tee btc_trading.log
 ```
 
 Watch for:
 - Same connection/FTMO messages
-- `BTCTrendRunner initialized`
-- First daily signal check at next 00:05 UTC
+- `BTCTrendRunner starting: symbol=BTCUSD.sim ...`
+- First daily signal check at next 00:15 UTC
+- Discord: `[BTC] Bot Started`
 
-**4. Open dashboard in Terminal 3:**
+**4. Launch Forex bot in Terminal 3:**
+```bash
+python -m scripts.run_forever_forex          # supervisor (recommended)
+# OR
+python -m src.broker.forex_main 2>&1 | tee forex_trading.log
+```
+
+Watch for:
+- `ForexTrendRunner starting: pairs=GBPJPY.sim,USDJPY.sim,GBPUSD.sim ...`
+- One per-pair config line
+- First daily signal check at next 00:20 UTC
+- Discord: `[FOREX] Bot Started`
+
+**5. Open dashboard in Terminal 4:**
 ```bash
 streamlit run src/broker/dashboard.py
 ```
-Browser opens at http://localhost:8501. Header should show `[MT5] OANDA-Demo-1`.
+The dashboard's Bots panel will reflect the running PIDs even though it didn't spawn them.
 
 ### Monitor first 24 hours
 
 | What to watch | Where | Healthy? |
 |---|---|---|
 | Bar arrival timing | dashboard heartbeat | ≤ 16 min stale during NYSE cash session |
-| MT5 disconnects | trading.log + btc_trading.log | zero `Bar stream stalled` warnings |
+| MT5 disconnects | `trading.log` + `btc_trading.log` + `forex_trading.log` | zero `Bar stream stalled` warnings |
 | FTMO gate trips | log lines `FTMO ... LIMIT HIT` | none expected |
-| Position sizing | first entry log | matches `quantize_size` calculation |
+| Position sizing | first entry log per bot | matches `quantize_size` calculation; forex lots ≤ 1.0 |
 | SL attached | `_verify_sl_attached` log | `OK` not `defensive modify_stops` |
-| Discord notifications | webhook channel | bot startup, then per-trade only |
+| Discord notifications | webhook channel | one `Bot Started` per bot, then per-trade only |
+| Forex symbol routing | first forex order in `forex_trading.log` | `symbol=GBPJPY.sim` (NOT `US500.sim`) |
+| Combined exposure | dashboard FTMO panel | usually 0%; spikes to ≤ 57% under maximum-positions stack |
 
 ### Critical: do NOT do these
 
-- Don't run multiple equity bot instances against the same FTMO account (dual `provider="mt5"` state writes will collide)
-- Don't manually close positions opened by the bot via MT5 GUI without first pausing the bot via dashboard (state desync)
+- Don't run multiple equity bot instances against the same FTMO account (dual `provider="mt5"` state writes will collide). Same for BTC (`mt5_btc`) and forex (`mt5_forex`) — exactly one of each.
+- Don't manually close positions opened by the bot via MT5 GUI without first pausing the bot via dashboard (state desync — startup reconcile will halt or clear depending on direction)
 - Don't change `.env` while bots are running (cached at startup)
 - Don't change `kelly_fraction` or `max_position_pct` mid-position (sizing math goes weird until next entry)
+- Don't switch `mt5.mode: funded` without stripping `.sim` from every symbol — see migration checklist above. Preflight will fail with the offending list before launch.
 
 ---
 
@@ -310,13 +355,14 @@ src/
   risk/
     risk_manager.py                  # Inner-ring kill switch + circuit breaker
     ftmo_compliance.py               # FTMO 5%/10% gate overlay + state persistence
-  strategies/                        # NEW
-    btc_trend.py                     # 50/200 golden cross strategy + ATR stop
-    btc_runner.py                    # Live BTC bot main loop
+  strategies/
+    btc_trend.py                     # Golden-cross primitives (reused by forex)
+    btc_runner.py                    # BTC live runner (single symbol)
+    forex_runner.py                  # Forex live runner (multi-pair, mt5_forex)
   broker/
     adapter.py                       # BrokerAdapter ABC + AlpacaAdapter (legacy)
     mock_adapter.py                  # Test stub for Alpaca path
-    mt5_adapter.py                   # MetaTrader5 SDK wrapper (idempotent submit, hedging-mode aware)
+    mt5_adapter.py                   # MetaTrader5 SDK wrapper (per-symbol resolution + cache)
     mock_mt5_adapter.py              # Test stub for MT5 path
     mt5_stream.py                    # Poll-based bar/order streams for MT5
     stream.py                        # Alpaca BarAggregator + AlpacaBarStream
@@ -325,31 +371,41 @@ src/
     cfd_calendar.py                  # 23/5 CFD trading hours + holidays
     market_calendar.py               # NYSE 2024-2030
     news_gate.py                     # Economic calendar event filter
-    discord.py                       # Async Discord webhook
+    discord.py                       # Async Discord webhook (FOREX-aware formatting)
     live_data.py                     # Multi-ticker fetcher (yfinance / mt5 hybrid)
     live_loop.py                     # Equity bot main loop (hybrid hours, FTMO gates 23/5)
     metrics.py                       # Slippage / signal distribution / divergence
     control_bus.py                   # SQLite command queue (dashboard ↔ bot)
-    job_manager.py                   # Dashboard-spawned supervisor
+    job_manager.py                   # Multi-bot supervisor manager (equity/btc/forex kinds)
     _job_wrapper.py                  # Subprocess sentinel writes
-    dashboard_data.py                # Pure data-loading helpers (testable)
-    dashboard.py                     # Streamlit UI + control plane
+    dashboard_data.py                # Pure data-loading helpers (load_btc_state + load_forex_state)
+    dashboard.py                     # Streamlit UI (Bots panel: Start All / per-bot)
     calendar_updater.py              # FMP economic calendar refresh
     update_calendar.py               # CLI: python -m src.broker.update_calendar
     mode.py                          # Trading mode taxonomy + safety classification
     main.py                          # Equity bot CLI entry point
-    btc_main.py                      # NEW: BTC bot CLI entry point
+    btc_main.py                      # BTC bot CLI entry point
+    forex_main.py                    # Forex bot CLI entry point
+  risk/
+    risk_manager.py                  # Inner-ring kill switch + circuit breaker
+    ftmo_compliance.py               # FTMO 5%/10% gate + state persistence
+    combined_exposure.py             # Cross-bot exposure aggregation (incl. forex)
 scripts/
-  run_forever.py                     # Supervisor (equity bot, MT5 health check)
+  run_forever.py                     # Equity supervisor
+  run_forever_btc.py                 # BTC supervisor
+  run_forever_forex.py               # Forex supervisor
+  _supervisor_common.py              # Shared MT5-health / restart helpers
+  preflight.py                       # 56 launch-readiness checks
+  forex_param_sweep.py               # One-off: re-run the forex 4-D parameter sweep
   retrain_scheduler.py               # Scheduled retraining
 config/
-  settings.yaml                      # All parameters (broker, model, execution, risk, btc)
+  settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 931 tests across all modules
+tests/                               # 1100+ tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
-  superpowers/plans/                 # Implementation plans
+  superpowers/plans/                 # Implementation plans (incl. forex bot)
 ```
 
 ---
@@ -367,11 +423,17 @@ docs/
 | `broker.mt5.server` | FTMO MT5 server name (from email) |
 | `broker.mt5.challenge_initial_balance` | Account starting balance for FTMO accounting |
 | `broker.mt5.profit_target_pct` | 0.10 (Phase 1), 0.05 (Phase 2), 0 (Funded) |
-| `broker.btc.symbol` | `BTCUSD.sim` |
-| `broker.btc.position_size_pct` | 0.10 (10% of equity per BTC trade) |
-| `broker.btc.atr_stop_mult` | 3.0 |
-| `broker.btc.fast_ma_window` | 50 |
-| `broker.btc.slow_ma_window` | 200 |
+| `broker.btc.symbol` | `BTCUSD.sim` (Demo) or `BTCUSD` (Funded) |
+| `broker.btc.position_size_pct` | 0.12 (12% of equity per BTC trade — optimized) |
+| `broker.btc.atr_stop_mult` | 4.0 (wider than 3x to hold through chop) |
+| `broker.btc.fast_ma_window` | 30 |
+| `broker.btc.slow_ma_window` | 150 |
+| `broker.btc.inner_kill_pct` | 0.04 (4% per-position emergency exit) |
+| `broker.forex.pairs` | List of `{symbol, fast_ma_window, slow_ma_window, position_size_pct, atr_stop_mult}` per pair |
+| `broker.forex.timeframe` | `D1` (daily bars) |
+| `broker.forex.signal_check_minute_utc` | 20 (5 min offset from BTC at 00:15 to space out daily-bar fetches) |
+| `broker.forex.inner_kill_pct` | 0.04 |
+| `risk.combined_exposure_cap_pct` | 0.60 (cap across all 3 bots — bumped from 0.40 for forex) |
 | `data.tickers` | List of yfinance symbols to backfill (SPY + macros) |
 | `data.history_start` | Backfill start date |
 | `model.path` | Active model file (currently `models_gspc_full_kelly/production.lgb`) |
@@ -386,14 +448,14 @@ docs/
 
 ## Risk management
 
-**Four layers of defense per bot** (BTC bot has additional inner-kill ring above FTMO):
+**Four layers of defense per bot** (BTC and Forex bots have an additional inner-kill ring above FTMO):
 
 1. **ATR stop loss** (server-side, attached to position) — primary stop, broker fires automatically
-2. **Inner kill switch** — bot-side, 4% on BTC position / 6% peak-relative for equity (faster than FTMO floor)
-3. **FTMO daily loss** — 5% from prev-day close → bot pauses
+2. **Inner kill switch** — bot-side, 4% per BTC/forex position, 6% peak-relative for equity (faster than FTMO floor)
+3. **FTMO daily loss** — 5% from prev-day close → bot halts
 4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
 
-Plus **combined-exposure cap** — both bots check each other's open positions before entering; if combined would exceed 40% of equity, the new entry is skipped.
+Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **60%** — bumped from 40% to fit forex), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack: 30% equity + 12% BTC + 15% forex (3 pairs × 5%) = 57%.
 
 Two-ring detail:
 
@@ -429,15 +491,33 @@ Each NYSE cash-hours 15-min bar:
 
 ### BTC bot (rule-based)
 
-Once per day at 00:05 UTC + hourly:
-1. Fetch latest BTC daily bars from MT5 (yfinance fallback if <200 bars)
-2. Compute 50d MA and 200d MA
+Once per day at 00:15 UTC + hourly:
+1. Fetch latest BTC daily bars from MT5 (yfinance fallback if <200 bars; entries blocked while on yfinance)
+2. Compute 30d MA and 150d MA (optimized 2026-04-26 from the original 50/200)
 3. **In a long position?**
-   - Death cross fired (50 < 200) → close at market
-   - Otherwise check ATR stop (every 5 min): if low < entry − 3×ATR, close
+   - Death cross fired (30 < 150) → close at market
+   - Otherwise check ATR stop (every 5 min): if low < entry − 4×ATR, close
+   - Otherwise check inner kill (every 5 min): if unrealized loss ≥ 4% of position notional, close
 4. **Flat?**
-   - Golden cross active (50 > 200) → enter long with SL at entry − 3×ATR
+   - Golden cross active (30 > 150) → enter long at 12% size with SL at entry − 4×ATR
    - Otherwise stay flat
+
+### Forex bot (rule-based, multi-pair)
+
+Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 3 pairs and runs them in parallel under one scheduler:
+
+| Pair | fast / slow MA | size | ATR stop |
+|---|---|---|---|
+| GBPJPY.sim | 50 / 200 | 5% | 3× |
+| USDJPY.sim | 50 / 150 | 5% | 4× |
+| GBPUSD.sim | 20 / 100 | 5% | 5× |
+
+For each pair independently:
+1. Fetch daily bars (MT5 with yfinance fallback)
+2. **In a position?** Death cross → close. ATR stop / inner kill (every 5 min) → close.
+3. **Flat?** Golden cross → enter long at the per-pair size with per-pair ATR-stop multiplier. Combined-exposure check before submitting.
+
+Configs picked via 4-D parameter sweep on 13y of yfinance daily bars; see `scripts/forex_param_sweep.py` to re-run.
 
 ---
 
@@ -445,10 +525,14 @@ Once per day at 00:05 UTC + hourly:
 
 Discord webhooks (optional). Set `DISCORD_WEBHOOK_URL` to enable.
 
-Both bots send to the same webhook. Each notification has a clear bot prefix in the message body:
-- Equity bot: `FTMO DEMO`, `FTMO CHALLENGE`, etc. via mode helper
-- BTC bot: similar mode tagging
-- Trade alerts include symbol so you can distinguish
+All three bots send to the same webhook. Trade titles carry a bot prefix:
+- `[Equity]` — LightGBM bot trades on US500
+- `[BTC]` — golden-cross BTC trades
+- `[FOREX]` — multi-pair forex trades; trade body also includes `Symbol:` line for disambiguation across pairs
+
+Price formatting:
+- Equity / BTC: `$1234.56` (2 decimals, dollar prefix — appropriate for indices and BTC)
+- Forex: `1.10523` (5 decimals, no dollar — appropriate for FX quote ratios)
 
 Webhook URL is type-only-logged on errors (the secret never appears in stack traces).
 
@@ -457,13 +541,14 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 931 tests
+pytest tests/                       # all 1100+ tests
 pytest tests/ -k mt5                # filter
-pytest tests/strategies/            # BTC bot tests only
-pytest tests/risk/                  # FTMO compliance tests
+pytest tests/strategies/            # BTC + forex runner tests
+pytest tests/risk/                  # FTMO compliance + combined exposure tests
+pytest tests/test_job_manager*.py   # multi-bot supervisor dispatch tests
 ```
 
-Coverage spans: data fetcher, feature engine, labels, training, prediction, validation, execution engine, sizing, stops, risk manager, FTMO compliance, all broker adapters (Alpaca + MT5 + mocks), live loop (Alpaca + MT5 paths), bar streams, order streams, state persistence, news gate, mode taxonomy, BTC strategy + runner, dashboard data, control bus.
+Coverage spans: data fetcher, feature engine, labels, training, prediction, validation, execution engine, sizing, stops, risk manager, FTMO compliance, **combined exposure (multi-bot incl. forex)**, all broker adapters (Alpaca + MT5 + mocks; **MT5 multi-symbol routing**), live loop (Alpaca + MT5 paths), bar streams, order streams, state persistence, news gate, mode taxonomy, **BTC + forex strategies + runners**, dashboard data (incl. forex panel + Discord forex formatting), **multi-bot job manager + supervisor scripts**, control bus.
 
 The tests use `mock_mt5` fixture (in `tests/conftest.py`) to stub the MetaTrader5 module via `sys.modules` — tests run on any platform without an MT5 terminal.
 
@@ -520,11 +605,29 @@ BTC bot's per-position emergency exit fired at -4% loss on the position (indepen
 BTC bot detected MT5 terminal disconnect (60s health check). Bot halts (won't enter new positions). Existing positions are protected by server-side SL. To recover: restore MT5 connection, then clear halt flag manually via SQL (`DELETE FROM state WHERE key = 'mt5_btc:halted'`) or via the dashboard control plane.
 
 ### Halt flag set, can't trade
-BTC bot's halt persists across restarts (intentional — operator must explicitly clear). To clear:
-```sql
+BTC and Forex bots' halts persist across restarts (intentional — operator must explicitly clear). To clear:
+```sh
+# BTC
 sqlite3 data/trading.db "DELETE FROM state WHERE key = 'mt5_btc:halted'"
+# Forex
+sqlite3 data/trading.db "DELETE FROM state WHERE key = 'mt5_forex:halted'"
 ```
-Then restart the bot. For the equity bot, use the dashboard's "Resume" button.
+Then restart the affected bot (or click `Start` for that bot in the dashboard). For the equity bot, use the dashboard's "Resume" button.
+
+### Forex bot crashed
+With `python -m scripts.run_forever_forex` (or the dashboard "Start All"), it auto-restarts on crash with the same exponential backoff as the BTC supervisor. Per-pair position state, halt flag, and FTMO baseline persist across restarts.
+
+### Forex `--live` aborts non-interactively
+```
+ERROR: Funded mode requires interactive confirmation OR FOREX_BOT_LIVE_CONFIRMED=YES
+```
+Run from interactive terminal and type `YES`, or set `FOREX_BOT_LIVE_CONFIRMED=YES` env var (parallel to `BTC_BOT_LIVE_CONFIRMED` and `SPY_BOT_LIVE_CONFIRMED`).
+
+### Forex bot logs `forex_signal_check_HH:MM` but no entries
+Either (a) no golden cross is active on any configured pair, (b) entry blocked by combined-exposure cap (look for `combined exposure ...% would exceed cap` log line), or (c) bot fell back to yfinance bars (entries blocked until MT5 catches up — `forex_trading.log` will show `degraded — yfinance fallback`).
+
+### "No symbol matching pattern *EURUSD.sim*" error at forex bot startup
+You're on a funded server with `.sim` symbols still in config. Run preflight (`python -m scripts.preflight`) — the funded-symbol guard will list every offending entry. See the **Demo → Funded symbol migration checklist** above.
 
 ---
 
@@ -532,10 +635,13 @@ Then restart the bot. For the equity bot, use the dashboard's "Resume" button.
 
 | Decision | Rationale |
 |---|---|
-| Two bots, not one multi-strategy bot | Cleaner state isolation, independent failure domains, simpler reasoning. Both share FTMO account naturally via account-level equity. |
+| Three bots, not one multi-strategy bot | Cleaner state isolation, independent failure domains, simpler reasoning. All share FTMO account naturally via account-level equity. |
 | Full Kelly sizing (was tenth-Kelly) | Tenth-Kelly produced ~0.27% annual — too small for FTMO economics. Full Kelly is mathematically optimal for compounding. Worst-fold backtest DD 4.28% stays under FTMO 5% daily limit. |
 | BTC long-only, not long-short | BTC short squeezes are vicious; documented historical losses on shorts during bull runs. Long-only with death-cross exit captures the asymmetric upside without short-side blowups. |
-| BTC at 10% size, equity at 26% (full Kelly) | Combined max exposure 36% well under FTMO 1:5 (500%) leverage cap. Worst combined backtest year -2.49% (FTMO 10% safe). |
+| BTC at 12% size, equity at 30% (full Kelly), forex at 5% per pair × 3 pairs | Combined max exposure 57% under the bumped 60% cap, well below FTMO 1:5 (500%) leverage. Worst combined backtest year -2.50% (FTMO 10% safe). |
+| Forex: 3 pairs not more | Operational complexity grows non-linearly. 3 pairs caps daemon-thread / MT5-poll load and keeps combined exposure manageable. Pair selection (GBPJPY, USDJPY, GBPUSD) was top-3 by Sharpe with FTMO-safe DD on a 13-year sweep. |
+| Forex strategy reuses BTC primitives | `golden_cross_signals` and `_atr_pct` from `btc_trend.py` are generic. No separate forex strategy module — DRY win, less surface area. |
+| Per-symbol `_resolve_symbol` cache in MT5Adapter | Original adapter was hardcoded single-symbol; multi-pair forex required per-call routing. Cache prevents `mt5.symbols_get` on every order. |
 | Train on `^GSPC` not SPY for MT5 path | `^GSPC` is the cash index US500 CFD references. ETF arb / dividend lag absent. yfinance has 50+ years free data. |
 | Rule-based BTC strategy, not ML | 50/200 golden cross is universally robust. No parameters to overfit. Survives all 4 walk-forward windows positive at safe sizing. |
 | Server-side SL on every order | FTMO requires it. Bonus: stops fire even if bot is offline. |

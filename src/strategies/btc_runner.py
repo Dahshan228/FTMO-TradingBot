@@ -767,11 +767,11 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _poll_control(self) -> None:
-        """Claim and dispatch pending control commands from the dashboard."""
+        """Claim and dispatch pending control commands targeted at the BTC bot."""
         if self._control_bus is None:
             return
         try:
-            pending = self._control_bus.claim_pending()
+            pending = self._control_bus.claim_pending(target="btc")
         except Exception:
             logger.exception("BTCTrendRunner: control_bus.claim_pending failed")
             return

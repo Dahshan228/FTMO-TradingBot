@@ -20,6 +20,7 @@ class Command:
     created_by: str
     executed_at: datetime | None = None
     result: str | None = None
+    target: str = "equity"
 
 
 def _utcnow_iso() -> str:
@@ -47,12 +48,23 @@ class ControlBus:
                 created_at TEXT NOT NULL,
                 created_by TEXT NOT NULL DEFAULT 'dashboard',
                 executed_at TEXT,
-                result TEXT
+                result TEXT,
+                target TEXT NOT NULL DEFAULT 'equity'
             );
             CREATE INDEX IF NOT EXISTS idx_control_commands_status
                 ON control_commands(status, id);
+            CREATE INDEX IF NOT EXISTS idx_control_commands_target
+                ON control_commands(target, status);
             """
         )
+        # Idempotent migration for older DBs that pre-date the ``target`` column.
+        cur = self.db.conn.execute("PRAGMA table_info(control_commands)")
+        cols = {row[1] for row in cur.fetchall()}
+        if "target" not in cols:
+            self.db.conn.execute(
+                "ALTER TABLE control_commands ADD COLUMN target TEXT "
+                "NOT NULL DEFAULT 'equity'"
+            )
         self.db.conn.commit()
 
     def submit(
@@ -60,21 +72,38 @@ class ControlBus:
         command: str,
         args: dict[str, Any] | None = None,
         created_by: str = "dashboard",
+        target: str = "equity",
     ) -> int:
+        """Insert a command for one bot to consume.
+
+        ``target`` selects which bot polls / claims this command.  Multi-bot
+        operations (Kill Switch, Shutdown) submit one row per bot rather than
+        broadcasting one row, because ``claim_pending`` atomically transitions
+        rows pending -> executing — only one bot would ever see a broadcast row.
+        """
         cur = self.db.conn.execute(
-            "INSERT INTO control_commands (command, args, created_at, created_by) "
-            "VALUES (?, ?, ?, ?)",
-            (command, json.dumps(args or {}), _utcnow_iso(), created_by),
+            "INSERT INTO control_commands (command, args, created_at, created_by, target) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (command, json.dumps(args or {}), _utcnow_iso(), created_by, target),
         )
         self.db.conn.commit()
         return int(cur.lastrowid)
 
-    def claim_pending(self) -> list[Command]:
+    def claim_pending(self, target: str = "equity") -> list[Command]:
+        """Claim every pending command targeted at ``target``.
+
+        Atomic ``BEGIN IMMEDIATE`` + ``UPDATE status='executing'`` ensures two
+        polling threads of the SAME bot don't double-claim — and per-bot target
+        filtering keeps three different bots from stealing each other's commands.
+        """
         self.db.conn.execute("BEGIN IMMEDIATE")
         try:
             cur = self.db.conn.execute(
-                "SELECT id, command, args, status, created_at, created_by, executed_at, result "
-                "FROM control_commands WHERE status = 'pending' ORDER BY id ASC"
+                "SELECT id, command, args, status, created_at, created_by, "
+                "executed_at, result, target "
+                "FROM control_commands WHERE status = 'pending' AND target = ? "
+                "ORDER BY id ASC",
+                (target,),
             )
             rows = cur.fetchall()
             if not rows:
@@ -110,7 +139,8 @@ class ControlBus:
 
     def recent(self, limit: int = 20) -> list[Command]:
         cur = self.db.conn.execute(
-            "SELECT id, command, args, status, created_at, created_by, executed_at, result "
+            "SELECT id, command, args, status, created_at, created_by, "
+            "executed_at, result, target "
             "FROM control_commands ORDER BY id DESC LIMIT ?",
             (limit,),
         )
@@ -118,7 +148,8 @@ class ControlBus:
 
     def get(self, command_id: int) -> Command | None:
         row = self.db.conn.execute(
-            "SELECT id, command, args, status, created_at, created_by, executed_at, result "
+            "SELECT id, command, args, status, created_at, created_by, "
+            "executed_at, result, target "
             "FROM control_commands WHERE id = ?",
             (command_id,),
         ).fetchone()
@@ -128,6 +159,7 @@ class ControlBus:
 
     @staticmethod
     def _row_to_command(row: tuple, status_override: str | None = None) -> Command:
+        target = row[8] if len(row) > 8 and row[8] else "equity"
         return Command(
             id=row[0],
             command=row[1],
@@ -137,4 +169,5 @@ class ControlBus:
             created_by=row[5],
             executed_at=_parse_dt(row[6]),
             result=row[7],
+            target=target,
         )

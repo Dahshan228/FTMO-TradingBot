@@ -3149,11 +3149,11 @@ class LiveTradingLoop:
             logger.exception("save_halt_flags failed")
 
     def _poll_control(self) -> None:
-        """Claim and dispatch any pending control commands."""
+        """Claim and dispatch any pending control commands targeted at the equity bot."""
         if self._control_bus is None:
             return
         try:
-            pending = self._control_bus.claim_pending()
+            pending = self._control_bus.claim_pending(target="equity")
         except Exception:
             logger.exception("control_bus.claim_pending failed")
             return

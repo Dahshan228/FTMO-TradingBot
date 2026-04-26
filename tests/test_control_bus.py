@@ -180,3 +180,75 @@ class TestClaimPendingAtomicity:
 
         db1.close()
         db2.close()
+
+
+class TestPerBotTargeting:
+    """Multi-bot targeting: each bot only claims commands for its own target."""
+
+    def test_default_target_is_equity(self, db):
+        bus = ControlBus(db)
+        cid = bus.submit("pause")
+        assert bus.get(cid).target == "equity"
+
+    def test_explicit_target_persisted(self, db):
+        bus = ControlBus(db)
+        cid_btc = bus.submit("kill_switch", target="btc")
+        cid_fx = bus.submit("kill_switch", target="forex")
+        assert bus.get(cid_btc).target == "btc"
+        assert bus.get(cid_fx).target == "forex"
+
+    def test_claim_only_returns_matching_target(self, db):
+        bus = ControlBus(db)
+        bus.submit("kill_switch", target="equity")
+        bus.submit("kill_switch", target="btc")
+        bus.submit("kill_switch", target="forex")
+
+        equity = bus.claim_pending(target="equity")
+        btc = bus.claim_pending(target="btc")
+        forex = bus.claim_pending(target="forex")
+
+        assert len(equity) == 1 and equity[0].target == "equity"
+        assert len(btc) == 1 and btc[0].target == "btc"
+        assert len(forex) == 1 and forex[0].target == "forex"
+
+    def test_claim_default_target_only_sees_equity(self, db):
+        """Backward compatibility: default target='equity' polls equity-only."""
+        bus = ControlBus(db)
+        bus.submit("kill_switch", target="btc")  # not for equity bot
+        bus.submit("kill_switch", target="forex")  # not for equity bot
+
+        equity_pending = bus.claim_pending()  # default target="equity"
+        assert equity_pending == []
+
+    def test_one_bot_does_not_steal_anothers_command(self, db):
+        """When forex polls, it must NOT claim a command targeted at btc."""
+        bus = ControlBus(db)
+        cid = bus.submit("close_position", target="btc")
+
+        forex_claim = bus.claim_pending(target="forex")
+        assert forex_claim == []
+
+        # Command must still be pending; only the BTC bot can claim it.
+        assert bus.get(cid).status == "pending"
+
+        btc_claim = bus.claim_pending(target="btc")
+        assert len(btc_claim) == 1
+        assert btc_claim[0].id == cid
+
+    def test_broadcast_via_per_bot_submission(self, db):
+        """Multi-bot kill switch: dashboard submits one command per target."""
+        bus = ControlBus(db)
+        ids = [
+            bus.submit("kill_switch", target=t)
+            for t in ("equity", "btc", "forex")
+        ]
+        assert len(ids) == 3
+
+        # Each bot claims its own; nothing left for any of them.
+        equity = bus.claim_pending(target="equity")
+        btc = bus.claim_pending(target="btc")
+        forex = bus.claim_pending(target="forex")
+        assert len(equity) == 1 and len(btc) == 1 and len(forex) == 1
+        assert {c.target for c in (equity[0], btc[0], forex[0])} == {
+            "equity", "btc", "forex"
+        }

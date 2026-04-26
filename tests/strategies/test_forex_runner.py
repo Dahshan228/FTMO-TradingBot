@@ -760,12 +760,20 @@ def test_kill_switch_halts_and_closes_all(tmp_db_path):
         "sl_price": 177.0,
     }
 
-    cb.submit("kill_switch")
+    cb.submit("kill_switch", target="forex")
     runner._poll_control()
 
     assert runner._halted is True
     assert runner._positions["EURUSD.sim"] is None
     assert runner._positions["GBPJPY.sim"] is None
+
+
+def test_forex_ignores_command_targeted_at_other_bot(tmp_db_path):
+    """Equity-targeted commands must NOT halt the forex bot."""
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+    cb.submit("kill_switch", target="equity")
+    runner._poll_control()
+    assert runner._halted is False
 
 
 def test_close_position_closes_all_open(tmp_db_path):
@@ -782,7 +790,7 @@ def test_close_position_closes_all_open(tmp_db_path):
         "sl_price": 1.08,
     }
 
-    cb.submit("close_position")
+    cb.submit("close_position", target="forex")
     runner._poll_control()
 
     assert runner._positions["EURUSD.sim"] is None
@@ -792,7 +800,7 @@ def test_close_position_closes_all_open(tmp_db_path):
 
 def test_unknown_command_marked_failed(tmp_db_path):
     runner, cb = _make_runner_with_control_bus(tmp_db_path)
-    cmd_id = cb.submit("nonexistent")
+    cmd_id = cb.submit("nonexistent", target="forex")
     runner._poll_control()
     cmd = cb.get(cmd_id)
     assert cmd.status == "failed"

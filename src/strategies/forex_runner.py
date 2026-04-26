@@ -691,7 +691,7 @@ class ForexTrendRunner:
         if self._control_bus is None:
             return
         try:
-            pending = self._control_bus.claim_pending()
+            pending = self._control_bus.claim_pending(target="forex")
         except Exception:
             logger.exception("ForexTrendRunner: control_bus.claim_pending failed")
             return

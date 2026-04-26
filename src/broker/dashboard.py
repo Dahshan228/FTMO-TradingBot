@@ -709,8 +709,20 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
             cancelled = st.button("Cancel", key="confirm_cancel",
                                   use_container_width=True)
         if typed == "YES":
-            cid = bus.submit(confirming, created_by="dashboard")
-            st.success(f"Submitted {confirming} (#{cid})")
+            # Kill switch and shutdown are broadcast actions — submit one
+            # command per bot so all three claim and act on it (each bot's
+            # poll filters by ``target``).  A single un-targeted command would
+            # be claimed by whichever bot polled first, leaving the others
+            # trading.
+            targets = ("equity", "btc", "forex")
+            ids = [
+                bus.submit(confirming, created_by="dashboard", target=t)
+                for t in targets
+            ]
+            st.success(
+                f"Submitted {confirming} to {len(targets)} bots "
+                f"(#{', #'.join(str(i) for i in ids)})"
+            )
             st.session_state.confirm_action = None
         elif cancelled:
             st.session_state.confirm_action = None

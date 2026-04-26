@@ -873,10 +873,20 @@ def test_btc_processes_control_kill_switch(tmp_db_path):
     """kill_switch command sets _halted=True."""
     runner, cb = _make_runner_with_control_bus(tmp_db_path)
 
-    cb.submit("kill_switch")
+    cb.submit("kill_switch", target="btc")
     runner._poll_control()
 
     assert runner._halted is True
+
+
+def test_btc_ignores_command_targeted_at_other_bot(tmp_db_path):
+    """A command targeted at the equity bot must NOT trigger the BTC bot."""
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+
+    cb.submit("kill_switch", target="equity")
+    runner._poll_control()
+
+    assert runner._halted is False
 
 
 def test_btc_processes_control_close_position(tmp_db_path):
@@ -901,7 +911,7 @@ def test_btc_processes_control_close_position(tmp_db_path):
         "sl_price": 47_000.0,
     }
 
-    cb.submit("close_position")
+    cb.submit("close_position", target="btc")
     runner._poll_control()
 
     assert runner._position is None
@@ -914,7 +924,7 @@ def test_btc_processes_control_shutdown(tmp_db_path):
     mock_scheduler = MagicMock()
     runner._scheduler = mock_scheduler
 
-    cb.submit("shutdown")
+    cb.submit("shutdown", target="btc")
     runner._poll_control()
 
     mock_scheduler.shutdown.assert_called_once_with(wait=False)
@@ -924,7 +934,7 @@ def test_btc_unknown_command_marks_failed(tmp_db_path):
     """Unknown control command is marked as failed, not silently dropped."""
     runner, cb = _make_runner_with_control_bus(tmp_db_path)
 
-    cmd_id = cb.submit("nonexistent_command")
+    cmd_id = cb.submit("nonexistent_command", target="btc")
     runner._poll_control()
 
     cmd = cb.get(cmd_id)
