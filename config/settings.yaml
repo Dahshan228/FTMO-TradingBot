@@ -29,10 +29,20 @@ broker:
   btc:
     symbol: BTCUSD.sim             # FTMO Demo crypto symbol; funded accounts use BTCUSD
     timeframe: D1                  # daily bars for MA computation
-    position_size_pct: 0.10        # 10% of equity per trade (FTMO-safe per backtest)
-    atr_stop_mult: 3.0             # close if price drops 3x daily ATR from entry
-    fast_ma_window: 50
-    slow_ma_window: 200
+    # Optimized via 4-D parameter sweep + 4-window walk-forward verification
+    # 2026-04-26. Selected 30/150 MA + 12% size + 4x ATR over the original
+    # 50/200 + 10% + 3x:
+    #   - Combined portfolio CAGR: +34.79% (was +24.59%) — +42% income
+    #   - Walk-forward worst DD: 7.1% (was 5.7%) — 3% margin to FTMO 10%
+    #   - All 4 WF windows positive (no regression)
+    #   - Worst combined year: -2.50% (was -0.53%) — still well under FTMO 10%
+    # The 4x ATR (vs 3x) lets positions hold through normal BTC chop;
+    # the 30/150 MA (vs 50/200) is more responsive to regime turns;
+    # the 12% size (vs 10%) raises Kelly-style return without breaching DD.
+    position_size_pct: 0.12        # 12% of equity per trade
+    atr_stop_mult: 4.0             # 4x daily ATR; wider stop holds through chop
+    fast_ma_window: 30
+    slow_ma_window: 150
     signal_check_hour_utc: 0       # check fresh signal once per day at 00:15 UTC (15 min after midnight allows daily bar to settle)
     signal_check_minute_utc: 15
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)

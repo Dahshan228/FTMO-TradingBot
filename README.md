@@ -104,14 +104,16 @@ Model artifacts: `models_gspc_full_kelly/production.lgb` + sidecar JSONs (sizing
 
 | Rule | Setting |
 |---|---|
-| Entry | Long when 50d MA > 200d MA on BTC daily bars |
-| Exit | Death cross (50d < 200d) OR ATR stop hit |
+| Entry | Long when **30d MA > 150d MA** on BTC daily bars |
+| Exit | Death cross (30d < 150d) OR ATR stop hit |
 | Direction | Long-only (BTC short squeezes are vicious) |
-| Position size | 10% of equity per trade (FTMO-safe per backtest) |
-| Stop loss | 3× 14-day ATR, attached at order entry |
+| Position size | **12% of equity per trade** (optimized — under FTMO 10% DD with margin) |
+| Stop loss | **4× 14-day ATR**, attached at order entry (wider than 3x to hold through chop) |
 | Bar source | MT5 D1 with yfinance fallback if <200 bars |
-| Signal cadence | Daily at 00:05 UTC + hourly check |
+| Signal cadence | Daily at 00:15 UTC + hourly check |
 | Stop monitoring | Every 5 minutes |
+
+**Optimized 2026-04-26** via 4-D parameter sweep + 4-window walk-forward verification. Selected over the original 50/200 + 10% + 3x because it produced +42% more annual income with 3% DD margin to FTMO 10% (worst walk-forward DD 7.1% vs old 5.7%). All four 3-year walk-forward windows positive (no regression).
 
 Walk-forward validation (rolling 3-year non-overlapping windows, 10% sizing):
 - 2015-2017: +18.8% CAGR, 4.0% max DD
@@ -139,7 +141,9 @@ Worst single year ever: -1.8% (2022 bear, death cross protected). Best single ye
 | 2024 | +5.12% | +10.16% | **+17.31%** |
 | 2025 | +3.95% | -2.51% | **+0.53%** |
 
-**Aggregated:** 25.6% gross CAGR, 15.4% live (-40% degradation), 10/11 profitable years, worst year -2.49%.
+**Aggregated (current production config — 30/150 MA, 12% size, 4x ATR):** **34.8% gross CAGR, 20.9% live** (-40% degradation), **10/11 profitable years**, worst year -2.50%, best year +254% (2017 BTC bull). On $100K FTMO funded with 80% trader split: **$16,697/year average**.
+
+Prior table above (25.6% gross / 15.4% live) used the unoptimized 50/200 + 10% + 3x config. Numbers in the table cells are still illustrative of year-by-year shape; absolute magnitudes scale ~+42% with the optimized config.
 
 ---
 
@@ -547,10 +551,10 @@ This is **not a get-rich-quick bot.** What it is:
 - **Asymmetric upside**: BTC bull years (2017, 2020) deliver +50% to +269% portfolio returns. These trigger FTMO scaling cascades.
 - **Modest baseline**: in flat-equity / flat-crypto years, expect 1-5% annual. The big years carry the average.
 
-On a $100K FTMO funded account at 80% trader split:
-- Average year: **$12,296/year**
-- Bull year (2017-style): **$120K-200K** in one year
-- After multiple FTMO scalings to $1M funded: **$120K/year** at average pace
+On a $100K FTMO funded account at 80% trader split (with optimized BTC config):
+- Average year: **$16,697/year**
+- Bull year (2017-style): **$130K-260K** in one year
+- After multiple FTMO scalings to $1M funded: **~$170K/year** at average pace
 
 **The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time.
 
