@@ -356,7 +356,7 @@ class ForexTrendRunner:
             return
 
         lots = self._broker.quantize_size(
-            size_frac=size_pct, equity=equity, price=price,
+            size_frac=size_pct, equity=equity, price=price, symbol=symbol,
         )
         if lots == 0.0:
             logger.warning(

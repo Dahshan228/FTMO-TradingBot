@@ -174,7 +174,15 @@ class MockMT5Adapter(BrokerAdapter):
 
     # ---- MT5-specific overrides ----
 
-    def quantize_size(self, size_frac: float, equity: float, price: float) -> float:
+    def quantize_size(
+        self,
+        size_frac: float,
+        equity: float,
+        price: float,
+        symbol: str | None = None,
+    ) -> float:
+        # Mock ignores ``symbol`` — single contract size per instance is fine
+        # for tests; multi-symbol tests use MultiSymbolMockAdapter instead.
         notional = size_frac * equity
         raw_lots = notional / (price * self._contract_size)
         lots = math.floor(raw_lots / self._volume_step) * self._volume_step
@@ -182,7 +190,7 @@ class MockMT5Adapter(BrokerAdapter):
         lots = round(lots, 8)
         return lots if lots >= self._volume_min else 0.0
 
-    def min_order_qty(self) -> float:
+    def min_order_qty(self, symbol: str | None = None) -> float:
         """Return the minimum lot size for this MT5 symbol."""
         return float(self._volume_min)
 

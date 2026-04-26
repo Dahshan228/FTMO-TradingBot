@@ -12,6 +12,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pandas as pd
 
@@ -75,25 +76,66 @@ class MT5Adapter(BrokerAdapter):
                 "do not run multiple bots against the same MT5 account."
             )
 
-        # Resolve broker-specific symbol name (US500 / US500.cash / SPX500)
-        symbols = mt5.symbols_get(group=f"*{self._symbol_cfg}*")
-        if not symbols:
-            raise EnvironmentError(
-                f"No symbol matching pattern *{self._symbol_cfg}* on server {server}"
-            )
-        # Prefer exact match; else first hit
-        match = next((s for s in symbols if s.name == self._symbol_cfg), symbols[0])
-        self._resolved_symbol = match.name
-        self._symbol_info = mt5.symbol_info(self._resolved_symbol)
-        if self._symbol_info is None:
-            raise EnvironmentError(
-                f"mt5.symbol_info({self._resolved_symbol}) returned None"
-            )
+        # Per-call symbol resolution caches.  ``_resolved_symbol_cache`` maps a
+        # caller-supplied symbol (e.g. "EURUSD.sim" or the config "US500") to
+        # the broker's actual symbol name; ``_symbol_info_cache`` caches the
+        # resolved info struct so quantize_size doesn't re-query MT5 per call.
+        self._resolved_symbol_cache: dict[str, str] = {}
+        self._symbol_info_cache: dict[str, Any] = {}
+
+        # Pre-resolve the configured symbol so legacy callers that don't pass
+        # a symbol still see the same self._resolved_symbol / self._symbol_info
+        # they always did.
+        self._resolved_symbol = self._resolve_symbol(self._symbol_cfg)
+        self._symbol_info = self._lookup_symbol_info(self._resolved_symbol)
 
         logger.info(
             f"MT5Adapter connected: account={account} server={server} "
             f"symbol={self._resolved_symbol} (resolved from {self._symbol_cfg})"
         )
+
+    # ------------------------------------------------------------------ #
+    # Per-symbol resolution + info caching                                  #
+    # ------------------------------------------------------------------ #
+
+    def _resolve_symbol(self, symbol: str) -> str:
+        """Resolve a config / caller symbol to the broker's actual name.
+
+        Examples: 'US500' -> 'US500.sim' on FTMO Demo, 'US500' on funded.
+        Forex pairs typically resolve to themselves (e.g. 'EURUSD.sim').
+        Raises BrokerAPIError if nothing matches.
+        """
+        cached = self._resolved_symbol_cache.get(symbol)
+        if cached is not None:
+            return cached
+        symbols = self._mt5.symbols_get(group=f"*{symbol}*")
+        if not symbols:
+            raise BrokerAPIError(
+                f"No symbol matching pattern *{symbol}* on the broker"
+            )
+        # Prefer exact match; else first hit (preserves legacy behavior).
+        match = next((s for s in symbols if s.name == symbol), symbols[0])
+        self._resolved_symbol_cache[symbol] = match.name
+        return match.name
+
+    def _lookup_symbol_info(self, resolved_symbol: str):
+        """Fetch and cache mt5.symbol_info for a resolved symbol name."""
+        cached = self._symbol_info_cache.get(resolved_symbol)
+        if cached is not None:
+            return cached
+        info = self._mt5.symbol_info(resolved_symbol)
+        if info is None:
+            raise BrokerAPIError(
+                f"mt5.symbol_info({resolved_symbol}) returned None"
+            )
+        self._symbol_info_cache[resolved_symbol] = info
+        return info
+
+    def _resolve_for_call(self, symbol: str | None) -> str:
+        """Resolve a per-call symbol, falling back to the configured symbol."""
+        if not symbol:
+            return self._resolved_symbol
+        return self._resolve_symbol(symbol)
 
     def is_connected(self) -> bool:
         return self._mt5.terminal_info() is not None
@@ -109,8 +151,9 @@ class MT5Adapter(BrokerAdapter):
         )
 
     def get_position(self, symbol: str) -> BrokerPosition | None:
+        resolved = self._resolve_for_call(symbol)
         positions = self._retry(
-            lambda: self._mt5.positions_get(symbol=self._resolved_symbol)
+            lambda: self._mt5.positions_get(symbol=resolved)
         )
         if positions is None:
             raise BrokerAPIError(
@@ -160,9 +203,10 @@ class MT5Adapter(BrokerAdapter):
         tf = _tf_map(self._mt5).get(timeframe)
         if tf is None:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
+        resolved = self._resolve_for_call(symbol)
         # Ensure the symbol is selected for the Python session — MT5 silently
         # returns 0 bars for unselected symbols even when they appear on a chart.
-        self._mt5.symbol_select(self._resolved_symbol, True)
+        self._mt5.symbol_select(resolved, True)
         if end is None:
             # Pad end by 1 day. copy_rates_range returns 0 bars when ``end``
             # falls in a market-closed gap (weekends, post-session) even
@@ -171,7 +215,7 @@ class MT5Adapter(BrokerAdapter):
             # available bar regardless of session state. MT5 silently caps at
             # the last real bar, no future bars are fabricated.
             end = datetime.now(tz=timezone.utc) + timedelta(days=1)
-        rates = self._mt5.copy_rates_range(self._resolved_symbol, tf, start, end)
+        rates = self._mt5.copy_rates_range(resolved, tf, start, end)
         if rates is None or len(rates) == 0:
             return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
         df = pd.DataFrame(rates)
@@ -200,6 +244,8 @@ class MT5Adapter(BrokerAdapter):
         if order_type != "market":
             raise NotImplementedError("Only market orders supported on MT5 path")
 
+        resolved = self._resolve_for_call(symbol)
+
         # Generate magic + comment for idempotent retries.
         client_uuid = uuid.uuid4()
         magic = client_uuid.int & 0x7FFFFFFF  # MT5 magic is signed int32
@@ -208,7 +254,7 @@ class MT5Adapter(BrokerAdapter):
 
         request = {
             "action": m.TRADE_ACTION_DEAL,
-            "symbol": self._resolved_symbol,
+            "symbol": resolved,
             "volume": float(qty),
             "type": order_type_mt5,
             "type_filling": m.ORDER_FILLING_IOC,
@@ -226,7 +272,7 @@ class MT5Adapter(BrokerAdapter):
         # mode requires the explicit ``position=<ticket>`` field to close a
         # specific ticket rather than opening a new opposing position.
         if self._is_hedging:
-            existing_positions = m.positions_get(symbol=self._resolved_symbol) or ()
+            existing_positions = m.positions_get(symbol=resolved) or ()
             for p in existing_positions:
                 p_side = "buy" if p.type == m.POSITION_TYPE_BUY else "sell"
                 if p_side != side:
@@ -254,7 +300,7 @@ class MT5Adapter(BrokerAdapter):
                     f"order_send raised on attempt {attempt + 1}: {e}. "
                     f"Scanning positions for magic={magic} before retry"
                 )
-                existing = self._find_position_by_magic(magic)
+                existing = self._find_position_by_magic(magic, resolved)
                 if existing is not None:
                     logger.info(f"Found landed order via magic — ticket={existing.ticket}")
                     return Order(
@@ -277,7 +323,7 @@ class MT5Adapter(BrokerAdapter):
                     f"order_send returned None on attempt {attempt + 1}. "
                     f"Scanning positions for magic={magic} before retry"
                 )
-                existing = self._find_position_by_magic(magic)
+                existing = self._find_position_by_magic(magic, resolved)
                 if existing is not None:
                     return Order(
                         id=str(existing.ticket), symbol=symbol, side=side,
@@ -308,6 +354,7 @@ class MT5Adapter(BrokerAdapter):
                     self._verify_sl_attached(
                         ticket=result.order,
                         symbol=symbol,
+                        resolved_symbol=resolved,
                         sl=sl,
                         tp=tp,
                     )
@@ -329,7 +376,7 @@ class MT5Adapter(BrokerAdapter):
             if attempt < self._retry_attempts - 1:
                 time.sleep(self._retry_backoff * (2 ** attempt))
                 # Before retrying, scan for an existing position with our magic
-                existing = self._find_position_by_magic(magic)
+                existing = self._find_position_by_magic(magic, resolved)
                 if existing is not None:
                     return Order(
                         id=str(existing.ticket), symbol=symbol, side=side,
@@ -385,16 +432,31 @@ class MT5Adapter(BrokerAdapter):
         size_frac: float,
         equity: float,
         price: float,
+        symbol: str | None = None,
     ) -> float:
-        si = self._symbol_info
+        """Convert a fraction-of-equity sizing into a broker lot count.
+
+        ``symbol`` selects the per-symbol trade_contract_size and volume_min;
+        when omitted the configured default symbol (equity bot path) is used.
+        Forex pairs *must* pass an explicit symbol because contract_size differs
+        by 5 orders of magnitude vs an equity index CFD.
+        """
+        if symbol:
+            resolved = self._resolve_for_call(symbol)
+            si = self._lookup_symbol_info(resolved)
+        else:
+            si = self._symbol_info
         notional = size_frac * equity
         raw_lots = notional / (price * si.trade_contract_size)
         lots = math.floor(raw_lots / si.volume_step) * si.volume_step
         lots = round(lots, 8)  # FP cleanup
         return lots if lots >= si.volume_min else 0.0
 
-    def min_order_qty(self) -> float:
-        """Return the minimum lot size for this MT5 symbol (volume_min)."""
+    def min_order_qty(self, symbol: str | None = None) -> float:
+        """Return the minimum lot size for an MT5 symbol (volume_min)."""
+        if symbol:
+            resolved = self._resolve_for_call(symbol)
+            return float(self._lookup_symbol_info(resolved).volume_min)
         return float(self._symbol_info.volume_min)
 
     # ------------------------------------------------------------------ #
@@ -407,6 +469,7 @@ class MT5Adapter(BrokerAdapter):
         symbol: str,
         sl: float | None,
         tp: float | None,
+        resolved_symbol: str | None = None,
     ) -> None:
         """Confirm the broker attached the requested SL to the new position.
 
@@ -421,8 +484,9 @@ class MT5Adapter(BrokerAdapter):
         warning rather than raising — defensive but non-crashing.
         """
         m = self._mt5
+        target = resolved_symbol or self._resolved_symbol
         try:
-            positions = m.positions_get(symbol=self._resolved_symbol)
+            positions = m.positions_get(symbol=target)
         except Exception as exc:
             logger.warning(f"_verify_sl_attached: positions_get raised: {exc} — skipping check")
             return
@@ -480,8 +544,9 @@ class MT5Adapter(BrokerAdapter):
             m.TRADE_RETCODE_MARKET_CLOSED: "MARKET_CLOSED",
         }.get(retcode, f"UNKNOWN({retcode})")
 
-    def _find_position_by_magic(self, magic: int):
-        positions = self._mt5.positions_get(symbol=self._resolved_symbol)
+    def _find_position_by_magic(self, magic: int, resolved_symbol: str | None = None):
+        target = resolved_symbol or self._resolved_symbol
+        positions = self._mt5.positions_get(symbol=target)
         if positions is None or len(positions) == 0:
             return None
         for p in positions:

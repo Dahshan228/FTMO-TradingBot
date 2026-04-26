@@ -123,11 +123,18 @@ class MultiSymbolMockAdapter(BrokerAdapter):
     def is_connected(self) -> bool:
         return self._connected
 
-    def quantize_size(self, size_frac: float, equity: float, price: float) -> float:
+    def quantize_size(
+        self,
+        size_frac: float,
+        equity: float,
+        price: float,
+        symbol: str | None = None,
+    ) -> float:
+        # Mock uses one contract size for all symbols — sufficient for the
+        # multi-pair runner tests, which exercise routing not sizing realism.
         notional = size_frac * equity
         units = notional / price
         lots = units / self._contract_size
-        # Round down to nearest step.
         steps = int(lots / self._volume_step)
         lots_q = steps * self._volume_step
         if lots_q < self._volume_min:

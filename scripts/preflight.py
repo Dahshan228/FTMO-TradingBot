@@ -116,6 +116,29 @@ def main():
                   mt5_cfg.get("challenge_initial_balance", 0) > 0,
                   str(mt5_cfg.get("challenge_initial_balance", "MISSING")))
 
+            # .sim suffix is FTMO Demo only. Funded accounts use bare symbols
+            # (US500, BTCUSD, EURUSD). A mode/symbol mismatch means MT5Adapter
+            # will raise "No symbol matching" on first call — fail-fast, but
+            # we'd rather catch it BEFORE launch.
+            mode = mt5_cfg.get("mode")
+            if mode == "funded":
+                offending: list[str] = []
+                if str(mt5_cfg.get("symbol", "")).endswith(".sim"):
+                    offending.append(f"mt5.symbol={mt5_cfg['symbol']}")
+                btc_sym = cfg["broker"].get("btc", {}).get("symbol", "")
+                if str(btc_sym).endswith(".sim"):
+                    offending.append(f"broker.btc.symbol={btc_sym}")
+                for p in cfg["broker"].get("forex", {}).get("pairs", []):
+                    sym = p.get("symbol", "")
+                    if str(sym).endswith(".sim"):
+                        offending.append(f"forex pair {sym}")
+                check(
+                    "no .sim suffix on funded symbols",
+                    len(offending) == 0,
+                    ", ".join(offending) if offending
+                    else "all symbols are bare (no .sim)",
+                )
+
             btc_cfg = cfg["broker"].get("btc", {})
             check("broker.btc section present", bool(btc_cfg))
             if btc_cfg:

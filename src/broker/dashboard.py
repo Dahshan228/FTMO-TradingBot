@@ -492,6 +492,54 @@ def _render_btc_panel(db: Database, config: dict) -> None:
         except Exception as exc:
             st.error(f"BTC panel error: {exc}")
 
+    with st.expander("Forex Bot", expanded=False):
+        try:
+            from src.broker.dashboard_data import load_forex_state
+            fx = load_forex_state(db)
+
+            if fx["halted"]:
+                st.markdown(
+                    f"<span style='color:{COLOR_DANGER};font-weight:600'>"
+                    "HALTED</span>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f"<span style='color:{COLOR_PROFIT};font-weight:600'>"
+                    "RUNNING</span>",
+                    unsafe_allow_html=True,
+                )
+
+            positions = fx.get("positions", {})
+            if positions:
+                st.caption(f"{len(positions)} open pair(s)")
+                rows = []
+                for sym, pos in positions.items():
+                    rows.append({
+                        "Symbol": sym,
+                        "Lots": f"{pos.get('lots', 0.0):.4f}",
+                        "Entry": f"{pos.get('entry_price', 0.0):.5f}",
+                        "Stop": (
+                            f"{pos.get('sl_price', 0.0):.5f}"
+                            if pos.get("sl_price") else "—"
+                        ),
+                        "Entry time": str(pos.get("entry_time", "?"))[:19],
+                    })
+                st.dataframe(
+                    pd.DataFrame(rows),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption("No open forex positions.")
+
+            last_check = fx.get("last_check")
+            if last_check:
+                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
+
+        except Exception as exc:
+            st.error(f"Forex panel error: {exc}")
+
 
 def _render_ftmo_panel(db: Database, config: dict) -> None:
     """FTMO Compliance panel — only rendered when provider == 'mt5'.
@@ -668,35 +716,87 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
             st.session_state.confirm_action = None
 
 
+def _render_all_bots_card(jm: JobManager, *, is_live_mode: bool) -> None:
+    """Multi-bot supervisor controls.
+
+    Top: Start All / Stop All master buttons that spawn or terminate every
+    configured supervisor (equity + BTC + forex) in one click. Below: a
+    per-bot row with status, PID, restart count, and per-bot Start/Stop.
+    """
+    statuses = jm.all_supervisor_status()
+    any_running = any(s["running"] for s in statuses.values())
+    all_running = all(s["running"] for s in statuses.values())
+
+    st.markdown("<p class='styled-subheader'>Bots</p>", unsafe_allow_html=True)
+    running_count = sum(1 for s in statuses.values() if s["running"])
+    st.caption(f"{running_count} of {len(statuses)} bots running.")
+
+    master_a, master_b = st.columns(2)
+    with master_a:
+        if st.button(
+            "▶  Start All", use_container_width=True,
+            disabled=all_running, key="bots_start_all", type="primary",
+        ):
+            try:
+                results = jm.start_all_supervisors(live=is_live_mode)
+                started = [r["label"] for r in results.values() if r["running"]]
+                failed = [r["label"] for r in results.values() if not r["running"]]
+                if started:
+                    st.success(f"Started: {', '.join(started)}")
+                if failed:
+                    st.error(f"Failed to start: {', '.join(failed)}")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Start All failed: {exc}")
+    with master_b:
+        if st.button(
+            "■  Stop All", use_container_width=True,
+            disabled=not any_running, key="bots_stop_all",
+        ):
+            try:
+                jm.stop_all_supervisors()
+                st.success("Stop All requested")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Stop All failed: {exc}")
+
+    # Per-bot rows.
+    for kind, sup in statuses.items():
+        st.markdown("---")
+        badge = "RUNNING" if sup["running"] else "STOPPED"
+        st.caption(
+            f"**{sup['label']}** · {badge} · PID {sup['pid'] or '—'} · "
+            f"restarts {sup['restart_count']}"
+        )
+        a, b = st.columns(2)
+        with a:
+            if st.button(
+                "Start", use_container_width=True,
+                disabled=sup["running"], key=f"bot_start_{kind}",
+            ):
+                try:
+                    jm.start_supervisor(live=is_live_mode, kind=kind)
+                    st.success(f"{sup['label']} started")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Start failed: {exc}")
+        with b:
+            if st.button(
+                "Stop", use_container_width=True,
+                disabled=not sup["running"], key=f"bot_stop_{kind}",
+            ):
+                try:
+                    jm.stop_supervisor(kind=kind)
+                    st.success(f"{sup['label']} stop requested")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Stop failed: {exc}")
+
+
+# Backwards-compatible alias so any external caller still works. New code
+# should call _render_all_bots_card directly.
 def _render_bot_process_card(jm: JobManager, *, is_live_mode: bool) -> None:
-    """Bot supervisor controls — Start / Stop / Restart with status header."""
-    sup = jm.supervisor_status()
-    st.markdown("<p class='styled-subheader'>Bot Process</p>",
-                unsafe_allow_html=True)
-    st.caption(
-        f"Supervisor: **{'RUNNING' if sup['running'] else 'STOPPED'}** · "
-        f"PID {sup['pid'] or '—'} · restarts {sup['restart_count']}"
-    )
-    if st.button("Start", use_container_width=True,
-                 disabled=sup["running"], key="bot_start"):
-        try:
-            jm.start_supervisor(live=is_live_mode)
-            st.success("Supervisor started"); st.rerun()
-        except Exception as exc:
-            st.error(f"Start failed: {exc}")
-    if st.button("Stop", use_container_width=True,
-                 disabled=not sup["running"], key="bot_stop"):
-        try:
-            jm.stop_supervisor()
-            st.success("Stop requested"); st.rerun()
-        except Exception as exc:
-            st.error(f"Stop failed: {exc}")
-    if st.button("Restart", use_container_width=True, key="bot_restart"):
-        try:
-            jm.restart_supervisor(live=is_live_mode)
-            st.success("Restart requested"); st.rerun()
-        except Exception as exc:
-            st.error(f"Restart failed: {exc}")
+    _render_all_bots_card(jm, is_live_mode=is_live_mode)
 
 
 def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:

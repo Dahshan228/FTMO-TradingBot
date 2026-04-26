@@ -63,6 +63,40 @@ SENTINEL_DIR = Path("logs/sentinels")
 SUPERVISOR_PID_KEY = "supervisor_pid"
 SUPERVISOR_STARTED_AT_KEY = "supervisor_started_at"
 
+# Per-bot supervisor configuration. Each entry maps a "kind" ('equity', 'btc',
+# 'forex') to its launcher module and the KV-store keys the supervisor itself
+# writes (PID, restart count, last reason). Adding a fourth bot is a one-line
+# extension here plus a button in the dashboard.
+SUPERVISOR_KINDS: dict[str, dict[str, str]] = {
+    "equity": {
+        "module": "scripts.run_forever",
+        "pid_key": SUPERVISOR_PID_KEY,
+        "started_at_key": SUPERVISOR_STARTED_AT_KEY,
+        "restart_count_key": "supervisor_restarts",
+        "last_restart_iso_key": "supervisor_last_restart_iso",
+        "last_reason_key": "supervisor_last_reason",
+        "label": "Equity (LightGBM)",
+    },
+    "btc": {
+        "module": "scripts.run_forever_btc",
+        "pid_key": "btc_supervisor_pid",
+        "started_at_key": "btc_supervisor_started_at",
+        "restart_count_key": "btc_supervisor_restarts",
+        "last_restart_iso_key": "btc_supervisor_last_restart_iso",
+        "last_reason_key": "btc_supervisor_last_reason",
+        "label": "BTC (trend)",
+    },
+    "forex": {
+        "module": "scripts.run_forever_forex",
+        "pid_key": "forex_supervisor_pid",
+        "started_at_key": "forex_supervisor_started_at",
+        "restart_count_key": "forex_supervisor_restarts",
+        "last_restart_iso_key": "forex_supervisor_last_restart_iso",
+        "last_reason_key": "forex_supervisor_last_reason",
+        "label": "Forex (multi-pair)",
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -221,80 +255,139 @@ class JobManager:
 
     # -- supervisor ------------------------------------------------------
 
-    def supervisor_status(self) -> dict[str, Any]:
-        """Dashboard-friendly supervisor status dict.
+    @staticmethod
+    def _kind_cfg(kind: str) -> dict[str, str]:
+        if kind not in SUPERVISOR_KINDS:
+            raise ValueError(
+                f"Unknown supervisor kind {kind!r}; expected one of "
+                f"{sorted(SUPERVISOR_KINDS)}"
+            )
+        return SUPERVISOR_KINDS[kind]
 
-        Keys: ``running`` (bool), ``pid`` (int|None), ``started_at`` (iso|None),
-        ``restart_count`` (int from the supervisor's own state write),
+    def supervisor_status(self, kind: str = "equity") -> dict[str, Any]:
+        """Dashboard-friendly supervisor status dict for one of the bots.
+
+        Keys: ``kind`` (str), ``label`` (str), ``running`` (bool),
+        ``pid`` (int|None), ``started_at`` (iso|None), ``restart_count`` (int),
         ``last_restart_iso`` (str|None), ``last_reason`` (str|None).
         """
-        pid_raw = self.db.get_state(SUPERVISOR_PID_KEY)
-        started_raw = self.db.get_state(SUPERVISOR_STARTED_AT_KEY)
+        cfg = self._kind_cfg(kind)
+        pid_raw = self.db.get_state(cfg["pid_key"])
+        started_raw = self.db.get_state(cfg["started_at_key"])
         pid = int(pid_raw) if pid_raw and pid_raw.isdigit() else None
         running = _pid_alive(pid)
         if not running and pid:
             # Stale record — clean up so next read is honest.
-            self.db.set_state(SUPERVISOR_PID_KEY, "")
-            self.db.set_state(SUPERVISOR_STARTED_AT_KEY, "")
+            self.db.set_state(cfg["pid_key"], "")
+            self.db.set_state(cfg["started_at_key"], "")
             pid = None
 
-        restarts_raw = self.db.get_state("supervisor_restarts") or "0"
+        restarts_raw = self.db.get_state(cfg["restart_count_key"]) or "0"
         try:
             restarts = int(restarts_raw)
         except ValueError:
             restarts = 0
         return {
+            "kind": kind,
+            "label": cfg["label"],
             "running": running,
             "pid": pid,
             "started_at": started_raw or None,
             "restart_count": restarts,
-            "last_restart_iso": self.db.get_state("supervisor_last_restart_iso"),
-            "last_reason": self.db.get_state("supervisor_last_reason"),
+            "last_restart_iso": self.db.get_state(cfg["last_restart_iso_key"]),
+            "last_reason": self.db.get_state(cfg["last_reason_key"]),
         }
 
-    def start_supervisor(self, live: bool = False) -> dict[str, Any]:
-        """Idempotent: spawns the supervisor if not already running.
+    def start_supervisor(
+        self, live: bool = False, kind: str = "equity"
+    ) -> dict[str, Any]:
+        """Idempotent: spawns the supervisor of the given kind if not running.
 
-        Returns the ``supervisor_status()`` dict after the operation. When
-        the supervisor is already running the spawn is skipped — letting
-        the dashboard surface "already running" without raising."""
-        status = self.supervisor_status()
+        Returns the ``supervisor_status(kind)`` dict after the operation.
+        When already running the spawn is skipped — the dashboard surfaces
+        "already running" without raising."""
+        cfg = self._kind_cfg(kind)
+        status = self.supervisor_status(kind=kind)
         if status["running"]:
             return status
 
-        cmd = [sys.executable, "-m", "scripts.run_forever"]
+        cmd = [sys.executable, "-m", cfg["module"]]
         if live:
             cmd.append("--live")
         try:
             proc = _spawn_detached(cmd)
         except Exception as exc:
-            logger.exception("Failed to spawn supervisor")
-            raise RuntimeError(f"supervisor spawn failed: {exc}") from exc
+            logger.exception(f"Failed to spawn {kind} supervisor")
+            raise RuntimeError(f"{kind} supervisor spawn failed: {exc}") from exc
 
-        self.db.set_state(SUPERVISOR_PID_KEY, str(proc.pid))
-        self.db.set_state(SUPERVISOR_STARTED_AT_KEY, _utcnow_iso())
-        logger.info(f"Supervisor started pid={proc.pid}")
-        return self.supervisor_status()
+        self.db.set_state(cfg["pid_key"], str(proc.pid))
+        self.db.set_state(cfg["started_at_key"], _utcnow_iso())
+        logger.info(f"{cfg['label']} supervisor started pid={proc.pid}")
+        return self.supervisor_status(kind=kind)
 
-    def stop_supervisor(self, grace_s: float = 15.0) -> dict[str, Any]:
+    def stop_supervisor(
+        self, grace_s: float = 15.0, kind: str = "equity"
+    ) -> dict[str, Any]:
         """Idempotent: stops the supervisor and waits for exit."""
-        status = self.supervisor_status()
+        cfg = self._kind_cfg(kind)
+        status = self.supervisor_status(kind=kind)
         if not status["running"] or status["pid"] is None:
             return status
         ok = _terminate(status["pid"], grace_s=grace_s)
         if not ok:
-            logger.warning(f"Supervisor pid={status['pid']} did not exit within {grace_s}s")
+            logger.warning(
+                f"{cfg['label']} supervisor pid={status['pid']} did not exit "
+                f"within {grace_s}s"
+            )
         # Clear the state record regardless; a stuck process will get GC'd
         # by the next start_supervisor's _pid_alive check.
-        self.db.set_state(SUPERVISOR_PID_KEY, "")
-        self.db.set_state(SUPERVISOR_STARTED_AT_KEY, "")
-        return self.supervisor_status()
+        self.db.set_state(cfg["pid_key"], "")
+        self.db.set_state(cfg["started_at_key"], "")
+        return self.supervisor_status(kind=kind)
 
-    def restart_supervisor(self, grace_s: float = 15.0, live: bool = False) -> dict[str, Any]:
-        self.stop_supervisor(grace_s=grace_s)
+    def restart_supervisor(
+        self, grace_s: float = 15.0, live: bool = False, kind: str = "equity"
+    ) -> dict[str, Any]:
+        self.stop_supervisor(grace_s=grace_s, kind=kind)
         # Small gap so the child's cleanup writes land before we spawn a new one.
         time.sleep(0.5)
-        return self.start_supervisor(live=live)
+        return self.start_supervisor(live=live, kind=kind)
+
+    # -- multi-bot helpers ------------------------------------------------
+
+    def all_supervisor_status(self) -> dict[str, dict[str, Any]]:
+        """Return ``{kind: status_dict}`` for every configured supervisor.
+
+        Used by the dashboard's All-Bots panel to render one row per bot.
+        """
+        return {kind: self.supervisor_status(kind=kind) for kind in SUPERVISOR_KINDS}
+
+    def start_all_supervisors(self, live: bool = False) -> dict[str, dict[str, Any]]:
+        """Start every supervisor that isn't already running. Best-effort.
+
+        Continues even if one fails; the failed kind's status will report
+        ``running=False`` so the dashboard can flag it. Returns the post-op
+        status dict for every kind.
+        """
+        results: dict[str, dict[str, Any]] = {}
+        for kind in SUPERVISOR_KINDS:
+            try:
+                results[kind] = self.start_supervisor(live=live, kind=kind)
+            except Exception as exc:
+                logger.exception(f"start_all_supervisors: {kind} failed: {exc}")
+                results[kind] = self.supervisor_status(kind=kind)
+        return results
+
+    def stop_all_supervisors(self, grace_s: float = 15.0) -> dict[str, dict[str, Any]]:
+        """Stop every running supervisor. Best-effort, continues on failure."""
+        results: dict[str, dict[str, Any]] = {}
+        for kind in SUPERVISOR_KINDS:
+            try:
+                results[kind] = self.stop_supervisor(grace_s=grace_s, kind=kind)
+            except Exception as exc:
+                logger.exception(f"stop_all_supervisors: {kind} failed: {exc}")
+                results[kind] = self.supervisor_status(kind=kind)
+        return results
 
     # -- one-shot jobs ----------------------------------------------------
 

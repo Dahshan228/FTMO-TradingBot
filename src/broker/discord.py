@@ -40,6 +40,16 @@ class DiscordNotifier:
 
     def send_trade(self, trade: dict) -> None:
         bot = trade.get("bot", "Equity")
+        # Forex prices are quote ratios (1.10500), not dollar amounts. Use 5
+        # decimals and drop the "$" prefix for forex; equity / BTC keep the
+        # "$" + 2 decimals format.
+        is_forex = bot == "FOREX"
+        currency = "" if is_forex else "$"
+        decimals = 5 if is_forex else 2
+
+        symbol = trade.get("symbol")
+        symbol_line = f"\n**Symbol:** {symbol}" if symbol else ""
+
         prefix = f"[{bot}] "
         if trade.get("exit_price") is not None:
             pnl = trade.get("pnl", 0)
@@ -47,9 +57,9 @@ class DiscordNotifier:
             color = 0x00FF00 if pnl > 0 else 0xFF0000
             title = f"{prefix}Trade Closed — {trade.get('exit_reason', 'unknown')}"
             desc = (
-                f"**Side:** {trade.get('side', '?')}\n"
-                f"**Entry:** ${trade.get('entry_price', 0):.2f}\n"
-                f"**Exit:** ${trade['exit_price']:.2f}\n"
+                f"**Side:** {trade.get('side', '?')}{symbol_line}\n"
+                f"**Entry:** {currency}{trade.get('entry_price', 0):.{decimals}f}\n"
+                f"**Exit:** {currency}{trade['exit_price']:.{decimals}f}\n"
                 f"**Size:** {trade.get('size', 0)}\n"
                 f"**P&L:** {pnl_pct}"
             )
@@ -57,8 +67,8 @@ class DiscordNotifier:
             color = 0x3498DB
             title = f"{prefix}Trade Opened — {trade.get('reason', 'unknown')}"
             desc = (
-                f"**Side:** {trade.get('side', '?')}\n"
-                f"**Entry:** ${trade.get('entry_price', 0):.2f}\n"
+                f"**Side:** {trade.get('side', '?')}{symbol_line}\n"
+                f"**Entry:** {currency}{trade.get('entry_price', 0):.{decimals}f}\n"
                 f"**Size:** {trade.get('size', 0)}"
             )
         self._enqueue_embed(title, desc, color)

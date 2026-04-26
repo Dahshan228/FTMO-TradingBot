@@ -153,6 +153,7 @@ class BrokerAdapter(ABC):
         size_frac: float,
         equity: float,
         price: float,
+        symbol: str | None = None,
     ) -> float:
         """Convert a fraction-of-equity into broker-native order quantity.
 
@@ -160,11 +161,15 @@ class BrokerAdapter(ABC):
         callers skip the entry when this returns 0.0. Default behaviour is share-based
         (integer-valued float). Subclasses override for instrument-specific quantization
         (e.g. lot rounding for MT5 -- see MT5Adapter.quantize_size).
+
+        ``symbol`` is optional and ignored by the share-based default; MT5 uses
+        it to select the right contract_size when sizing forex pairs whose
+        contract_size differs from the configured default symbol.
         """
         notional = size_frac * equity
         return float(int(notional / price))
 
-    def min_order_qty(self) -> float:
+    def min_order_qty(self, symbol: str | None = None) -> float:
         """Minimum tradeable quantity in broker-native units.
 
         Returns 1.0 for share-based brokers (Alpaca). MT5Adapter overrides this

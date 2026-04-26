@@ -659,6 +659,49 @@ def load_btc_state(db: Database) -> dict:
     }
 
 
+def load_forex_state(db: Database) -> dict:
+    """Load Forex bot state for the dashboard panel.
+
+    Forex stores one position blob per symbol under the
+    ``mt5_forex:position:{symbol}`` keys (multi-pair runner).  Returns a dict:
+      ``halted``      bool — True when the FTMO or kill-switch halt is active.
+      ``positions``   dict[symbol -> position_dict] for every open pair.
+      ``last_check``  str | None — ISO timestamp of the last signal check.
+
+    All fields default to safe values so the dashboard renders even when the
+    forex bot has never run or no positions are open.
+    """
+    import json as _json
+
+    halted_raw = db.get_state("mt5_forex:halted")
+    halted = halted_raw == "1"
+
+    positions: dict[str, dict] = {}
+    if hasattr(db, "list_state_keys"):
+        try:
+            keys = db.list_state_keys("mt5_forex:position:")
+        except Exception:
+            keys = []
+        for key in keys:
+            raw = db.get_state(key)
+            if not raw:
+                continue
+            try:
+                data = _json.loads(raw)
+                symbol = key.split("mt5_forex:position:", 1)[1]
+                positions[symbol] = data
+            except Exception:
+                continue
+
+    last_check = db.get_state("mt5_forex:last_signal_check")
+
+    return {
+        "halted": halted,
+        "positions": positions,
+        "last_check": last_check,
+    }
+
+
 def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
     """Fetch recent SPY intraday bars for the dashboard chart.
 

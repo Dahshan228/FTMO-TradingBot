@@ -521,3 +521,109 @@ class TestLoadBtcState:
         db.set_state("mt5_btc:halted", "0")
         result = load_btc_state(db)
         assert result["halted"] is False
+
+
+class TestLoadForexState:
+    def test_returns_defaults_when_no_data(self):
+        from src.broker.dashboard_data import load_forex_state
+        db = _make_db()
+        result = load_forex_state(db)
+        assert result["halted"] is False
+        assert result["positions"] == {}
+        assert result["last_check"] is None
+
+    def test_reads_halt_flag(self):
+        from src.broker.dashboard_data import load_forex_state
+        db = _make_db()
+        db.set_state("mt5_forex:halted", "1")
+        assert load_forex_state(db)["halted"] is True
+
+    def test_collects_per_symbol_positions(self):
+        """One row per open forex pair, keyed by symbol."""
+        import json
+        from src.broker.dashboard_data import load_forex_state
+
+        db = _make_db()
+        db.set_state(
+            "mt5_forex:position:EURUSD.sim",
+            json.dumps({"entry_price": 1.10, "lots": 0.05, "sl_price": 1.08}),
+        )
+        db.set_state(
+            "mt5_forex:position:GBPJPY.sim",
+            json.dumps({"entry_price": 180.0, "lots": 0.03, "sl_price": 177.0}),
+        )
+
+        result = load_forex_state(db)
+        assert set(result["positions"].keys()) == {"EURUSD.sim", "GBPJPY.sim"}
+        assert result["positions"]["EURUSD.sim"]["entry_price"] == pytest.approx(1.10)
+        assert result["positions"]["GBPJPY.sim"]["lots"] == pytest.approx(0.03)
+
+    def test_skips_empty_position_blob(self):
+        """Cleared positions (empty string after close) are not surfaced."""
+        from src.broker.dashboard_data import load_forex_state
+        db = _make_db()
+        db.set_state("mt5_forex:position:EURUSD.sim", "")
+        assert load_forex_state(db)["positions"] == {}
+
+    def test_skips_malformed_json(self):
+        """Garbage in one symbol's row does not poison the whole panel."""
+        import json
+        from src.broker.dashboard_data import load_forex_state
+
+        db = _make_db()
+        db.set_state("mt5_forex:position:EURUSD.sim", "NOT_JSON")
+        db.set_state(
+            "mt5_forex:position:GBPJPY.sim",
+            json.dumps({"entry_price": 180.0, "lots": 0.05}),
+        )
+        result = load_forex_state(db)
+        # Only the valid pair is included.
+        assert "EURUSD.sim" not in result["positions"]
+        assert "GBPJPY.sim" in result["positions"]
+
+
+class TestSendTradeForexFormatting:
+    def test_forex_trade_uses_5_decimals_no_dollar(self):
+        """FOREX-tagged opens render as 1.10500, not $1.10."""
+        from src.broker.discord import DiscordNotifier
+
+        captured: list[dict] = []
+
+        class _FakeNotifier(DiscordNotifier):
+            def _enqueue_embed(self, title, description, color):  # type: ignore[override]
+                captured.append({"title": title, "desc": description, "color": color})
+
+        n = _FakeNotifier(webhook_url=None)
+        n.send_trade({
+            "bot": "FOREX",
+            "symbol": "EURUSD.sim",
+            "side": "long",
+            "entry_price": 1.10523,
+            "size": 0.05,
+            "reason": "golden_cross",
+        })
+        assert len(captured) == 1
+        desc = captured[0]["desc"]
+        assert "1.10523" in desc
+        assert "$1.10" not in desc and "$" not in desc.split("Entry:")[1].split("\n")[0]
+        assert "EURUSD.sim" in desc
+
+    def test_btc_trade_keeps_dollar_2_decimals(self):
+        """BTC and equity trades keep the legacy $1234.56 formatting."""
+        from src.broker.discord import DiscordNotifier
+
+        captured: list[dict] = []
+
+        class _FakeNotifier(DiscordNotifier):
+            def _enqueue_embed(self, title, description, color):  # type: ignore[override]
+                captured.append({"title": title, "desc": description, "color": color})
+
+        n = _FakeNotifier(webhook_url=None)
+        n.send_trade({
+            "bot": "BTC",
+            "side": "long",
+            "entry_price": 55_321.45,
+            "size": 0.05,
+            "reason": "golden_cross",
+        })
+        assert "$55321.45" in captured[0]["desc"]
