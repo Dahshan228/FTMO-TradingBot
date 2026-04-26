@@ -1026,3 +1026,220 @@ def test_btc_close_position_sends_bot_field(tmp_db_path):
     notifier.send_trade.assert_called_once()
     trade_dict = notifier.send_trade.call_args[0][0]
     assert trade_dict.get("bot") == "BTC"
+
+
+# ---------------------------------------------------------------------------
+# H2: Inner-ring per-position kill switch
+# ---------------------------------------------------------------------------
+
+
+def test_inner_kill_fires_on_large_unrealized_loss(tmp_db_path):
+    """_check_stops_and_ftmo fires inner_kill_switch when loss >= inner_kill_pct."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    config = _make_config(tmp_db_path)
+    config["broker"]["btc"]["inner_kill_pct"] = 0.04  # 4% threshold
+
+    notifier = MagicMock()
+    broker = MockMT5Adapter(
+        price=47_000.0,
+        volume_min=0.01,
+        volume_step=0.01,
+        contract_size_per_lot=1.0,
+    )
+    state = StateManager(db, provider="mt5_btc")
+    runner = BTCTrendRunner(
+        config=config, broker=broker,
+        state_manager=state, notifier=notifier,
+    )
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 44_000.0,  # ATR stop is lower; inner_kill fires first
+    }
+
+    # Override _get_current_price to return a controlled value.
+    # entry=50_000, current=47_000 → loss=6% > 4%
+    runner._get_current_price = lambda: 47_000.0
+
+    runner._check_stops_and_ftmo()
+
+    # Position must be closed by inner_kill_switch.
+    assert runner._position is None
+    notifier.send_error.assert_called()
+    error_ctx = notifier.send_error.call_args[1].get("context", "")
+    assert error_ctx == "btc_inner_kill"
+
+
+def test_inner_kill_does_not_fire_when_loss_below_threshold(tmp_db_path):
+    """inner_kill_switch must NOT fire when unrealized loss < inner_kill_pct."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    config = _make_config(tmp_db_path)
+    config["broker"]["btc"]["inner_kill_pct"] = 0.04  # 4%
+
+    broker = MockMT5Adapter(price=49_000.0)
+    state = StateManager(db, provider="mt5_btc")
+    runner = BTCTrendRunner(
+        config=config, broker=broker,
+        state_manager=state, notifier=MagicMock(),
+    )
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 44_000.0,
+    }
+
+    # Override _get_current_price: entry=50_000, current=49_000 → loss=2% < 4%
+    runner._get_current_price = lambda: 49_000.0
+
+    runner._check_stops_and_ftmo()
+
+    # Position should still be open (loss too small to trigger inner_kill).
+    assert runner._position is not None
+
+
+# ---------------------------------------------------------------------------
+# H3: MT5 connection health check
+# ---------------------------------------------------------------------------
+
+
+def test_check_mt5_connection_halts_on_disconnect(tmp_db_path):
+    """_check_mt5_connection sets _halted when broker.is_connected() returns False."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    broker.simulate_disconnect()  # is_connected() will return False
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._check_mt5_connection()
+
+    assert runner._halted is True
+    notifier.send_error.assert_called()
+    ctx = notifier.send_error.call_args[1].get("context", "")
+    assert ctx == "btc_mt5_disconnect"
+
+
+def test_check_mt5_connection_no_action_when_connected(tmp_db_path):
+    """_check_mt5_connection leaves state unchanged when connected."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    # Default state: connected
+    runner = _make_runner(tmp_db_path, broker=broker)
+    assert runner._halted is False
+
+    runner._check_mt5_connection()
+
+    assert runner._halted is False
+
+
+def test_check_mt5_connection_skips_when_already_halted(tmp_db_path):
+    """_check_mt5_connection is a no-op when already halted."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    broker.simulate_disconnect()  # is_connected() returns False
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._halted = True  # already halted
+
+    runner._check_mt5_connection()
+
+    # send_error must NOT be called again when already halted.
+    notifier.send_error.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# H5: Position dict thread-safety lock
+# ---------------------------------------------------------------------------
+
+
+def test_position_lock_attribute_exists(tmp_db_path):
+    """BTCTrendRunner must have a _position_lock attribute."""
+    import threading
+    runner = _make_runner(tmp_db_path)
+    assert hasattr(runner, "_position_lock")
+    assert isinstance(runner._position_lock, type(threading.Lock()))
+
+
+def test_concurrent_position_reads_under_lock_no_corruption(tmp_db_path):
+    """Concurrent threads reading/writing _position via the lock must not corrupt dict.
+
+    This test verifies that the _position_lock prevents torn reads: one thread
+    writes a new position dict while another reads a snapshot. The snapshot
+    must be either None or a complete dict (never a partially-written one).
+    """
+    import threading
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    # Seed an initial position.
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "abc",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+
+    errors: list[str] = []
+    stop_flag = threading.Event()
+    barrier = threading.Barrier(2)
+
+    def reader_thread():
+        """Repeatedly read position snapshot under lock."""
+        barrier.wait()
+        for _ in range(50):
+            with runner._position_lock:
+                pos = dict(runner._position) if runner._position else None
+            # Snapshot must be None or have all required keys.
+            if pos is not None:
+                for key in ("entry_price", "lots", "broker_ref"):
+                    if key not in pos:
+                        errors.append(f"Missing key {key} in snapshot: {pos}")
+
+    def writer_thread():
+        """Repeatedly update position under lock."""
+        barrier.wait()
+        for i in range(50):
+            with runner._position_lock:
+                runner._position = {
+                    "entry_price": 50_000.0 + i,
+                    "entry_atr_price": 1_000.0,
+                    "lots": 0.01,
+                    "broker_ref": f"ref{i}",
+                    "entry_time": datetime.now(timezone.utc),
+                    "sl_price": 47_000.0,
+                }
+
+    t1 = threading.Thread(target=reader_thread, daemon=True)
+    t2 = threading.Thread(target=writer_thread, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert errors == [], f"Torn reads detected: {errors}"

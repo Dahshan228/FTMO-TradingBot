@@ -43,6 +43,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
+# H5: position-dict thread-safety (see _position_lock usage throughout)
+
 import pandas as pd
 
 from src.strategies.btc_trend import _atr_pct, golden_cross_signals
@@ -91,8 +93,10 @@ class BTCTrendRunner:
         self._fast_window: int = int(btc_cfg.get("fast_ma_window", 50))
         self._slow_window: int = int(btc_cfg.get("slow_ma_window", 200))
         self._signal_hour: int = int(btc_cfg.get("signal_check_hour_utc", 0))
-        self._signal_minute: int = int(btc_cfg.get("signal_check_minute_utc", 5))
+        self._signal_minute: int = int(btc_cfg.get("signal_check_minute_utc", 15))
         self._monitor_interval: int = int(btc_cfg.get("monitoring_interval_min", 5))
+        # H2: inner-ring per-position kill switch (4% unrealized loss on position).
+        self._inner_kill_pct: float = float(btc_cfg.get("inner_kill_pct", 0.04))
 
         # In-memory state: None when flat, dict when long.
         # Keys: entry_price (float), entry_atr_price (float), lots (float),
@@ -100,6 +104,11 @@ class BTCTrendRunner:
         self._position: dict | None = None
         self._running = False
         self._stop_event = threading.Event()
+
+        # H5: position-dict lock — protects read-then-write sequences across
+        # concurrent APScheduler threads.  Broker calls (submit_order, get_bars)
+        # are made OUTSIDE the lock to avoid holding it for seconds at a time.
+        self._position_lock = threading.Lock()
 
         # BLOCKING-1: persistent halt flag — set when FTMO limit trips, never
         # auto-cleared.  Operator must restart the process or manually clear the
@@ -177,6 +186,16 @@ class BTCTrendRunner:
                 id="btc_control_poll",
             )
 
+        # H3: MT5 connection health check every 60 seconds.  Sets _halted and
+        # alerts on disconnect; the process keeps running so the supervisor can
+        # decide whether to restart based on the exit code.
+        scheduler.add_job(
+            self._check_mt5_connection,
+            "interval",
+            seconds=60,
+            id="btc_mt5_health",
+        )
+
         self._running = True
         try:
             scheduler.start()
@@ -200,10 +219,41 @@ class BTCTrendRunner:
         logger.info("BTCTrendRunner: daily signal check at %s UTC", datetime.now(timezone.utc).strftime("%H:%M"))
         self._check_signal(log_bars=True)
 
+    def _check_mt5_connection(self) -> None:
+        """H3: Periodic MT5 connection health check (every 60 s).
+
+        If the broker reports disconnected, set _halted, persist, alert, and
+        log.  The process stays alive so the supervisor doesn't restart us
+        mid-check — when MT5 reconnects the operator clears the halt manually
+        via the dashboard or SQL.
+        """
+        if self._halted:
+            return  # Already halted for another reason; nothing more to do.
+        try:
+            connected = self._broker.is_connected()
+        except Exception as exc:
+            logger.warning("BTCTrendRunner: MT5 health check raised: %s", exc)
+            return
+        if not connected:
+            logger.error(
+                "BTCTrendRunner: MT5 broker reports disconnected — halting."
+            )
+            self._notifier.send_error(
+                "BTC bot: MT5 connection lost. Bot halted. "
+                "Operator must clear halt after MT5 reconnects.",
+                context="btc_mt5_disconnect",
+            )
+            self._set_halted()
+
     def _check_signal(self, *, log_bars: bool = False, _from_yfinance: bool = False) -> None:
         """Fetch daily bars, compute crossover, and enter or exit as needed."""
+        # H5: read snapshot under lock; do all broker I/O outside lock.
+        with self._position_lock:
+            halted = self._halted
+            position_snapshot = dict(self._position) if self._position else None
+
         # BLOCKING-1: skip if halted.
-        if self._halted:
+        if halted:
             logger.info("BTCTrendRunner: halted — skipping signal check")
             return
 
@@ -227,7 +277,7 @@ class BTCTrendRunner:
         # is still useful (ATR check), but we must not ENTER using yfinance
         # prices because yfinance BTC-USD differs from FTMO BTCUSD.sim by
         # 0.5-2%, making the SL wrong basis at the broker.
-        if from_yfinance and self._position is None:
+        if from_yfinance and position_snapshot is None:
             logger.warning(
                 "BTCTrendRunner: BTC signal degraded — insufficient MT5 history "
                 "(got %d bars via yfinance fallback, need %d from broker). "
@@ -254,30 +304,36 @@ class BTCTrendRunner:
         # ATR in price terms (used for stop).
         atr_price = current_atr_pct * current_price
 
-        if self._position is None:
+        if position_snapshot is None:
             if current_signal == 1:
                 self._enter_long(current_price, atr_price)
         else:
             if current_signal == 0:
                 logger.info(
                     "BTCTrendRunner: death cross detected — closing position "
-                    "(entry=%.2f current=%.2f)", self._position["entry_price"], current_price
+                    "(entry=%.2f current=%.2f)", position_snapshot["entry_price"], current_price
                 )
                 self._close_position(current_price, reason="death_cross")
 
     def _check_stops_and_ftmo(self) -> None:
-        """Check ATR stop and FTMO gates; close position if triggered."""
-        if self._position is None and self._ftmo is None:
+        """Check ATR stop, inner-ring kill switch, and FTMO gates."""
+        with self._position_lock:
+            position_snapshot = dict(self._position) if self._position else None
+            halted = self._halted
+
+        if position_snapshot is None and self._ftmo is None:
             return  # Nothing to do when flat and no compliance check.
 
         # Always check FTMO compliance when a position is open.
         if not self._enforce_ftmo():
             return  # Already handled inside _enforce_ftmo (closes if needed).
 
-        if self._position is None:
+        with self._position_lock:
+            position_snapshot = dict(self._position) if self._position else None
+        if position_snapshot is None:
             return
 
-        # Fetch current price.
+        # Fetch current price outside the lock.
         try:
             current_price = self._get_current_price()
         except Exception as exc:
@@ -287,6 +343,32 @@ class BTCTrendRunner:
         if current_price is None:
             return
 
+        # H2: inner-ring kill switch — fire before ATR stop in extreme moves.
+        # Computes unrealized loss as fraction of position notional; closes
+        # immediately if it exceeds inner_kill_pct (default 4%).
+        entry_price = position_snapshot.get("entry_price", 0.0)
+        if entry_price > 0 and current_price < entry_price:
+            unrealized_loss_pct = (entry_price - current_price) / entry_price
+            if unrealized_loss_pct >= self._inner_kill_pct:
+                logger.error(
+                    "BTCTrendRunner: inner-ring kill switch fired — "
+                    "unrealized loss %.2f%% >= threshold %.2f%% "
+                    "(entry=%.2f current=%.2f)",
+                    unrealized_loss_pct * 100,
+                    self._inner_kill_pct * 100,
+                    entry_price,
+                    current_price,
+                )
+                self._notifier.send_error(
+                    f"BTC inner-ring kill switch: unrealized loss "
+                    f"{unrealized_loss_pct:.2%} >= {self._inner_kill_pct:.2%} "
+                    f"(entry={entry_price:.2f} current={current_price:.2f}). "
+                    "Closing position immediately.",
+                    context="btc_inner_kill",
+                )
+                self._close_position(current_price, reason="inner_kill_switch")
+                return
+
         self._check_atr_stop(current_price)
 
     # ------------------------------------------------------------------
@@ -294,12 +376,45 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _enter_long(self, price: float, atr_price: float) -> None:
-        """Submit a buy order and persist the new position."""
+        """Submit a buy order and persist the new position.
+
+        H4: checks combined account-level exposure before entering.
+        H5: broker I/O (get_account, submit_order) happens outside the lock.
+        Lock is acquired only to write the new _position after the fill.
+        """
         try:
             account = self._broker.get_account()
             equity = float(account.equity)
         except Exception as exc:
             logger.error("BTCTrendRunner: could not fetch equity for sizing: %s", exc)
+            return
+
+        # H4: combined exposure cap.
+        combined_cap = float(
+            self._config.get("risk", {}).get("combined_exposure_cap_pct", 0.40)
+        )
+        try:
+            from src.risk.combined_exposure import check_combined_exposure
+            allowed, combined_pct = check_combined_exposure(
+                db=self._state._db,
+                equity=equity,
+                this_provider=self._state._provider,
+                this_size_pct=self._position_size_pct,
+                cap_pct=combined_cap,
+            )
+        except Exception as exc:
+            logger.warning(
+                "BTCTrendRunner: combined exposure check failed: %s — allowing entry", exc
+            )
+            allowed = True
+            combined_pct = self._position_size_pct
+
+        if not allowed:
+            logger.warning(
+                "BTCTrendRunner: combined exposure %.2f%% would exceed cap %.2f%% "
+                "— skipping BTC entry",
+                combined_pct * 100, combined_cap * 100,
+            )
             return
 
         lots = self._broker.quantize_size(
@@ -341,14 +456,16 @@ class BTCTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
-        self._position = {
-            "entry_price": fill_price,
-            "entry_atr_price": atr_price,
-            "lots": lots,
-            "broker_ref": order.id,
-            "entry_time": datetime.now(timezone.utc),
-            "sl_price": sl_price,
-        }
+        # H5: acquire lock only to write state, not during broker I/O.
+        with self._position_lock:
+            self._position = {
+                "entry_price": fill_price,
+                "entry_atr_price": atr_price,
+                "lots": lots,
+                "broker_ref": order.id,
+                "entry_time": datetime.now(timezone.utc),
+                "sl_price": sl_price,
+            }
         self._persist_position()
 
         self._notifier.send_trade({
@@ -364,12 +481,16 @@ class BTCTrendRunner:
         )
 
     def _close_position(self, price: float, reason: str) -> None:
-        """Submit a sell (close) order and clear persisted position."""
-        if self._position is None:
-            return
+        """Submit a sell (close) order and clear persisted position.
 
-        lots = self._position["lots"]
-        entry_price = self._position["entry_price"]
+        H5: reads a snapshot under lock, submits order outside lock, then
+        clears _position under lock.
+        """
+        with self._position_lock:
+            if self._position is None:
+                return
+            lots = self._position["lots"]
+            entry_price = self._position["entry_price"]
 
         logger.info(
             "BTCTrendRunner: closing LONG reason=%s lots=%.4f entry=%.2f current=%.2f",
@@ -405,7 +526,9 @@ class BTCTrendRunner:
             fill_price, pnl * 100, reason,
         )
 
-        self._position = None
+        # H5: acquire lock only for state mutation.
+        with self._position_lock:
+            self._position = None
         self._persist_position()
 
     # ------------------------------------------------------------------
@@ -515,6 +638,7 @@ class BTCTrendRunner:
         start = datetime.now(timezone.utc) - timedelta(days=lookback_days)
 
         bars: pd.DataFrame | None = None
+        mt5_fetch_error: str | None = None
         try:
             bars = self._broker.get_bars(
                 symbol=self._symbol,
@@ -522,16 +646,23 @@ class BTCTrendRunner:
                 start=start,
             )
         except Exception as exc:
-            logger.warning("BTCTrendRunner: MT5 get_bars failed: %s — trying yfinance", exc)
+            # L3: distinguish a raised exception from a zero-bar result.
+            mt5_fetch_error = str(exc)
+            logger.warning("BTCTrendRunner: MT5 fetch raised: %s — trying yfinance", exc)
 
         if bars is not None and len(bars) >= _MIN_BARS_FOR_SIGNAL:
             return bars, False
 
         # Fall back to yfinance for BTC-USD.
-        logger.info(
-            "BTCTrendRunner: MT5 returned %d bars (need %d) — falling back to yfinance",
-            len(bars) if bars is not None else 0, _MIN_BARS_FOR_SIGNAL,
-        )
+        if mt5_fetch_error is not None:
+            # Already logged "MT5 fetch raised" above.
+            pass
+        else:
+            # L3: this branch means MT5 returned 0 (or too few) bars, not an error.
+            logger.info(
+                "BTCTrendRunner: MT5 returned %d bars (need %d) — falling back to yfinance",
+                len(bars) if bars is not None else 0, _MIN_BARS_FOR_SIGNAL,
+            )
         try:
             import yfinance as yf
             ticker = yf.Ticker("BTC-USD")

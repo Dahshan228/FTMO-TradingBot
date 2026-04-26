@@ -623,6 +623,42 @@ def load_ftmo_progress(
     return result
 
 
+def load_btc_state(db: Database) -> dict:
+    """Load BTC bot state for the dashboard panel.
+
+    Reads the persisted position blob and halt flag from the KV store that
+    BTCTrendRunner writes under provider="mt5_btc".  Returns a dict with:
+      ``halted``       bool  — True when the FTMO or kill-switch halt is active.
+      ``position``     dict | None — position snapshot (lots, entry_price, etc.)
+                       or None when flat.
+      ``last_check``   str | None  — ISO timestamp of the last signal check
+                       (written by BTCTrendRunner to "mt5_btc:last_signal_check").
+
+    All fields default to safe values so the dashboard renders even when the
+    BTC bot has never run.
+    """
+    import json as _json
+
+    halted_raw = db.get_state("mt5_btc:halted")
+    halted = halted_raw == "1"
+
+    position: dict | None = None
+    raw = db.get_state("mt5_btc:btc_position")
+    if raw:
+        try:
+            position = _json.loads(raw)
+        except Exception:
+            position = None
+
+    last_check = db.get_state("mt5_btc:last_signal_check")
+
+    return {
+        "halted": halted,
+        "position": position,
+        "last_check": last_check,
+    }
+
+
 def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
     """Fetch recent SPY intraday bars for the dashboard chart.
 

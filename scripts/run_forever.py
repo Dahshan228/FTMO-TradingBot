@@ -29,6 +29,11 @@ from datetime import datetime, timezone
 
 from src.config import load_config
 from src.data.database import Database
+from scripts._supervisor_common import (
+    check_mt5_health as _check_mt5_health_shared,
+    record_restart as _record_restart_shared,
+    sleep_interruptibly as _sleep_interruptibly_shared,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,31 +45,8 @@ MT5_HEALTH_POLL_S = 30.0
 
 
 def _check_mt5_health(config: dict) -> bool:
-    """Return True if MT5 is healthy or not in use; False if terminal disconnected.
-
-    Called periodically from the supervisor wait loop. When the terminal
-    reports disconnected (terminal_info() returns None) the supervisor
-    terminates the child so it restarts fresh — MT5 reconnects on the next
-    initialize() call inside MT5Adapter.__init__.
-
-    Returns True (healthy / skip) in these cases:
-    - provider != "mt5"
-    - MetaTrader5 package not importable (non-Windows host, or not installed)
-    - Any unexpected exception from the terminal_info() call
-
-    Returns False only when the package is importable AND terminal_info()
-    explicitly returns None, which the MT5 API uses to signal disconnection.
-    """
-    if config.get("broker", {}).get("provider") != "mt5":
-        return True
-    try:
-        import MetaTrader5 as mt5
-        if mt5.terminal_info() is None:
-            return False
-        return True
-    except Exception as exc:
-        logger.warning(f"MT5 health check failed: {exc}")
-        return True  # don't trigger restart on import error
+    """Delegate to shared helper (L1 fix: initialises MT5 before querying)."""
+    return _check_mt5_health_shared(config)
 
 
 def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
@@ -129,15 +111,9 @@ def _record_restart(db_path: str, count: int, reason: str) -> None:
     """Write supervisor state to the DB so the dashboard can display it.
 
     Best-effort — any DB error here must not keep us from restarting the loop,
-    so we log and swallow."""
-    try:
-        db = Database(db_path)
-        db.create_tables()
-        db.set_state("supervisor_restarts", str(count))
-        db.set_state("supervisor_last_restart_iso", datetime.now(timezone.utc).isoformat())
-        db.set_state("supervisor_last_reason", reason)
-    except Exception as exc:
-        logger.warning(f"Could not record supervisor state: {exc}")
+    so we log and swallow.
+    """
+    _record_restart_shared(db_path, count, reason, prefix="supervisor")
 
 
 def main() -> int:
@@ -274,9 +250,7 @@ def main() -> int:
 
 def _sleep_interruptibly(seconds: float, shutdown: dict) -> None:
     """Sleep in 1s increments so a Ctrl+C during backoff unblocks quickly."""
-    end = time.monotonic() + seconds
-    while not shutdown["flag"] and time.monotonic() < end:
-        time.sleep(min(1.0, end - time.monotonic()))
+    _sleep_interruptibly_shared(seconds, shutdown)
 
 
 if __name__ == "__main__":

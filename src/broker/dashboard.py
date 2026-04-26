@@ -36,6 +36,7 @@ from src.broker.dashboard_data import (
     env_check,
     equity_curve,
     format_countdown,
+    load_btc_state,
     load_ftmo_progress,
     loop_status,
     market_state,
@@ -435,6 +436,61 @@ def _render_health_strip(status: dict, autonomy: dict, env: dict) -> None:
         f"<div class='health-strip'>{''.join(pills)}</div>",
         unsafe_allow_html=True,
     )
+
+
+def _render_btc_panel(db: Database, config: dict) -> None:
+    """BTC Bot status panel — only rendered when provider == 'mt5'.
+
+    Shows halt status, open position details, and last signal check time.
+    Wrapped in a try/except so a data error does not crash the main dashboard.
+    """
+    provider = config.get("broker", {}).get("provider", "alpaca")
+    if provider != "mt5":
+        return
+
+    with st.expander("BTC Bot", expanded=False):
+        try:
+            btc = load_btc_state(db)
+
+            # Halt badge.
+            if btc["halted"]:
+                st.markdown(
+                    f"<span style='color:{COLOR_DANGER};font-weight:600'>"
+                    "HALTED</span>",
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f"<span style='color:{COLOR_PROFIT};font-weight:600'>"
+                    "RUNNING</span>",
+                    unsafe_allow_html=True,
+                )
+
+            pos = btc.get("position")
+            if pos:
+                entry = pos.get("entry_price", 0.0)
+                lots = pos.get("lots", 0.0)
+                sl = pos.get("sl_price")
+                entry_time = pos.get("entry_time", "?")
+
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Side", "LONG")
+                col2.metric("Lots", f"{lots:.4f}")
+                col3.metric("Entry", f"${entry:,.2f}")
+
+                if sl:
+                    st.caption(f"Stop-loss: ${sl:,.2f}   Entry time: {str(entry_time)[:19]}")
+                else:
+                    st.caption(f"Entry time: {str(entry_time)[:19]}")
+            else:
+                st.caption("No open BTC position.")
+
+            last_check = btc.get("last_check")
+            if last_check:
+                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
+
+        except Exception as exc:
+            st.error(f"BTC panel error: {exc}")
 
 
 def _render_ftmo_panel(db: Database, config: dict) -> None:
@@ -1261,6 +1317,7 @@ def _render_basic_view(
                        starting_equity=starting_equity)
 
     _render_ftmo_panel(db, config)
+    _render_btc_panel(db, config)
 
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
@@ -1340,6 +1397,7 @@ def _render_advanced_view(
             _render_drift_card(db)
 
     _render_ftmo_panel(db, config)
+    _render_btc_panel(db, config)
 
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     _render_action_panel(db, bus, jm, has_position=pos is not None,

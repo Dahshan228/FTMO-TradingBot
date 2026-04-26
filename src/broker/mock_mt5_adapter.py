@@ -199,3 +199,7 @@ class MockMT5Adapter(BrokerAdapter):
             self._position.sl = sl
         if tp is not None:
             self._position.tp = tp
+
+    def is_connected(self) -> bool:
+        """Return True when not simulating a disconnect."""
+        return not self._disconnected

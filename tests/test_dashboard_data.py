@@ -12,6 +12,7 @@ from src.broker.dashboard_data import (
     account_info,
     env_check,
     equity_curve,
+    load_btc_state,
     loop_status,
     open_position_summary,
     recent_commands,
@@ -461,3 +462,62 @@ class TestEnvCheck:
         assert result["FMP_API_KEY"] is False
         # No values leaked through
         assert all(isinstance(v, bool) for v in result.values())
+
+
+# ---------------------------------------------------------------------------
+# M1: load_btc_state
+# ---------------------------------------------------------------------------
+
+class TestLoadBtcState:
+    def test_returns_defaults_when_no_data(self):
+        """load_btc_state returns safe defaults when the BTC bot has never run."""
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        result = load_btc_state(db)
+        assert result["halted"] is False
+        assert result["position"] is None
+        assert result["last_check"] is None
+
+    def test_reads_halt_flag(self):
+        """halted=True when mt5_btc:halted key is '1'."""
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        db.set_state("mt5_btc:halted", "1")
+        result = load_btc_state(db)
+        assert result["halted"] is True
+
+    def test_reads_position_json(self):
+        """position dict is deserialized from mt5_btc:btc_position."""
+        import json
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        pos = {"entry_price": 55_000.0, "lots": 0.05, "sl_price": 52_000.0}
+        db.set_state("mt5_btc:btc_position", json.dumps(pos))
+        result = load_btc_state(db)
+        assert result["position"] is not None
+        assert result["position"]["entry_price"] == pytest.approx(55_000.0)
+        assert result["position"]["lots"] == pytest.approx(0.05)
+
+    def test_position_none_when_empty_string(self):
+        """Empty position string (cleared on close) yields position=None."""
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        db.set_state("mt5_btc:btc_position", "")
+        result = load_btc_state(db)
+        assert result["position"] is None
+
+    def test_reads_last_signal_check(self):
+        """last_check is read from mt5_btc:last_signal_check."""
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        db.set_state("mt5_btc:last_signal_check", "2026-04-25T00:15:00+00:00")
+        result = load_btc_state(db)
+        assert result["last_check"] == "2026-04-25T00:15:00+00:00"
+
+    def test_returns_halted_false_when_flag_is_zero(self):
+        """halted=False when mt5_btc:halted is '0' or absent."""
+        from src.broker.dashboard_data import load_btc_state
+        db = _make_db()
+        db.set_state("mt5_btc:halted", "0")
+        result = load_btc_state(db)
+        assert result["halted"] is False

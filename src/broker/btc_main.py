@@ -177,12 +177,35 @@ def main() -> None:
     else:
         logger.info("BTC startup reconcile: OK")
 
+    # M2: Wire MT5OrderStream so BTC fills are persisted to order_events table.
+    # The stream polls MT5 positions every 2 s and emits OrderEvent records;
+    # OrderEventStore persists each to the same order_events table used by the
+    # equity bot, queryable by symbol after the fact.
+    order_stream = None
+    try:
+        from src.broker.mt5_stream import MT5OrderStream
+        from src.broker.order_stream import OrderEventStore
+        order_stream = MT5OrderStream(symbol=symbol, poll_interval_s=2)
+        order_event_store = OrderEventStore(db)
+        order_stream.subscribe(order_event_store.record)
+        order_stream.start()
+        logger.info("BTC MT5OrderStream started (symbol=%s)", symbol)
+    except Exception as exc:
+        logger.warning("BTC MT5OrderStream failed to start: %s — fill audit disabled", exc)
+        order_stream = None
+
     try:
         runner.start()
     except Exception as exc:
         logger.exception("BTC bot fatal error: %s", exc)
         notifier.send_error(str(exc), context="btc_fatal")
         sys.exit(1)
+    finally:
+        if order_stream is not None:
+            try:
+                order_stream.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

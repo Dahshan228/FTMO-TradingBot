@@ -33,9 +33,10 @@ broker:
     atr_stop_mult: 3.0             # close if price drops 3x daily ATR from entry
     fast_ma_window: 50
     slow_ma_window: 200
-    signal_check_hour_utc: 0       # check fresh signal once per day at 00:05 UTC
-    signal_check_minute_utc: 5
+    signal_check_hour_utc: 0       # check fresh signal once per day at 00:15 UTC (15 min after midnight allows daily bar to settle)
+    signal_check_minute_utc: 15
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
+    inner_kill_pct: 0.04           # H2: per-position emergency exit at -4% unrealized loss on the position
 
 data:
   # Tickers to fetch historical data for
@@ -215,6 +216,11 @@ risk:
   circuit_breaker_window_min: 60
   kill_switch_pct: 0.06
   daily_loss_limit_pct: 0.03
+  # H4: combined notional exposure cap across both bots (equity + BTC).
+  # Each bot independently checks before entry; if combined would exceed this,
+  # the entering bot skips or reduces its size. 40% leaves margin under FTMO
+  # 1:5 leverage cap while protecting against correlated drawdowns.
+  combined_exposure_cap_pct: 0.40
   # When a halt trips on mark-to-market (kill switch or daily-loss), also
   # submit a market close so gap risk can't push drawdown past the configured
   # cap before a stop fires. False: leave the position running; stops still fire.

@@ -196,6 +196,35 @@ def main():
     except Exception as e:
         check("BTCTrendRunner importable", False, str(e)[:80])
 
+    check(
+        "scripts/run_forever_btc.py exists",
+        Path("scripts/run_forever_btc.py").exists(),
+        "BTC supervisor not found — BTC bot has no auto-restart",
+    )
+
+    if settings_path.exists():
+        import yaml
+        cfg = yaml.safe_load(settings_path.read_text())
+        risk_cfg = cfg.get("risk", {})
+        check(
+            "risk.combined_exposure_cap_pct set",
+            "combined_exposure_cap_pct" in risk_cfg,
+            "add risk.combined_exposure_cap_pct: 0.40 to settings.yaml",
+        )
+        btc_cfg = cfg.get("broker", {}).get("btc", {})
+        check(
+            "broker.btc.inner_kill_pct set",
+            "inner_kill_pct" in btc_cfg,
+            "add broker.btc.inner_kill_pct: 0.04 to settings.yaml",
+        )
+        check(
+            "broker.btc.signal_check_minute_utc == 15",
+            int(btc_cfg.get("signal_check_minute_utc", 5)) == 15,
+            f"got {btc_cfg.get('signal_check_minute_utc', 5)} — should be 15 "
+            "to allow daily bar to settle",
+            warning=True,
+        )
+
     # ------------------------------------------------------------------
     section("MT5 terminal connection (live check)")
     # ------------------------------------------------------------------

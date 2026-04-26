@@ -227,6 +227,10 @@ Watch for:
 
 **3. Launch BTC bot in Terminal 2 (after equity bot stable for ~30s):**
 ```bash
+# Recommended: use the supervisor (auto-restart on crash, MT5 health check)
+python -m scripts.run_forever_btc
+
+# Or, single-process for development / debugging:
 python -m src.broker.btc_main 2>&1 | tee btc_trading.log
 ```
 
@@ -375,7 +379,16 @@ docs/
 
 ## Risk management
 
-Two-ring system:
+**Four layers of defense per bot** (BTC bot has additional inner-kill ring above FTMO):
+
+1. **ATR stop loss** (server-side, attached to position) — primary stop, broker fires automatically
+2. **Inner kill switch** — bot-side, 4% on BTC position / 6% peak-relative for equity (faster than FTMO floor)
+3. **FTMO daily loss** — 5% from prev-day close → bot pauses
+4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
+
+Plus **combined-exposure cap** — both bots check each other's open positions before entering; if combined would exceed 40% of equity, the new entry is skipped.
+
+Two-ring detail:
 
 **Inner ring (RiskManager, equity bot only):**
 - Kill switch: 6% peak-relative drawdown → permanent halt until reset
@@ -486,6 +499,25 @@ Both NYSE (`market_calendar.py`) and CFD (`cfd_calendar.py`) tables cover 2024-2
 
 ### "DB has position but broker does not"
 Normal after a position is closed externally (e.g., manually via MT5 GUI). The bot auto-reconciles on startup.
+
+### BTC bot crashed
+With the supervisor (`python -m scripts.run_forever_btc`), it auto-restarts on crash with exponential backoff (30s → 60s → 120s, capped at 5 min, 10 restarts/hour brake). Without the supervisor, restart manually. Halt state, position state, and FTMO baseline persist across restarts via SQLite.
+
+### "Combined exposure cap reached" log message
+Bot tried to open a position but combined exposure across both bots would exceed `risk.combined_exposure_cap_pct` (default 40%). The entry is skipped — this is the multi-bot safety net protecting against correlated drawdowns. Wait until the existing position closes or partially exits, then the new entry can fire.
+
+### "BTC inner kill switch fired"
+BTC bot's per-position emergency exit fired at -4% loss on the position (independent of FTMO 5% daily). This is the inner-ring safety, designed to catch flash crashes before FTMO floor is hit. Position is closed; bot continues monitoring. If it fires repeatedly, the model may be misjudging entries — review the recent BTC chart and consider pausing.
+
+### "BTC MT5 connection lost — halting"
+BTC bot detected MT5 terminal disconnect (60s health check). Bot halts (won't enter new positions). Existing positions are protected by server-side SL. To recover: restore MT5 connection, then clear halt flag manually via SQL (`DELETE FROM state WHERE key = 'mt5_btc:halted'`) or via the dashboard control plane.
+
+### Halt flag set, can't trade
+BTC bot's halt persists across restarts (intentional — operator must explicitly clear). To clear:
+```sql
+sqlite3 data/trading.db "DELETE FROM state WHERE key = 'mt5_btc:halted'"
+```
+Then restart the bot. For the equity bot, use the dashboard's "Resume" button.
 
 ---
 
