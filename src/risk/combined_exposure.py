@@ -26,7 +26,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# The two known state-provider namespaces for the MT5 account.
+# The two known single-key state-provider namespaces for the MT5 account.
+# Forex is handled separately because it stores N keys (one per symbol).
 _KNOWN_PROVIDERS = ("mt5", "mt5_btc")
 
 # KV key suffix written by _persist_position in btc_runner.py and
@@ -34,6 +35,10 @@ _KNOWN_PROVIDERS = ("mt5", "mt5_btc")
 # or open_position in the positions table.  We read from the KV store's
 # JSON blob for simplicity (avoids coupling to the positions table schema).
 _BTC_POSITION_KEY_SUFFIX = ":btc_position"
+
+# Forex bot stores one KV row per open pair under this prefix.  We scan all
+# matching keys and sum each pair's notional independently.
+_FOREX_POSITION_KEY_PREFIX = "mt5_forex:position:"
 
 
 def compute_combined_exposure_pct(
@@ -95,7 +100,50 @@ def compute_combined_exposure_pct(
                 provider, exc,
             )
 
+    # Forex positions are stored per-symbol; sum them all.  Always included —
+    # the proposed forex entry is not yet persisted, so the open-pairs scan
+    # never double-counts the size_pct passed in by the caller.
+    combined += _read_forex_exposure_pct(db, equity)
+
     return combined
+
+
+def _read_forex_exposure_pct(db, equity: float) -> float:
+    """Sum notional of all open forex positions as a fraction of equity.
+
+    Returns 0.0 if no positions are open or the database is missing the
+    list_state_keys helper (older Database instances in legacy tests).
+    """
+    if not hasattr(db, "list_state_keys"):
+        return 0.0
+    try:
+        keys = db.list_state_keys(_FOREX_POSITION_KEY_PREFIX)
+    except Exception as exc:
+        logger.warning("combined_exposure: forex key scan failed: %s", exc)
+        return 0.0
+    total = 0.0
+    for key in keys:
+        raw = db.get_state(key)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+            lots = float(data.get("lots", 0.0))
+            entry_price = float(data.get("entry_price", 0.0))
+            if lots > 0 and entry_price > 0:
+                notional = lots * entry_price
+                pair_pct = notional / equity
+                total += pair_pct
+                logger.debug(
+                    "combined_exposure: forex key=%s lots=%.4f entry=%.5f "
+                    "notional=%.2f pct=%.4f",
+                    key, lots, entry_price, notional, pair_pct,
+                )
+        except Exception as exc:
+            logger.warning(
+                "combined_exposure: could not parse forex position %s: %s", key, exc,
+            )
+    return total
 
 
 def check_combined_exposure(

@@ -48,6 +48,37 @@ broker:
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
     inner_kill_pct: 0.04           # H2: per-position emergency exit at -4% unrealized loss on the position
 
+  forex:
+    # Multi-pair golden-cross trend bot. Configs picked via 4-D sweep on 13y of
+    # daily yfinance bars (scripts/forex_param_sweep.py, 2026-04-26):
+    #   GBPJPY 50/200/3x  -> Sharpe 0.80, CAGR 0.56%/yr, DD 1.34% @ 5% size
+    #   USDJPY 50/150/4x  -> Sharpe 0.71, CAGR 0.44%/yr, DD 0.86% @ 5% size
+    #   GBPUSD 20/100/5x  -> Sharpe 0.50, CAGR 0.23%/yr, DD 0.73% @ 5% size
+    # Combined forex CAGR ~1.2%, modest but uncorrelated with equity/BTC.
+    # Combined-bot peak exposure: 30% equity + 12% BTC + 15% forex = 57%
+    # (well under the bumped 60% combined cap below).
+    pairs:
+      - symbol: GBPJPY.sim
+        fast_ma_window: 50
+        slow_ma_window: 200
+        atr_stop_mult: 3.0
+        position_size_pct: 0.05
+      - symbol: USDJPY.sim
+        fast_ma_window: 50
+        slow_ma_window: 150
+        atr_stop_mult: 4.0
+        position_size_pct: 0.05
+      - symbol: GBPUSD.sim
+        fast_ma_window: 20
+        slow_ma_window: 100
+        atr_stop_mult: 5.0
+        position_size_pct: 0.05
+    timeframe: D1
+    signal_check_hour_utc: 0       # daily fresh signal at 00:20 UTC (5 min offset from BTC at 00:15)
+    signal_check_minute_utc: 20
+    monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
+    inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
+
 data:
   # Tickers to fetch historical data for
   tickers:
@@ -226,11 +257,14 @@ risk:
   circuit_breaker_window_min: 60
   kill_switch_pct: 0.06
   daily_loss_limit_pct: 0.03
-  # H4: combined notional exposure cap across both bots (equity + BTC).
+  # H4: combined notional exposure cap across all three bots (equity + BTC + forex).
   # Each bot independently checks before entry; if combined would exceed this,
-  # the entering bot skips or reduces its size. 40% leaves margin under FTMO
-  # 1:5 leverage cap while protecting against correlated drawdowns.
-  combined_exposure_cap_pct: 0.40
+  # the entering bot skips. Bumped 0.40 -> 0.60 to fit the third bot:
+  #   30% equity (max_position_pct) + 12% BTC + 15% forex (3 pairs * 5%) = 57%
+  # 60% leaves a 3% margin under that worst-case stack and is still well below
+  # FTMO's 1:5 leverage cap. The combined-exposure check now also sums every
+  # open mt5_forex:position:{symbol} key (not just BTC + equity).
+  combined_exposure_cap_pct: 0.60
   # When a halt trips on mark-to-market (kill switch or daily-loss), also
   # submit a market close so gap risk can't push drawdown past the configured
   # cap before a stop fires. False: leave the position running; stops still fire.

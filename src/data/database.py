@@ -170,5 +170,17 @@ class Database:
         row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
 
+    def list_state_keys(self, prefix: str) -> list[str]:
+        """Return all state keys starting with ``prefix``.
+
+        Used by the combined-exposure check to scan per-symbol forex position
+        rows that aren't held under a single fixed key.
+        """
+        rows = self.conn.execute(
+            "SELECT key FROM state WHERE key LIKE ? ORDER BY key",
+            (prefix + "%",),
+        ).fetchall()
+        return [r[0] for r in rows]
+
     def close(self):
         self.conn.close()

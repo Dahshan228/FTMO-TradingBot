@@ -1,0 +1,826 @@
+from __future__ import annotations
+
+"""Multi-pair forex trend runner.
+
+Runs the same golden-cross trend strategy as the BTC bot, parametric over a
+list of forex pairs.  One scheduler manages all pairs; each pair carries its
+own MA windows, ATR stop multiplier, and position size.  Positions are kept
+per-symbol in ``_positions`` and persisted under
+``mt5_forex:position:{symbol}`` keys so the dashboard / combined-exposure
+checker can see them all at once.
+
+State scoping:
+  - StateManager(provider="mt5_forex") so KV state is isolated from the
+    equity (mt5) and BTC (mt5_btc) bots.
+  - FTMOCompliance and FTMOStateStore use the same provider so the daily
+    baseline is held separately; current equity is read from the live MT5
+    account so all three bots share the true combined P&L.
+
+Halt semantics:
+  - Same as the BTC bot: ``mt5_forex:halted`` KV flag set when an FTMO limit
+    trips.  The flag is rehydrated on restart and never auto-cleared.
+  - When halted, every open pair is closed before the flag is set.
+"""
+
+import json
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
+
+import pandas as pd
+
+from src.strategies.btc_trend import _atr_pct, golden_cross_signals
+
+if TYPE_CHECKING:
+    from src.broker.adapter import BrokerAdapter
+    from src.broker.control_bus import ControlBus
+    from src.broker.discord import DiscordNotifier
+    from src.broker.state import StateManager
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+
+logger = logging.getLogger(__name__)
+
+_HALTED_KEY = "mt5_forex:halted"
+_POSITION_KEY_PREFIX = "mt5_forex:position:"
+_MIN_BARS_FOR_SIGNAL = 200
+
+
+def _to_yfinance_symbol(broker_symbol: str) -> str:
+    """Map an MT5 broker symbol to the yfinance ticker for fallback bars.
+
+    E.g. ``EURUSD.sim`` → ``EURUSD=X`` (yfinance forex format).
+    Funded accounts drop the ``.sim`` suffix; the mapping handles both.
+    """
+    base = broker_symbol.replace(".sim", "")
+    return f"{base}=X"
+
+
+class ForexTrendRunner:
+    """APScheduler-based live runner for the multi-pair forex trend strategy."""
+
+    def __init__(
+        self,
+        config: dict,
+        broker: "BrokerAdapter",
+        state_manager: "StateManager",
+        notifier: "DiscordNotifier",
+        ftmo_compliance: "FTMOCompliance | None" = None,
+        ftmo_store: "FTMOStateStore | None" = None,
+        control_bus: "ControlBus | None" = None,
+    ) -> None:
+        self._config = config
+        self._broker = broker
+        self._state = state_manager
+        self._notifier = notifier
+        self._ftmo = ftmo_compliance
+        self._ftmo_store = ftmo_store
+        self._control_bus = control_bus
+
+        fx_cfg = config["broker"]["forex"]
+        pairs_cfg = fx_cfg["pairs"]
+        if not pairs_cfg:
+            raise ValueError("ForexTrendRunner requires at least one pair in broker.forex.pairs")
+
+        # Per-symbol parameters keyed by symbol so each pair can carry its own
+        # MAs, ATR multiplier, and size.
+        self._pair_params: dict[str, dict] = {p["symbol"]: dict(p) for p in pairs_cfg}
+        self._symbols: list[str] = list(self._pair_params.keys())
+
+        self._timeframe: str = fx_cfg.get("timeframe", "D1")
+        self._monitor_interval: int = int(fx_cfg.get("monitoring_interval_min", 5))
+        self._signal_hour: int = int(fx_cfg.get("signal_check_hour_utc", 0))
+        self._signal_minute: int = int(fx_cfg.get("signal_check_minute_utc", 20))
+        self._inner_kill_pct: float = float(fx_cfg.get("inner_kill_pct", 0.04))
+
+        self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
+        self._position_lock = threading.Lock()
+        self._halted: bool = False
+        self._scheduler = None
+
+        self._restore_state()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Start APScheduler and block until interrupted."""
+        from apscheduler.schedulers.blocking import BlockingScheduler
+        from zoneinfo import ZoneInfo
+
+        logger.info(
+            "ForexTrendRunner starting: pairs=%s monitor=%dmin",
+            ",".join(self._symbols), self._monitor_interval,
+        )
+        for sym, p in self._pair_params.items():
+            logger.info(
+                "  %s: fast=%d slow=%d size=%.0f%% atr_stop=%.1fx",
+                sym, int(p.get("fast_ma_window", 50)),
+                int(p.get("slow_ma_window", 200)),
+                float(p.get("position_size_pct", 0.05)) * 100,
+                float(p.get("atr_stop_mult", 4.0)),
+            )
+
+        scheduler = BlockingScheduler(timezone="UTC")
+        self._scheduler = scheduler
+
+        scheduler.add_job(
+            self._check_stops_and_ftmo, "interval",
+            minutes=self._monitor_interval, id="forex_monitor",
+        )
+        scheduler.add_job(
+            self._check_all_signals, "interval",
+            hours=1, id="forex_hourly_signal",
+        )
+        scheduler.add_job(
+            self._daily_signal_check, "cron",
+            hour=self._signal_hour, minute=self._signal_minute,
+            id="forex_daily_signal",
+        )
+        scheduler.add_job(
+            self._ftmo_daily_baseline_reset, "cron",
+            hour=17, minute=0, timezone=ZoneInfo("Europe/Prague"),
+            id="forex_ftmo_daily_baseline_reset", misfire_grace_time=3600,
+        )
+        if self._control_bus is not None:
+            scheduler.add_job(
+                self._poll_control, "interval",
+                seconds=5, id="forex_control_poll",
+            )
+        scheduler.add_job(
+            self._check_mt5_connection, "interval",
+            seconds=60, id="forex_mt5_health",
+        )
+
+        try:
+            scheduler.start()
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("ForexTrendRunner: shutdown requested")
+        finally:
+            scheduler.shutdown(wait=False)
+            self._scheduler = None
+
+    # ------------------------------------------------------------------
+    # Scheduled jobs
+    # ------------------------------------------------------------------
+
+    def _check_all_signals(self, *, log_bars: bool = False) -> None:
+        for sym in self._symbols:
+            self._check_signal(sym, log_bars=log_bars)
+
+    def _daily_signal_check(self) -> None:
+        if self._halted:
+            logger.info("ForexTrendRunner: halted — skipping daily signal check")
+            return
+        logger.info(
+            "ForexTrendRunner: daily signal check at %s UTC",
+            datetime.now(timezone.utc).strftime("%H:%M"),
+        )
+        self._check_all_signals(log_bars=True)
+
+    def _check_mt5_connection(self) -> None:
+        if self._halted:
+            return
+        try:
+            connected = self._broker.is_connected()
+        except Exception as exc:
+            logger.warning("ForexTrendRunner: MT5 health check raised: %s", exc)
+            return
+        if not connected:
+            logger.error("ForexTrendRunner: MT5 broker reports disconnected — halting.")
+            self._notifier.send_error(
+                "Forex bot: MT5 connection lost. Bot halted. "
+                "Operator must clear halt after MT5 reconnects.",
+                context="forex_mt5_disconnect",
+            )
+            self._set_halted()
+
+    def _check_stops_and_ftmo(self) -> None:
+        with self._position_lock:
+            any_open = any(p is not None for p in self._positions.values())
+
+        if not any_open and self._ftmo is None:
+            return
+
+        if not self._enforce_ftmo():
+            return
+
+        for sym in self._symbols:
+            with self._position_lock:
+                pos = dict(self._positions[sym]) if self._positions[sym] else None
+            if pos is None:
+                continue
+            try:
+                current_price = self._get_current_price(sym)
+            except Exception as exc:
+                logger.error("ForexTrendRunner: price fetch failed for %s: %s", sym, exc)
+                continue
+            if current_price is None:
+                continue
+
+            entry_price = pos.get("entry_price", 0.0)
+            if entry_price > 0 and current_price < entry_price:
+                unrealized_loss_pct = (entry_price - current_price) / entry_price
+                if unrealized_loss_pct >= self._inner_kill_pct:
+                    logger.error(
+                        "ForexTrendRunner: inner kill switch fired %s — "
+                        "loss %.2f%% >= %.2f%% (entry=%.5f current=%.5f)",
+                        sym, unrealized_loss_pct * 100,
+                        self._inner_kill_pct * 100, entry_price, current_price,
+                    )
+                    self._notifier.send_error(
+                        f"Forex inner kill {sym}: unrealized loss "
+                        f"{unrealized_loss_pct:.2%} >= {self._inner_kill_pct:.2%} "
+                        f"(entry={entry_price:.5f} current={current_price:.5f}). "
+                        "Closing position immediately.",
+                        context=f"forex_inner_kill_{sym}",
+                    )
+                    self._close_position(sym, current_price, reason="inner_kill_switch")
+                    continue
+
+            self._check_atr_stop(sym, current_price)
+
+    # ------------------------------------------------------------------
+    # Per-pair signal / entry / exit
+    # ------------------------------------------------------------------
+
+    def _check_signal(self, symbol: str, *, log_bars: bool = False) -> None:
+        with self._position_lock:
+            halted = self._halted
+            position_snapshot = (
+                dict(self._positions[symbol]) if self._positions.get(symbol) else None
+            )
+
+        if halted:
+            return
+
+        try:
+            bars, from_yfinance = self._fetch_daily_bars_with_source(symbol)
+        except Exception as exc:
+            logger.error("ForexTrendRunner: bar fetch failed for %s: %s", symbol, exc)
+            self._notifier.send_error(str(exc), context=f"forex_bar_fetch_{symbol}")
+            return
+
+        if bars is None or len(bars) < _MIN_BARS_FOR_SIGNAL:
+            bar_count = len(bars) if bars is not None else 0
+            logger.warning(
+                "ForexTrendRunner: %s insufficient bars (%d < %d) — skipping",
+                symbol, bar_count, _MIN_BARS_FOR_SIGNAL,
+            )
+            return
+
+        params = self._pair_params[symbol]
+        slow_window = int(params.get("slow_ma_window", 200))
+        fast_window = int(params.get("fast_ma_window", 50))
+        atr_stop_mult = float(params.get("atr_stop_mult", 4.0))
+
+        if from_yfinance and position_snapshot is None:
+            logger.warning(
+                "ForexTrendRunner: %s degraded — yfinance fallback (got %d bars). "
+                "Skipping entry until MT5 catches up.",
+                symbol, len(bars),
+            )
+            return
+
+        if log_bars:
+            latest = bars.iloc[-1]
+            logger.info(
+                "ForexTrendRunner: %s latest close=%.5f high=%.5f low=%.5f (%s)",
+                symbol, latest["close"], latest["high"], latest["low"],
+                latest.get("timestamp", "?"),
+            )
+
+        signals = golden_cross_signals(bars, fast_window, slow_window)
+        current_signal = int(signals.iloc[-1]) if not pd.isna(signals.iloc[-1]) else 0
+
+        atr_series = _atr_pct(bars["close"], bars["high"], bars["low"], window=14)
+        current_atr_pct = float(atr_series.iloc[-1]) if not pd.isna(atr_series.iloc[-1]) else 0.0
+        current_price = float(bars["close"].iloc[-1])
+        atr_price = current_atr_pct * current_price
+
+        if position_snapshot is None:
+            if current_signal == 1:
+                self._enter_long(symbol, current_price, atr_price, atr_stop_mult)
+        else:
+            if current_signal == 0:
+                logger.info(
+                    "ForexTrendRunner: %s death cross — closing "
+                    "(entry=%.5f current=%.5f)",
+                    symbol, position_snapshot["entry_price"], current_price,
+                )
+                self._close_position(symbol, current_price, reason="death_cross")
+
+    def _enter_long(
+        self, symbol: str, price: float, atr_price: float, atr_stop_mult: float
+    ) -> None:
+        try:
+            account = self._broker.get_account()
+            equity = float(account.equity)
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: equity fetch failed for sizing %s: %s", symbol, exc
+            )
+            return
+
+        params = self._pair_params[symbol]
+        size_pct = float(params.get("position_size_pct", 0.05))
+
+        # Combined exposure across all bots.
+        combined_cap = float(
+            self._config.get("risk", {}).get("combined_exposure_cap_pct", 0.50)
+        )
+        try:
+            from src.risk.combined_exposure import check_combined_exposure
+            allowed, combined_pct = check_combined_exposure(
+                db=self._state._db,
+                equity=equity,
+                this_provider=self._state._provider,
+                this_size_pct=size_pct,
+                cap_pct=combined_cap,
+            )
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: combined exposure check failed: %s — allowing entry",
+                exc,
+            )
+            allowed = True
+            combined_pct = size_pct
+
+        if not allowed:
+            logger.warning(
+                "ForexTrendRunner: combined exposure %.2f%% would exceed cap %.2f%% "
+                "— skipping %s entry",
+                combined_pct * 100, combined_cap * 100, symbol,
+            )
+            return
+
+        lots = self._broker.quantize_size(
+            size_frac=size_pct, equity=equity, price=price,
+        )
+        if lots == 0.0:
+            logger.warning(
+                "ForexTrendRunner: %s size below min lot — skipping entry "
+                "(equity=%.2f price=%.5f size_pct=%.0f%%)",
+                symbol, equity, price, size_pct * 100,
+            )
+            return
+
+        sl_price = price - atr_stop_mult * atr_price
+        if sl_price <= 0:
+            sl_price = None
+
+        logger.info(
+            "ForexTrendRunner: %s golden cross — entering LONG lots=%.4f "
+            "price=%.5f sl=%.5f atr_price=%.5f",
+            symbol, lots, price, sl_price or 0.0, atr_price,
+        )
+
+        try:
+            order = self._broker.submit_order(
+                side="buy", qty=lots, symbol=symbol,
+                order_type="market", sl=sl_price, tp=None,
+            )
+        except Exception as exc:
+            logger.error("ForexTrendRunner: %s entry order failed: %s", symbol, exc)
+            self._notifier.send_error(str(exc), context=f"forex_entry_{symbol}")
+            return
+
+        fill_price = order.filled_avg_price if order.filled_avg_price else price
+        with self._position_lock:
+            self._positions[symbol] = {
+                "entry_price": fill_price,
+                "entry_atr_price": atr_price,
+                "atr_stop_mult": atr_stop_mult,
+                "lots": lots,
+                "broker_ref": order.id,
+                "entry_time": datetime.now(timezone.utc),
+                "sl_price": sl_price,
+            }
+        self._persist_position(symbol)
+
+        self._notifier.send_trade({
+            "bot": "FOREX",
+            "symbol": symbol,
+            "side": "long",
+            "entry_price": fill_price,
+            "size": lots,
+            "reason": "golden_cross",
+        })
+        logger.info(
+            "ForexTrendRunner: %s entered LONG at %.5f (lots=%.4f broker_ref=%s)",
+            symbol, fill_price, lots, order.id,
+        )
+
+    def _close_position(self, symbol: str, price: float, reason: str) -> None:
+        with self._position_lock:
+            pos = self._positions.get(symbol)
+            if pos is None:
+                return
+            lots = pos["lots"]
+            entry_price = pos["entry_price"]
+
+        size_pct = float(self._pair_params[symbol].get("position_size_pct", 0.05))
+
+        logger.info(
+            "ForexTrendRunner: %s closing LONG reason=%s lots=%.4f entry=%.5f current=%.5f",
+            symbol, reason, lots, entry_price, price,
+        )
+
+        try:
+            order = self._broker.submit_order(
+                side="sell", qty=lots, symbol=symbol, order_type="market",
+            )
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: %s close order failed (reason=%s): %s",
+                symbol, reason, exc,
+            )
+            self._notifier.send_error(
+                str(exc), context=f"forex_close_{symbol}_{reason}",
+            )
+            return
+
+        fill_price = order.filled_avg_price if order.filled_avg_price else price
+        pnl = (fill_price - entry_price) / entry_price * size_pct
+
+        self._notifier.send_trade({
+            "bot": "FOREX",
+            "symbol": symbol,
+            "side": "long",
+            "entry_price": entry_price,
+            "exit_price": fill_price,
+            "size": lots,
+            "pnl": pnl,
+            "exit_reason": reason,
+        })
+        logger.info(
+            "ForexTrendRunner: %s closed LONG at %.5f (pnl=%.2f%% reason=%s)",
+            symbol, fill_price, pnl * 100, reason,
+        )
+
+        with self._position_lock:
+            self._positions[symbol] = None
+        self._persist_position(symbol)
+
+    def _check_atr_stop(self, symbol: str, current_price: float) -> None:
+        pos = self._positions.get(symbol)
+        if pos is None:
+            return
+
+        sl_price = pos.get("sl_price")
+        if sl_price is None:
+            atr_price = pos["entry_atr_price"]
+            atr_mult = pos.get(
+                "atr_stop_mult",
+                float(self._pair_params[symbol].get("atr_stop_mult", 4.0)),
+            )
+            sl_price = pos["entry_price"] - atr_mult * atr_price
+
+        if current_price <= sl_price:
+            logger.info(
+                "ForexTrendRunner: %s ATR stop fired — current=%.5f stop=%.5f",
+                symbol, current_price, sl_price,
+            )
+            self._close_position(symbol, current_price, reason="atr_stop")
+
+    # ------------------------------------------------------------------
+    # FTMO compliance
+    # ------------------------------------------------------------------
+
+    def _enforce_ftmo(self) -> bool:
+        if self._ftmo is None:
+            return True
+
+        try:
+            equity = float(self._broker.get_account().equity)
+        except Exception as exc:
+            logger.error("ForexTrendRunner: equity fetch failed in FTMO check: %s", exc)
+            return True
+
+        if not self._ftmo.check_overall_limit(equity):
+            logger.error(
+                "ForexTrendRunner: FTMO overall loss limit hit (equity=%.2f)", equity
+            )
+            self._notifier.send_error(
+                f"FTMO overall loss limit hit (forex bot) — equity={equity:.2f}. "
+                "Bot halted. Operator must clear halt to resume.",
+                context="forex_ftmo_overall",
+            )
+            self._close_all_open("ftmo_overall_limit")
+            self._set_halted()
+            return False
+
+        if not self._ftmo.check_daily_limit(equity):
+            logger.error(
+                "ForexTrendRunner: FTMO daily loss limit hit (equity=%.2f)", equity
+            )
+            self._notifier.send_error(
+                f"FTMO daily loss limit hit (forex bot) — equity={equity:.2f}. "
+                "Bot halted. Operator must clear halt to resume.",
+                context="forex_ftmo_daily",
+            )
+            self._close_all_open("ftmo_daily_limit")
+            self._set_halted()
+            return False
+
+        return True
+
+    def _close_all_open(self, reason: str) -> None:
+        """Close every open pair (used on FTMO trip and kill_switch)."""
+        for sym in self._symbols:
+            with self._position_lock:
+                pos = self._positions.get(sym)
+            if pos is None:
+                continue
+            price = self._get_current_price(sym) or pos.get("entry_price", 0.0)
+            self._close_position(sym, price, reason=reason)
+
+    def _set_halted(self) -> None:
+        self._halted = True
+        try:
+            self._state.set_state(_HALTED_KEY, "1")
+        except Exception as exc:
+            logger.error("ForexTrendRunner: could not persist halt flag: %s", exc)
+
+    def _ftmo_daily_baseline_reset(self) -> None:
+        if self._ftmo is None or self._ftmo_store is None:
+            return
+        try:
+            equity = self._broker.get_account().equity
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: FTMO baseline reset: get_account failed: %s", exc
+            )
+            return
+        self._ftmo_store.save_prev_day_close(equity)
+        self._ftmo.update_daily_baseline(equity)
+        logger.info("ForexTrendRunner: FTMO daily baseline reset: equity=%.2f", equity)
+
+    # ------------------------------------------------------------------
+    # Bar / price fetching (per symbol)
+    # ------------------------------------------------------------------
+
+    def _fetch_daily_bars_with_source(
+        self, symbol: str
+    ) -> tuple[pd.DataFrame | None, bool]:
+        lookback_days = 400
+        start = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+
+        bars: pd.DataFrame | None = None
+        mt5_fetch_error: str | None = None
+        try:
+            bars = self._broker.get_bars(
+                symbol=symbol, timeframe=self._timeframe, start=start,
+            )
+        except Exception as exc:
+            mt5_fetch_error = str(exc)
+            logger.warning(
+                "ForexTrendRunner: %s MT5 fetch raised: %s — trying yfinance",
+                symbol, exc,
+            )
+
+        if bars is not None and len(bars) >= _MIN_BARS_FOR_SIGNAL:
+            return bars, False
+
+        if mt5_fetch_error is None:
+            logger.info(
+                "ForexTrendRunner: %s MT5 returned %d bars (need %d) — falling back to yfinance",
+                symbol, len(bars) if bars is not None else 0, _MIN_BARS_FOR_SIGNAL,
+            )
+
+        try:
+            import yfinance as yf
+            yf_sym = _to_yfinance_symbol(symbol)
+            yf_bars = yf.Ticker(yf_sym).history(
+                period="2y", interval="1d", auto_adjust=False,
+            )
+            if yf_bars is None or len(yf_bars) == 0:
+                logger.error(
+                    "ForexTrendRunner: %s yfinance returned empty (%s)", symbol, yf_sym
+                )
+                return bars, False
+            yf_bars = yf_bars.reset_index()
+            yf_bars.columns = [str(c).lower() for c in yf_bars.columns]
+            if "date" in yf_bars.columns:
+                yf_bars = yf_bars.rename(columns={"date": "timestamp"})
+            elif "datetime" in yf_bars.columns:
+                yf_bars = yf_bars.rename(columns={"datetime": "timestamp"})
+            for col in ("open", "high", "low", "close"):
+                if col not in yf_bars.columns:
+                    logger.error(
+                        "ForexTrendRunner: %s yfinance missing column %s", symbol, col
+                    )
+                    return bars, False
+            logger.info(
+                "ForexTrendRunner: %s yfinance returned %d bars (%s)",
+                symbol, len(yf_bars), yf_sym,
+            )
+            return yf_bars, True
+        except Exception as exc:
+            logger.error("ForexTrendRunner: %s yfinance fallback failed: %s", symbol, exc)
+            return bars, False
+
+    def _get_current_price(self, symbol: str) -> float | None:
+        try:
+            pos = self._broker.get_position(symbol)
+            if pos is not None and pos.current_price:
+                return float(pos.current_price)
+        except Exception:
+            pass
+
+        try:
+            start = datetime.now(timezone.utc) - timedelta(hours=2)
+            bars = self._broker.get_bars(symbol=symbol, timeframe="H1", start=start)
+            if bars is not None and len(bars) > 0:
+                return float(bars["close"].iloc[-1])
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: %s could not fetch current price: %s", symbol, exc
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # State persistence
+    # ------------------------------------------------------------------
+
+    def _persist_position(self, symbol: str) -> None:
+        key = f"{_POSITION_KEY_PREFIX}{symbol}"
+        pos = self._positions.get(symbol)
+        if pos is None:
+            self._state.set_state(key, "")
+            return
+        data = dict(pos)
+        entry_time = data.get("entry_time")
+        if isinstance(entry_time, datetime):
+            data["entry_time"] = entry_time.isoformat()
+        self._state.set_state(key, json.dumps(data))
+
+    def _restore_state(self) -> None:
+        if self._state.get_state(_HALTED_KEY) == "1":
+            self._halted = True
+            logger.warning(
+                "ForexTrendRunner: FTMO halt flag detected — bot is halted. "
+                "Operator must clear '%s' to resume.", _HALTED_KEY,
+            )
+
+        for sym in self._symbols:
+            raw = self._state.get_state(f"{_POSITION_KEY_PREFIX}{sym}")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+                if "entry_time" in data and data["entry_time"]:
+                    data["entry_time"] = datetime.fromisoformat(data["entry_time"])
+                self._positions[sym] = data
+                logger.info(
+                    "ForexTrendRunner: restored %s position entry=%.5f lots=%.4f",
+                    sym, data.get("entry_price", 0.0), data.get("lots", 0.0),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "ForexTrendRunner: could not restore %s position: %s", sym, exc
+                )
+                self._positions[sym] = None
+
+    # ------------------------------------------------------------------
+    # Control bus polling
+    # ------------------------------------------------------------------
+
+    def _poll_control(self) -> None:
+        if self._control_bus is None:
+            return
+        try:
+            pending = self._control_bus.claim_pending()
+        except Exception:
+            logger.exception("ForexTrendRunner: control_bus.claim_pending failed")
+            return
+        for cmd in pending:
+            self._handle_control_command(cmd)
+
+    def _handle_control_command(self, cmd) -> None:
+        handlers = {
+            "kill_switch": self._cmd_kill_switch,
+            "close_position": self._cmd_close_position,
+            "shutdown": self._cmd_shutdown,
+        }
+        handler = handlers.get(cmd.command)
+        if handler is None:
+            self._control_bus.mark_failed(cmd.id, f"unknown command: {cmd.command}")
+            return
+        try:
+            result = handler(cmd)
+            self._control_bus.mark_completed(cmd.id, result)
+            logger.info(
+                "ForexTrendRunner: control command %s (#%d): %s",
+                cmd.command, cmd.id, result,
+            )
+        except Exception as exc:
+            logger.exception("ForexTrendRunner: control command %s failed", cmd.command)
+            self._control_bus.mark_failed(cmd.id, str(exc))
+
+    def _cmd_kill_switch(self, cmd) -> str:
+        self._set_halted()
+        open_count = sum(1 for p in self._positions.values() if p is not None)
+        if open_count > 0:
+            self._close_all_open("kill_switch")
+            return f"halted and {open_count} position(s) closed"
+        return "halted (no open positions)"
+
+    def _cmd_close_position(self, cmd) -> str:
+        open_count = sum(1 for p in self._positions.values() if p is not None)
+        if open_count == 0:
+            return "no open positions"
+        self._close_all_open("control_close")
+        return f"{open_count} position(s) closed"
+
+    def _cmd_shutdown(self, cmd) -> str:
+        logger.info("ForexTrendRunner: shutdown command received — stopping scheduler")
+        if self._scheduler is not None:
+            self._scheduler.shutdown(wait=False)
+        return "shutdown initiated"
+
+
+# ---------------------------------------------------------------------------
+# Startup reconciliation — module-level for testability
+# ---------------------------------------------------------------------------
+
+def reconcile_forex_startup(
+    runner: ForexTrendRunner,
+    *,
+    price_tolerance_bps: float = 25.0,
+    qty_tolerance: float = 0.01,
+) -> dict[str, tuple[str, str]]:
+    """Compare each pair's restored DB position against the live broker position.
+
+    Returns a dict ``{symbol: (status, message)}`` with one entry per configured
+    symbol. Status values mirror reconcile_btc_startup: "ok" / "clear_db" / "halt".
+    The caller (forex_main) iterates and reacts: log+continue for ok, clear DB
+    for clear_db, alert+sys.exit for halt.
+    """
+    results: dict[str, tuple[str, str]] = {}
+    for sym in runner._symbols:
+        try:
+            broker_pos = runner._broker.get_position(sym)
+        except Exception as exc:
+            results[sym] = (
+                "halt",
+                f"reconcile_forex_startup({sym}): broker.get_position failed: {exc}",
+            )
+            continue
+
+        saved_pos = runner._positions.get(sym)
+
+        if saved_pos is None and broker_pos is None:
+            results[sym] = ("ok", "")
+            continue
+
+        if saved_pos is None and broker_pos is not None:
+            results[sym] = (
+                "halt",
+                (
+                    f"Broker holds {broker_pos.side} {broker_pos.qty} lots {sym} @ "
+                    f"{broker_pos.avg_entry_price} but DB has no position. "
+                    "Halting startup. Close in MT5 GUI or update DB manually, then restart."
+                ),
+            )
+            continue
+
+        if saved_pos is not None and broker_pos is None:
+            results[sym] = (
+                "clear_db",
+                f"DB has {sym} position but broker reports flat — clearing DB position",
+            )
+            continue
+
+        saved_price = float(saved_pos.get("entry_price", 0.0))
+        broker_price = float(broker_pos.avg_entry_price or 0.0)
+        if broker_price > 0 and saved_price > 0:
+            bps = abs(broker_price - saved_price) / saved_price * 10_000
+            if bps > price_tolerance_bps:
+                results[sym] = (
+                    "halt",
+                    (
+                        f"{sym} entry price mismatch: broker={broker_price:.5f} "
+                        f"DB={saved_price:.5f} ({bps:.1f} bps > {price_tolerance_bps} bps). "
+                        "Halting startup — reconcile manually."
+                    ),
+                )
+                continue
+
+        saved_lots = float(saved_pos.get("lots", 0.0))
+        broker_lots = float(broker_pos.qty or 0.0)
+        if abs(broker_lots - saved_lots) > qty_tolerance:
+            results[sym] = (
+                "halt",
+                (
+                    f"{sym} lots mismatch: broker={broker_lots:.4f} "
+                    f"DB={saved_lots:.4f} (delta {abs(broker_lots - saved_lots):.4f} "
+                    f"> {qty_tolerance}). Halting startup — reconcile manually."
+                ),
+            )
+            continue
+
+        results[sym] = ("ok", "")
+
+    return results

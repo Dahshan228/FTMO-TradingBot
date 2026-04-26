@@ -125,6 +125,30 @@ def main():
                       0 < btc_cfg.get("position_size_pct", 0) <= 0.30,
                       str(btc_cfg.get("position_size_pct", "MISSING")))
 
+            forex_cfg = cfg["broker"].get("forex", {})
+            check("broker.forex section present", bool(forex_cfg),
+                  warning=True if not forex_cfg else False)
+            if forex_cfg:
+                pairs = forex_cfg.get("pairs", [])
+                check("broker.forex.pairs non-empty", len(pairs) > 0,
+                      f"got {len(pairs)} pair(s)")
+                if pairs:
+                    total_size = sum(
+                        float(p.get("position_size_pct", 0)) for p in pairs
+                    )
+                    check(
+                        "broker.forex total size_pct in (0, 0.30]",
+                        0 < total_size <= 0.30,
+                        f"sum={total_size:.2f} ({len(pairs)} pair(s))",
+                    )
+                    for p in pairs:
+                        sym = p.get("symbol", "MISSING")
+                        check(
+                            f"forex pair {sym} fast<slow",
+                            p.get("fast_ma_window", 0) < p.get("slow_ma_window", 0),
+                            f"fast={p.get('fast_ma_window')} slow={p.get('slow_ma_window')}",
+                        )
+
         kelly = cfg["execution"]["kelly_fraction"]
         max_pos = cfg["execution"]["max_position_pct"]
         check("execution.kelly_fraction is positive",
@@ -196,10 +220,28 @@ def main():
     except Exception as e:
         check("BTCTrendRunner importable", False, str(e)[:80])
 
+    try:
+        from src.broker.forex_main import main as forex_main  # noqa: F401
+        check("src.broker.forex_main importable", True)
+    except Exception as e:
+        check("src.broker.forex_main importable", False, str(e)[:80])
+
+    try:
+        from src.strategies.forex_runner import ForexTrendRunner  # noqa: F401
+        check("ForexTrendRunner importable", True)
+    except Exception as e:
+        check("ForexTrendRunner importable", False, str(e)[:80])
+
     check(
         "scripts/run_forever_btc.py exists",
         Path("scripts/run_forever_btc.py").exists(),
         "BTC supervisor not found — BTC bot has no auto-restart",
+    )
+
+    check(
+        "scripts/run_forever_forex.py exists",
+        Path("scripts/run_forever_forex.py").exists(),
+        "Forex supervisor not found — Forex bot has no auto-restart",
     )
 
     if settings_path.exists():
@@ -244,7 +286,7 @@ def main():
                       ai.server is not None,
                       f"server={ai.server}, login={ai.login}")
 
-                # Symbol check for both bots
+                # Symbol check for all three bots
                 if settings_path.exists():
                     import yaml
                     cfg = yaml.safe_load(settings_path.read_text())
@@ -257,6 +299,17 @@ def main():
                                 check(f"symbol {sym} ({label}) tradeable",
                                       info is not None and info.trade_mode > 0,
                                       f"trade_mode={info.trade_mode if info else 'NOT FOUND'}")
+                        # Forex pairs.
+                        for p in cfg["broker"].get("forex", {}).get("pairs", []):
+                            sym = p.get("symbol")
+                            if sym:
+                                info = mt5.symbol_info(sym)
+                                check(
+                                    f"symbol {sym} (forex bot) tradeable",
+                                    info is not None and info.trade_mode > 0,
+                                    f"trade_mode={info.trade_mode if info else 'NOT FOUND'}",
+                                    warning=True,
+                                )
             mt5.shutdown()
         else:
             check("mt5.initialize succeeds", False,
@@ -294,9 +347,10 @@ def main():
             print(f"  - {w}")
 
     print(f"\n{GREEN}GO{RESET} — pre-flight clean. Launch sequence:\n")
-    print("  Terminal 1: python -m src.broker.main")
-    print("  Terminal 2: python -m src.broker.btc_main")
-    print("  Terminal 3: streamlit run src/broker/dashboard.py")
+    print("  Terminal 1: python -m scripts.run_forever       # equity bot")
+    print("  Terminal 2: python -m scripts.run_forever_btc   # BTC bot")
+    print("  Terminal 3: python -m scripts.run_forever_forex # Forex bot")
+    print("  Terminal 4: streamlit run src/broker/dashboard.py")
     sys.exit(0)
 
 

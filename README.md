@@ -28,10 +28,11 @@ python -m src.data.backfill --primary GSPC
 python -m src.model.run_training --primary GSPC --tune --save-dir models_gspc_full_kelly
 python -m src.model.compute_baseline --primary GSPC --model models_gspc_full_kelly/production.lgb --out config/signal_baseline.json
 
-# Launch (3 terminals)
-python -m src.broker.main             # Terminal 1: equity bot
-python -m src.broker.btc_main         # Terminal 2: BTC bot
-streamlit run src/broker/dashboard.py # Terminal 3: dashboard
+# Launch (4 terminals — supervisors auto-restart on crash)
+python -m scripts.run_forever         # Terminal 1: equity bot
+python -m scripts.run_forever_btc     # Terminal 2: BTC bot
+python -m scripts.run_forever_forex   # Terminal 3: Forex bot
+streamlit run src/broker/dashboard.py # Terminal 4: dashboard
 ```
 
 ---
@@ -40,42 +41,44 @@ streamlit run src/broker/dashboard.py # Terminal 3: dashboard
 
 ```
                         FTMO MT5 Account ($100K Demo)
-                             ↑           ↑
-                             |           |
-              ┌──────────────┘           └──────────────┐
-              |                                         |
-    ┌─────────┴─────────┐                  ┌────────────┴───────────┐
-    |   EQUITY BOT      |                  |     BTC BOT            |
-    |   src.broker.main |                  |  src.broker.btc_main   |
-    ├───────────────────┤                  ├────────────────────────┤
-    | LightGBM ^GSPC    |                  | Rule-based 50/200 cross|
-    | Full Kelly 26%    |                  | Long-only, 10% size    |
-    | NYSE cash hours   |                  | 24/7 daily check       |
-    | News-gated        |                  | ATR 3x stop            |
-    | provider="mt5"    |                  | provider="mt5_btc"     |
-    └─────────┬─────────┘                  └────────────┬───────────┘
-              |                                         |
-              └──────────────┬──────────────────────────┘
-                             |
-                  ┌──────────┴───────────┐
-                  | SHARED INFRASTRUCTURE|
-                  ├──────────────────────┤
-                  | MT5Adapter           |
-                  | FTMO Compliance      |
-                  | SQLite (provider-    |
-                  |   scoped state)      |
-                  | Discord webhook      |
-                  | Streamlit dashboard  |
-                  └──────────────────────┘
+                             ↑           ↑           ↑
+                             |           |           |
+              ┌──────────────┘     ┌─────┘           └──────────┐
+              |                    |                            |
+    ┌─────────┴─────────┐  ┌───────┴────────────┐  ┌────────────┴───────────┐
+    |   EQUITY BOT      |  |     BTC BOT        |  |    FOREX BOT           |
+    |   src.broker.main |  | src.broker.btc_main|  | src.broker.forex_main  |
+    ├───────────────────┤  ├────────────────────┤  ├────────────────────────┤
+    | LightGBM ^GSPC    |  | Rule-based 30/150  |  | Multi-pair 20-50/100-  |
+    | Full Kelly 30%    |  | Long-only, 12%     |  |   200 trend, long-only |
+    | NYSE cash hours   |  | 24/7 daily check   |  | 5% per pair, 24/5 dly  |
+    | News-gated        |  | ATR 4x stop        |  | ATR 3-5x per-pair stop |
+    | provider="mt5"    |  | provider="mt5_btc" |  | provider="mt5_forex"   |
+    └─────────┬─────────┘  └─────────┬──────────┘  └────────────┬───────────┘
+              |                      |                          |
+              └──────────────────────┼──────────────────────────┘
+                                     |
+                          ┌──────────┴───────────┐
+                          | SHARED INFRASTRUCTURE|
+                          ├──────────────────────┤
+                          | MT5Adapter           |
+                          | FTMO Compliance      |
+                          | SQLite (provider-    |
+                          |   scoped state)      |
+                          | Combined exposure    |
+                          |   cap (60%)          |
+                          | Discord webhook      |
+                          | Streamlit dashboard  |
+                          └──────────────────────┘
 ```
 
-Both bots:
+All three bots:
 - Connect to the same MT5 terminal
 - See the same FTMO account-level equity (combined P&L)
-- Maintain independent state (`provider="mt5"` vs `provider="mt5_btc"` in SQLite)
+- Maintain independent state (`provider="mt5"` / `"mt5_btc"` / `"mt5_forex"` in SQLite)
 - Independently enforce FTMO 5% daily / 10% overall loss limits
 - Send notifications to the same Discord webhook (clear bot tags)
-- Combined max exposure: ~36% of equity (26% equity + 10% BTC) — well under FTMO 1:5 leverage cap
+- Combined max exposure: ~57% of equity (30% equity + 12% BTC + 15% forex) — under the 60% cap and well below FTMO 1:5 leverage
 
 ---
 

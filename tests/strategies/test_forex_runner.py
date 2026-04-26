@@ -1,0 +1,966 @@
+from __future__ import annotations
+
+"""Tests for ForexTrendRunner.
+
+Mirrors tests/strategies/test_btc_runner.py but parametric over the multi-pair
+config.  Uses a small MultiSymbolMockAdapter helper so the broker can hold
+distinct positions for EURUSD and GBPJPY at the same time (the shipped
+MockMT5Adapter is single-symbol).
+"""
+
+import json
+import uuid
+from datetime import datetime, timezone
+from unittest.mock import MagicMock
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.broker.adapter import (
+    AccountInfo,
+    BrokerAdapter,
+    BrokerPosition,
+    Order,
+)
+
+
+# ---------------------------------------------------------------------------
+# Multi-symbol mock broker
+# ---------------------------------------------------------------------------
+
+
+class MultiSymbolMockAdapter(BrokerAdapter):
+    """Per-symbol position tracker so multi-pair forex tests work."""
+
+    def __init__(
+        self,
+        symbols: list[str],
+        initial_equity: float = 100_000.0,
+        prices: dict[str, float] | None = None,
+        volume_min: float = 0.01,
+        volume_step: float = 0.01,
+        contract_size_per_lot: float = 100_000.0,
+    ) -> None:
+        self._symbols = symbols
+        self._equity = initial_equity
+        self._prices = dict(prices) if prices else {s: 1.0 for s in symbols}
+        self._positions: dict[str, BrokerPosition | None] = {s: None for s in symbols}
+        self._sl: dict[str, float | None] = {s: None for s in symbols}
+        self._volume_min = volume_min
+        self._volume_step = volume_step
+        self._contract_size = contract_size_per_lot
+        self._connected = True
+        self._orders: list[Order] = []
+
+    def set_price(self, symbol: str, price: float) -> None:
+        self._prices[symbol] = price
+
+    def simulate_disconnect(self) -> None:
+        self._connected = False
+
+    # ---- BrokerAdapter contract ----
+
+    def submit_order(self, side, qty, symbol, order_type="market",
+                     time_in_force="day", sl=None, tp=None) -> Order:
+        ticket = uuid.uuid4().hex[:12]
+        price = self._prices.get(symbol, 1.0)
+        if side == "buy":
+            self._positions[symbol] = BrokerPosition(
+                symbol=symbol, qty=float(qty), side="long",
+                avg_entry_price=price, unrealized_pnl=0.0,
+                current_price=price,
+            )
+            self._sl[symbol] = sl
+        elif side == "sell":
+            if self._positions.get(symbol) is not None:
+                self._positions[symbol] = None
+                self._sl[symbol] = None
+            else:
+                self._positions[symbol] = BrokerPosition(
+                    symbol=symbol, qty=float(qty), side="short",
+                    avg_entry_price=price, unrealized_pnl=0.0,
+                    current_price=price,
+                )
+        order = Order(
+            id=ticket, symbol=symbol, side=side,
+            qty=float(qty), filled_qty=float(qty),
+            status="filled", filled_avg_price=price,
+        )
+        self._orders.append(order)
+        return order
+
+    def cancel_order(self, order_id: str) -> None:
+        pass
+
+    def get_order(self, order_id: str) -> Order:
+        for o in self._orders:
+            if o.id == order_id:
+                return o
+        raise RuntimeError(f"Order {order_id} not found")
+
+    def get_position(self, symbol: str) -> BrokerPosition | None:
+        return self._positions.get(symbol)
+
+    def list_positions(self) -> list[BrokerPosition]:
+        return [p for p in self._positions.values() if p is not None]
+
+    def get_account(self) -> AccountInfo:
+        return AccountInfo(
+            cash=self._equity, equity=self._equity,
+            buying_power=self._equity * 4,
+        )
+
+    def get_bars(self, symbol, timeframe, start=None, limit=None):
+        return None  # tests stub _fetch_daily_bars_with_source instead
+
+    def get_clock(self):
+        return SimpleClock()
+
+    def is_market_open(self) -> bool:
+        return True
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def quantize_size(self, size_frac: float, equity: float, price: float) -> float:
+        notional = size_frac * equity
+        units = notional / price
+        lots = units / self._contract_size
+        # Round down to nearest step.
+        steps = int(lots / self._volume_step)
+        lots_q = steps * self._volume_step
+        if lots_q < self._volume_min:
+            return 0.0
+        return lots_q
+
+
+class SimpleClock:
+    is_open = True
+    next_open = datetime.now(timezone.utc)
+    next_close = datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_config(db_path: str, pairs: list[dict] | None = None) -> dict:
+    if pairs is None:
+        pairs = [
+            {"symbol": "EURUSD.sim", "fast_ma_window": 30, "slow_ma_window": 150,
+             "position_size_pct": 0.05, "atr_stop_mult": 4.0},
+            {"symbol": "GBPJPY.sim", "fast_ma_window": 50, "slow_ma_window": 200,
+             "position_size_pct": 0.05, "atr_stop_mult": 3.0},
+        ]
+    return {
+        "broker": {
+            "provider": "mt5",
+            "mt5": {
+                "symbol": "US500.sim",
+                "timeframe": "M15",
+                "challenge_initial_balance": 100_000,
+                "profit_target_pct": 0.10,
+            },
+            "forex": {
+                "pairs": pairs,
+                "timeframe": "D1",
+                "monitoring_interval_min": 5,
+                "signal_check_hour_utc": 0,
+                "signal_check_minute_utc": 20,
+                "inner_kill_pct": 0.04,
+            },
+        },
+        "data": {"db_path": db_path},
+        "risk": {
+            "daily_loss_limit_pct": 0.03,
+            "kill_switch_pct": 0.06,
+            "combined_exposure_cap_pct": 0.60,
+        },
+    }
+
+
+def _make_daily_bars(n: int = 250, trend: str = "up", base: float = 1.10) -> pd.DataFrame:
+    """Synthetic forex daily bars. trend='up' produces a golden cross."""
+    np.random.seed(42)
+    if trend == "up":
+        # Steady rise so 50d MA > 200d MA after warm-up.
+        close = base + np.arange(n) * 0.0005 + np.random.randn(n) * 0.002
+    elif trend == "flat":
+        close = base - np.arange(n) * 0.0001 + np.random.randn(n) * 0.002
+    else:
+        raise ValueError(f"Unknown trend: {trend}")
+    high = close + np.random.rand(n) * 0.003
+    low = close - np.random.rand(n) * 0.003
+    return pd.DataFrame({
+        "timestamp": pd.date_range("2022-01-01", periods=n, freq="D"),
+        "open": close - np.random.rand(n) * 0.001,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": np.zeros(n, dtype=int),
+    })
+
+
+@pytest.fixture
+def tmp_db_path(tmp_path):
+    return str(tmp_path / "test.db")
+
+
+@pytest.fixture
+def mock_notifier():
+    return MagicMock()
+
+
+@pytest.fixture
+def mock_ftmo():
+    ftmo = MagicMock()
+    ftmo.check_daily_limit.return_value = True
+    ftmo.check_overall_limit.return_value = True
+    return ftmo
+
+
+def _make_runner(
+    db_path: str,
+    broker=None,
+    notifier=None,
+    ftmo=None,
+    pairs=None,
+):
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    config = _make_config(db_path, pairs=pairs)
+    symbols = [p["symbol"] for p in config["broker"]["forex"]["pairs"]]
+    if broker is None:
+        broker = MultiSymbolMockAdapter(
+            symbols=symbols,
+            initial_equity=100_000.0,
+            prices={s: 1.10 for s in symbols},
+        )
+    if notifier is None:
+        notifier = MagicMock()
+
+    db = Database(db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+
+    runner = ForexTrendRunner(
+        config=config,
+        broker=broker,
+        state_manager=state,
+        notifier=notifier,
+        ftmo_compliance=ftmo,
+    )
+    return runner
+
+
+# ---------------------------------------------------------------------------
+# Construction
+# ---------------------------------------------------------------------------
+
+
+def test_runner_construction(tmp_db_path):
+    runner = _make_runner(tmp_db_path)
+    assert runner._symbols == ["EURUSD.sim", "GBPJPY.sim"]
+    assert runner._positions == {"EURUSD.sim": None, "GBPJPY.sim": None}
+    assert runner._pair_params["EURUSD.sim"]["fast_ma_window"] == 30
+    assert runner._pair_params["GBPJPY.sim"]["slow_ma_window"] == 200
+
+
+def test_runner_construction_empty_pairs_raises(tmp_db_path):
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+    config = _make_config(tmp_db_path, pairs=[])
+
+    with pytest.raises(ValueError, match="at least one pair"):
+        ForexTrendRunner(
+            config=config,
+            broker=MagicMock(),
+            state_manager=state,
+            notifier=MagicMock(),
+        )
+
+
+def test_yfinance_symbol_mapping():
+    from src.strategies.forex_runner import _to_yfinance_symbol
+    assert _to_yfinance_symbol("EURUSD.sim") == "EURUSD=X"
+    assert _to_yfinance_symbol("GBPJPY.sim") == "GBPJPY=X"
+    assert _to_yfinance_symbol("USDJPY") == "USDJPY=X"  # funded variant (no .sim)
+
+
+# ---------------------------------------------------------------------------
+# Per-pair signal detection
+# ---------------------------------------------------------------------------
+
+
+def test_check_signal_enters_eurusd_on_golden_cross(tmp_db_path):
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars["close"].iloc[-1]),
+                "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    # Stub yfinance fallback so we don't hit the network.
+    runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+
+    runner._check_signal("EURUSD.sim")
+    assert runner._positions["EURUSD.sim"] is not None
+    assert runner._positions["EURUSD.sim"]["lots"] > 0
+    # GBPJPY untouched.
+    assert runner._positions["GBPJPY.sim"] is None
+
+
+def test_check_signal_stays_flat_on_no_cross(tmp_db_path):
+    bars = _make_daily_bars(n=250, trend="flat")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars["close"].iloc[-1]),
+                "GBPJPY.sim": 180.0},
+    )
+    runner = _make_runner(tmp_db_path, broker=broker)
+    runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+
+    runner._check_signal("EURUSD.sim")
+    assert runner._positions["EURUSD.sim"] is None
+
+
+def test_check_signal_exits_on_death_cross(tmp_db_path):
+    bars_down = _make_daily_bars(n=250, trend="flat")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars_down["close"].iloc[-1]),
+                "GBPJPY.sim": 180.0},
+    )
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    # Pretend we already have an open EURUSD position.
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    runner._fetch_daily_bars_with_source = lambda sym: (bars_down, False)
+    runner._check_signal("EURUSD.sim")
+    assert runner._positions["EURUSD.sim"] is None
+
+
+def test_independent_positions_per_pair(tmp_db_path):
+    """Closing EURUSD must not touch GBPJPY position."""
+    bars_eur_down = _make_daily_bars(n=250, trend="flat")
+    bars_gbp_up = _make_daily_bars(n=250, trend="up", base=180.0)
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars_eur_down["close"].iloc[-1]),
+                "GBPJPY.sim": float(bars_gbp_up["close"].iloc[-1])},
+    )
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    # Both pairs have open positions.
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._positions["GBPJPY.sim"] = {
+        "entry_price": 180.0, "entry_atr_price": 1.0,
+        "atr_stop_mult": 3.0, "lots": 0.05,
+        "broker_ref": "ref2", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 177.0,
+    }
+
+    # EURUSD will see a death-cross (flat bars), GBPJPY will see golden cross
+    # (uptrend bars). After signal check: EURUSD closes, GBPJPY stays open.
+    def stub_fetch(sym):
+        if sym == "EURUSD.sim":
+            return bars_eur_down, False
+        return bars_gbp_up, False
+
+    runner._fetch_daily_bars_with_source = stub_fetch
+
+    runner._check_all_signals()
+
+    assert runner._positions["EURUSD.sim"] is None
+    assert runner._positions["GBPJPY.sim"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Per-pair ATR stop
+# ---------------------------------------------------------------------------
+
+
+def test_atr_stop_fires_per_pair(tmp_db_path):
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.06, "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._positions["GBPJPY.sim"] = {
+        "entry_price": 180.0, "entry_atr_price": 1.0,
+        "atr_stop_mult": 3.0, "lots": 0.05,
+        "broker_ref": "ref2", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 177.0,
+    }
+
+    runner._check_atr_stop("EURUSD.sim", current_price=1.06)
+    assert runner._positions["EURUSD.sim"] is None
+    # GBPJPY untouched.
+    assert runner._positions["GBPJPY.sim"] is not None
+
+
+def test_atr_stop_does_not_fire_when_above_threshold(tmp_db_path):
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    runner._check_atr_stop("EURUSD.sim", current_price=1.09)  # above 1.08 stop
+    assert runner._positions["EURUSD.sim"] is not None
+
+
+# ---------------------------------------------------------------------------
+# FTMO gate
+# ---------------------------------------------------------------------------
+
+
+def test_ftmo_overall_limit_closes_all_open_positions(tmp_db_path, mock_ftmo):
+    mock_ftmo.check_overall_limit.return_value = False
+    mock_ftmo.check_daily_limit.return_value = True
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        initial_equity=89_000.0,
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    runner = _make_runner(tmp_db_path, broker=broker, ftmo=mock_ftmo)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._positions["GBPJPY.sim"] = {
+        "entry_price": 180.0, "entry_atr_price": 1.0,
+        "atr_stop_mult": 3.0, "lots": 0.05,
+        "broker_ref": "ref2", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 177.0,
+    }
+
+    result = runner._enforce_ftmo()
+    assert result is False
+    assert runner._positions["EURUSD.sim"] is None
+    assert runner._positions["GBPJPY.sim"] is None
+    assert runner._halted is True
+
+
+def test_ftmo_daily_limit_closes_all_and_halts(tmp_db_path, mock_ftmo):
+    mock_ftmo.check_overall_limit.return_value = True
+    mock_ftmo.check_daily_limit.return_value = False
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        initial_equity=94_000.0,
+    )
+    runner = _make_runner(tmp_db_path, broker=broker, ftmo=mock_ftmo)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    result = runner._enforce_ftmo()
+    assert result is False
+    assert runner._positions["EURUSD.sim"] is None
+    assert runner._halted is True
+
+
+def test_ftmo_ok_leaves_positions_open(tmp_db_path, mock_ftmo):
+    runner = _make_runner(tmp_db_path, ftmo=mock_ftmo)
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    assert runner._enforce_ftmo() is True
+    assert runner._positions["EURUSD.sim"] is not None
+
+
+def test_ftmo_none_returns_true(tmp_db_path):
+    runner = _make_runner(tmp_db_path, ftmo=None)
+    assert runner._enforce_ftmo() is True
+
+
+# ---------------------------------------------------------------------------
+# Halt persistence
+# ---------------------------------------------------------------------------
+
+
+def test_halt_persists_across_restart(tmp_db_path, mock_ftmo):
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    mock_ftmo.check_overall_limit.return_value = False
+    mock_ftmo.check_daily_limit.return_value = True
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    config = _make_config(tmp_db_path)
+
+    runner1 = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state,
+        notifier=MagicMock(), ftmo_compliance=mock_ftmo,
+    )
+    runner1._enforce_ftmo()
+    assert runner1._halted is True
+
+    state2 = StateManager(db, provider="mt5_forex")
+    runner2 = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state2,
+        notifier=MagicMock(),
+    )
+    assert runner2._halted is True
+
+
+def test_skips_signal_when_halted(tmp_db_path):
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars["close"].iloc[-1]), "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._halted = True
+    runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+
+    runner._check_signal("EURUSD.sim")
+
+    assert runner._positions["EURUSD.sim"] is None
+    notifier.send_trade.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# State persistence per symbol
+# ---------------------------------------------------------------------------
+
+
+def test_position_persists_per_symbol_key(tmp_db_path):
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import (
+        ForexTrendRunner,
+        _POSITION_KEY_PREFIX,
+    )
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    config = _make_config(tmp_db_path)
+
+    runner1 = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state,
+        notifier=MagicMock(),
+    )
+    runner1._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner1._persist_position("EURUSD.sim")
+
+    # KV store has one key per symbol.
+    raw_eur = db.get_state(f"{_POSITION_KEY_PREFIX}EURUSD.sim")
+    raw_gbp = db.get_state(f"{_POSITION_KEY_PREFIX}GBPJPY.sim")
+    assert raw_eur and "1.1" in raw_eur
+    assert not raw_gbp  # never written
+
+    # Restore in a fresh runner.
+    state2 = StateManager(db, provider="mt5_forex")
+    runner2 = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state2,
+        notifier=MagicMock(),
+    )
+    assert runner2._positions["EURUSD.sim"] is not None
+    assert runner2._positions["EURUSD.sim"]["entry_price"] == pytest.approx(1.10)
+    assert runner2._positions["GBPJPY.sim"] is None
+
+
+def test_position_cleared_after_close(tmp_db_path):
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import (
+        ForexTrendRunner,
+        _POSITION_KEY_PREFIX,
+    )
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.12, "GBPJPY.sim": 180.0},
+    )
+    config = _make_config(tmp_db_path)
+
+    runner = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state,
+        notifier=MagicMock(),
+    )
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._persist_position("EURUSD.sim")
+
+    runner._close_position("EURUSD.sim", price=1.12, reason="death_cross")
+
+    state2 = StateManager(db, provider="mt5_forex")
+    runner2 = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state2,
+        notifier=MagicMock(),
+    )
+    assert runner2._positions["EURUSD.sim"] is None
+
+
+# ---------------------------------------------------------------------------
+# Combined exposure check on entry
+# ---------------------------------------------------------------------------
+
+
+def test_entry_blocked_when_combined_exposure_exceeds_cap(tmp_db_path):
+    """Pre-seed BTC + equity positions in DB so adding forex breaches cap."""
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+
+    # Fake a BTC position taking up 50% of equity.
+    db.set_state("mt5_btc:btc_position", json.dumps({
+        "lots": 0.5, "entry_price": 100_000.0,  # 50_000 notional / 100k equity = 50%
+    }))
+
+    state = StateManager(db, provider="mt5_forex")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim"],
+        initial_equity=100_000.0,
+        prices={"EURUSD.sim": 1.10},
+    )
+    config = _make_config(tmp_db_path, pairs=[
+        {"symbol": "EURUSD.sim", "fast_ma_window": 30, "slow_ma_window": 150,
+         "position_size_pct": 0.20, "atr_stop_mult": 4.0},
+    ])
+    config["risk"]["combined_exposure_cap_pct"] = 0.60  # 50% btc + 20% forex = 70% > 60% cap
+
+    notifier = MagicMock()
+    runner = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state, notifier=notifier,
+    )
+
+    runner._enter_long("EURUSD.sim", price=1.10, atr_price=0.005, atr_stop_mult=4.0)
+
+    # Entry must have been skipped.
+    assert runner._positions["EURUSD.sim"] is None
+    notifier.send_trade.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Control bus
+# ---------------------------------------------------------------------------
+
+
+def _make_runner_with_control_bus(tmp_db_path, broker=None, notifier=None):
+    from src.broker.control_bus import ControlBus
+    from src.broker.state import StateManager
+    from src.data.database import Database
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    if broker is None:
+        broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    if notifier is None:
+        notifier = MagicMock()
+
+    db = Database(tmp_db_path)
+    db.create_tables()
+    state = StateManager(db, provider="mt5_forex")
+    config = _make_config(tmp_db_path)
+    control_bus = ControlBus(db)
+
+    runner = ForexTrendRunner(
+        config=config, broker=broker, state_manager=state,
+        notifier=notifier, control_bus=control_bus,
+    )
+    return runner, control_bus
+
+
+def test_kill_switch_halts_and_closes_all(tmp_db_path):
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    runner, cb = _make_runner_with_control_bus(tmp_db_path, broker=broker)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._positions["GBPJPY.sim"] = {
+        "entry_price": 180.0, "entry_atr_price": 1.0,
+        "atr_stop_mult": 3.0, "lots": 0.05,
+        "broker_ref": "ref2", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 177.0,
+    }
+
+    cb.submit("kill_switch")
+    runner._poll_control()
+
+    assert runner._halted is True
+    assert runner._positions["EURUSD.sim"] is None
+    assert runner._positions["GBPJPY.sim"] is None
+
+
+def test_close_position_closes_all_open(tmp_db_path):
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    runner, cb = _make_runner_with_control_bus(tmp_db_path, broker=broker)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    cb.submit("close_position")
+    runner._poll_control()
+
+    assert runner._positions["EURUSD.sim"] is None
+    # halt flag NOT set on a plain close.
+    assert runner._halted is False
+
+
+def test_unknown_command_marked_failed(tmp_db_path):
+    runner, cb = _make_runner_with_control_bus(tmp_db_path)
+    cmd_id = cb.submit("nonexistent")
+    runner._poll_control()
+    cmd = cb.get(cmd_id)
+    assert cmd.status == "failed"
+
+
+# ---------------------------------------------------------------------------
+# MT5 health check
+# ---------------------------------------------------------------------------
+
+
+def test_check_mt5_connection_halts_on_disconnect(tmp_db_path):
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    broker.simulate_disconnect()
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._check_mt5_connection()
+
+    assert runner._halted is True
+    notifier.send_error.assert_called()
+
+
+def test_check_mt5_connection_no_action_when_connected(tmp_db_path):
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    runner._check_mt5_connection()
+    assert runner._halted is False
+
+
+# ---------------------------------------------------------------------------
+# Inner kill switch
+# ---------------------------------------------------------------------------
+
+
+def test_inner_kill_fires_per_pair(tmp_db_path):
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.05, "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    # Entry 1.10, current 1.05 → loss 4.55% > 4% threshold.
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 0.50,  # below current; ATR stop does not fire
+    }
+
+    # Force _get_current_price to return controlled value.
+    runner._get_current_price = lambda sym: (1.05 if sym == "EURUSD.sim" else 180.0)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions["EURUSD.sim"] is None
+
+
+# ---------------------------------------------------------------------------
+# Reconcile startup
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_both_flat_returns_ok(tmp_db_path):
+    from src.strategies.forex_runner import reconcile_forex_startup
+
+    runner = _make_runner(tmp_db_path)
+    results = reconcile_forex_startup(runner)
+    assert results["EURUSD.sim"] == ("ok", "")
+    assert results["GBPJPY.sim"] == ("ok", "")
+
+
+def test_reconcile_broker_orphan_returns_halt(tmp_db_path):
+    from src.strategies.forex_runner import reconcile_forex_startup
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    broker.submit_order(side="buy", qty=0.1, symbol="EURUSD.sim")
+
+    runner = _make_runner(tmp_db_path, broker=broker)
+    results = reconcile_forex_startup(runner)
+    assert results["EURUSD.sim"][0] == "halt"
+    assert "DB has no position" in results["EURUSD.sim"][1]
+    assert results["GBPJPY.sim"] == ("ok", "")
+
+
+def test_reconcile_db_orphan_returns_clear_db(tmp_db_path):
+    from src.strategies.forex_runner import reconcile_forex_startup
+
+    runner = _make_runner(tmp_db_path)
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    results = reconcile_forex_startup(runner)
+    assert results["EURUSD.sim"][0] == "clear_db"
+    assert results["GBPJPY.sim"] == ("ok", "")
+
+
+def test_reconcile_qty_mismatch_returns_halt(tmp_db_path):
+    from src.strategies.forex_runner import reconcile_forex_startup
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    broker.submit_order(side="buy", qty=0.5, symbol="EURUSD.sim")  # 0.5 lots
+
+    runner = _make_runner(tmp_db_path, broker=broker)
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,  # only 0.1 in DB
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    results = reconcile_forex_startup(runner)
+    assert results["EURUSD.sim"][0] == "halt"
+    assert "lots mismatch" in results["EURUSD.sim"][1]
+
+
+# ---------------------------------------------------------------------------
+# Discord trade tagging
+# ---------------------------------------------------------------------------
+
+
+def test_enter_long_sends_bot_field_forex(tmp_db_path):
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars["close"].iloc[-1]), "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._enter_long("EURUSD.sim", price=1.10, atr_price=0.005, atr_stop_mult=4.0)
+
+    notifier.send_trade.assert_called_once()
+    trade = notifier.send_trade.call_args[0][0]
+    assert trade.get("bot") == "FOREX"
+    assert trade.get("symbol") == "EURUSD.sim"
+
+
+def test_close_position_sends_bot_field_forex(tmp_db_path):
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.12, "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._close_position("EURUSD.sim", price=1.12, reason="test")
+
+    notifier.send_trade.assert_called_once()
+    trade = notifier.send_trade.call_args[0][0]
+    assert trade.get("bot") == "FOREX"
+    assert trade.get("symbol") == "EURUSD.sim"
+
+
+# ---------------------------------------------------------------------------
+# Import smoke test
+# ---------------------------------------------------------------------------
+
+
+def test_import():
+    from src.strategies.forex_runner import ForexTrendRunner  # noqa
+    from src.strategies.forex_runner import reconcile_forex_startup  # noqa
+    assert ForexTrendRunner is not None
