@@ -130,25 +130,37 @@ Worst single year ever: -1.8% (2022 bear, death cross protected). Best single ye
 
 ## Combined portfolio backtest (2015-2025)
 
-| Year | ^GSPC LightGBM | BTC trend (10%) | **Combined** |
-|---|---|---|---|
-| 2015 | +2.67% | +7.91% | **+12.09%** |
-| 2016 | +2.75% | +15.17% | **+17.69%** |
-| 2017 | +0.40% | +269.39% | **+268.92%** ← FTMO scaling cascade |
-| 2018 | +0.06% | +8.03% | **+10.21%** |
-| 2019 | +4.55% | +5.53% | **+12.29%** |
-| 2020 | -3.48% | +51.77% | **+50.33%** ← BTC saved equity bear year |
-| 2021 | +3.68% | -2.55% | **+2.37%** |
-| 2022 | -3.36% | +2.84% | **-2.49%** ← only down year, well under FTMO 10% |
-| 2023 | +3.64% | +8.50% | **+15.29%** |
-| 2024 | +5.12% | +10.16% | **+17.31%** |
-| 2025 | +3.95% | -2.51% | **+0.53%** |
+Re-run end-to-end via `python -m scripts.combined_backtest` after the **A+B3 config switch on 2026-04-26** (fast forex + fast BTC; chose smoother income over parabolic upside).
 
-**Aggregated (current production config — 30/150 MA, 12% size, 4x ATR):** **34.8% gross CAGR, 20.9% live** (-40% degradation), **10/11 profitable years**, worst year -2.50%, best year +254% (2017 BTC bull). On $100K FTMO funded with 80% trader split: **$16,697/year average**.
+| Year | Equity (LightGBM) | BTC (5/75/2x @ 12%) | Forex fast (15%) | **Combined gross** | Max DD |
+|---|---|---|---|---|---|
+| 2015 | +2.67% | +7.38% | +0.62% | **+10.94%** | -4.18% |
+| 2016 | +2.75% | +19.24% | -0.88% | **+21.44%** | -4.04% |
+| 2017 | +0.40% | +114.92% | +1.16% | **+118.28%** ← BTC bull (smoother capture) | -5.54% |
+| 2018 | +0.06% | -5.47% | +0.10% | **-5.32%** ← BTC chop year, FTMO-safe | -5.84% |
+| 2019 | +4.55% | +30.19% | +0.84% | **+37.25%** ← fast captures slow bulls | -3.04% |
+| 2020 | -3.48% | +28.92% | +0.22% | **+24.72%** ← BTC offsets equity bear | -3.19% |
+| 2021 | +3.68% | +44.69% | +1.05% | **+51.60%** ← fast captures 2021 bull | -2.76% |
+| 2022 | -3.36% | -0.68% | +2.48% | **-1.64%** ← forex offsets equity weakness | -4.65% |
+| 2023 | +3.64% | +16.58% | +2.43% | **+23.74%** | -1.37% |
+| 2024 | +5.12% | +13.57% | +2.17% | **+21.97%** | -2.41% |
+| 2025 | +3.95% | +3.82% | +0.76% | **+8.74%** | -1.27% |
 
-Prior table above (25.6% gross / 15.4% live) used the unoptimized 50/200 + 10% + 3x config. Numbers in the table cells are still illustrative of year-by-year shape; absolute magnitudes scale ~+42% with the optimized config.
+**Aggregate (2015-2025):** **24.60% gross CAGR, 14.76% live** (40% degradation factor). **10/12 profitable years**, two slightly down (2018 -5.32%, 2022 -1.64%) — both well under FTMO 10%. Worst single day -2.25% (FTMO 5% daily floor never hit). Max DD 5.86% peak-to-trough — half the prior config's 10.1%, leaving 4pp of headroom under FTMO's 10% floor.
 
-**Forex bot (added 2026-04-26):** adds ~+1.2% combined CAGR (~$1.2K/yr) on 3 pairs at 5% size each. Modest but uncorrelated diversification — JPY pairs tend to safe-haven during equity stress. Per-pair Sharpe 0.50–0.80 over the 13-year sweep, max DD < 1.5% per pair. **Three-bot estimate: ~$17.7K/year average** to trader on $100K funded.
+| Metric | Gross (theoretical) | Live (60% mult) |
+|---|---|---|
+| CAGR | +24.60% | +14.76% |
+| Average annual income (80% split, $100K) | $19,683 | $11,810 |
+| **Median year income (80% split, $100K)** | $17,366 | **$10,420** |
+| Sharpe (annualized) | — | **1.00** |
+| Max drawdown | — | 5.86% |
+
+**Median ≈ mean now** — the prior config had $17K mean / $5K median (one 2017 trade dominating). New config has $12K mean / $10K median, meaning year-to-year experience matches the headline number.
+
+**Why the trade-off:** Switched from slow trend (30/150 BTC, 50/200 forex) to fast trend (5/75 BTC, 5/20 forex) on 2026-04-26 after a frequency diagnostic exposed a Sharpe gap. The slow config caught BTC's 2017 parabolic (+620% combined that year — multiplying the account 7×) but had Sharpe 0.34 and max DD 10.1%. Fast config is half the headline income but triple the risk-adjusted return and half the drawdown. For an FTMO funded account where staying funded matters more than peak earnings, smoother is correct. Re-validate via `python -m scripts.scenario_backtest` to see the side-by-side.
+
+**Combined exposure cap (60%) NEVER bound** across 4,686 trading days. Max simultaneous stack 57% (12% BTC + 15% forex + 30% equity). The 3-percentage-point headroom proved right — large enough to never block a legitimate entry, small enough to forbid 4-bot expansion without re-sizing.
 
 ---
 

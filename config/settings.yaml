@@ -29,49 +29,53 @@ broker:
   btc:
     symbol: BTCUSD.sim             # FTMO Demo crypto symbol; funded accounts use BTCUSD
     timeframe: D1                  # daily bars for MA computation
-    # Optimized via 4-D parameter sweep + 4-window walk-forward verification
-    # 2026-04-26. Selected 30/150 MA + 12% size + 4x ATR over the original
-    # 50/200 + 10% + 3x:
-    #   - Combined portfolio CAGR: +34.79% (was +24.59%) — +42% income
-    #   - Walk-forward worst DD: 7.1% (was 5.7%) — 3% margin to FTMO 10%
-    #   - All 4 WF windows positive (no regression)
-    #   - Worst combined year: -2.50% (was -0.53%) — still well under FTMO 10%
-    # The 4x ATR (vs 3x) lets positions hold through normal BTC chop;
-    # the 30/150 MA (vs 50/200) is more responsive to regime turns;
-    # the 12% size (vs 10%) raises Kelly-style return without breaching DD.
-    position_size_pct: 0.12        # 12% of equity per trade
-    atr_stop_mult: 4.0             # 4x daily ATR; wider stop holds through chop
-    fast_ma_window: 30
-    slow_ma_window: 150
+    # Switched 2026-04-26 from 30/150/4x slow trend to 5/75/2x fast trend
+    # after frequency diagnostic exposed the slow config was undertrading.
+    # Side-by-side scenario backtest (2015-2025, 80% trader split, 60% live mult):
+    #   30/150/4x (slow): mean $16.6K/yr, MEDIAN $5K/yr, Sharpe 0.34, Max DD 10.1%
+    #   5/75/2x (fast):   mean $11.6K/yr, MEDIAN $10K/yr, Sharpe 0.99, Max DD 6.7%
+    # Trade-off: lose the BTC parabolic-blowoff capture (2017 +614% -> +98%);
+    # gain consistency (2021 +52% vs +5%, 2019 +36% vs +9%, 2018 chop is -6%
+    # under FTMO-safe 10% floor) and a much smoother equity curve. For an FTMO
+    # funded account where staying funded matters more than peak earnings,
+    # smoother is the right call. Mature BTC (post-institutional) is unlikely
+    # to reproduce 2017-magnitude blowoffs anyway. Re-run the comparison via
+    # `python -m scripts.scenario_backtest`.
+    position_size_pct: 0.12        # 12% of equity per trade — unchanged
+    atr_stop_mult: 2.0             # tight stop; matches the fast MA cadence
+    fast_ma_window: 5              # 1-week MA
+    slow_ma_window: 75             # ~3.5-month MA
     signal_check_hour_utc: 0       # check fresh signal once per day at 00:15 UTC (15 min after midnight allows daily bar to settle)
     signal_check_minute_utc: 15
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
-    inner_kill_pct: 0.04           # H2: per-position emergency exit at -4% unrealized loss on the position
+    inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
 
   forex:
-    # Multi-pair golden-cross trend bot. Configs picked via 4-D sweep on 13y of
-    # daily yfinance bars (scripts/forex_param_sweep.py, 2026-04-26):
-    #   GBPJPY 50/200/3x  -> Sharpe 0.80, CAGR 0.56%/yr, DD 1.34% @ 5% size
-    #   USDJPY 50/150/4x  -> Sharpe 0.71, CAGR 0.44%/yr, DD 0.86% @ 5% size
-    #   GBPUSD 20/100/5x  -> Sharpe 0.50, CAGR 0.23%/yr, DD 0.73% @ 5% size
-    # Combined forex CAGR ~1.2%, modest but uncorrelated with equity/BTC.
-    # Combined-bot peak exposure: 30% equity + 12% BTC + 15% forex = 57%
-    # (well under the bumped 60% combined cap below).
+    # Switched to fast MA configs 2026-04-26 after frequency diagnostic showed
+    # the original slow configs (50/200, 50/150, 20/100) were leaving alpha on
+    # the table. Per-pair Sharpe lift from the switch:
+    #   GBPJPY: 0.81 -> 0.93  (5/20/2x, 8 trades/yr vs 0.9)
+    #   USDJPY: 0.71 -> 1.20  (5/20/2x, 8 trades/yr vs 1.1)
+    #   GBPUSD: 0.50 -> 0.71  (20/75/2x, 3 trades/yr vs 1.4)
+    # Combined dollar impact at portfolio level is small (forex is a 15%
+    # exposure slice), but the fast configs give 5-15x more activity per pair
+    # without raising risk — DD per pair stays under 1.5% in 13-year backtest.
+    # Re-tested via `python -m scripts.forex_frequency_diagnostic`.
     pairs:
       - symbol: GBPJPY.sim
-        fast_ma_window: 50
-        slow_ma_window: 200
-        atr_stop_mult: 3.0
+        fast_ma_window: 5
+        slow_ma_window: 20
+        atr_stop_mult: 2.0
         position_size_pct: 0.05
       - symbol: USDJPY.sim
-        fast_ma_window: 50
-        slow_ma_window: 150
-        atr_stop_mult: 4.0
+        fast_ma_window: 5
+        slow_ma_window: 20
+        atr_stop_mult: 2.0
         position_size_pct: 0.05
       - symbol: GBPUSD.sim
         fast_ma_window: 20
-        slow_ma_window: 100
-        atr_stop_mult: 5.0
+        slow_ma_window: 75
+        atr_stop_mult: 2.0
         position_size_pct: 0.05
     timeframe: D1
     signal_check_hour_utc: 0       # daily fresh signal at 00:20 UTC (5 min offset from BTC at 00:15)
