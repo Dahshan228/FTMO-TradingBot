@@ -1,5 +1,5 @@
 broker:
-  provider: alpaca                 # alpaca | mt5
+  provider: mt5                    # alpaca | mt5
   retry_attempts: 3
   retry_backoff_base: 1.0
 
@@ -9,7 +9,8 @@ broker:
     timeframe: 15Min
 
   mt5:
-    symbol: US500
+    symbol: US500.sim              # FTMO Free Trial Demo symbol (.sim suffix);
+                                   # funded accounts drop the suffix to plain US500.
     timeframe: M15
     server: FTMO-Demo
     account_type: swing
@@ -52,16 +53,18 @@ data:
 model:
   type: lightgbm
   # run_training.py promotes the latest passing fold to this stable path atomically.
-  path: models/production.lgb
+  # Pointing at models_gspc/ for the MT5/FTMO US500 path (^GSPC-trained model);
+  # to flip back to Alpaca/SPY, change the four paths below to models/production*.
+  path: models_gspc/production.lgb
   # Sidecar artifacts written by run_training.py's atomic promote. Live loop
   # reads sizing_stats for Kelly init and (if present) overrides signal_threshold
   # from the tuned value. Both default to the production_* names alongside
   # path above.
-  sizing_stats_path: models/production_sizing_stats.json
-  signal_threshold_path: models/production_signal_threshold.json
+  sizing_stats_path: models_gspc/production_sizing_stats.json
+  signal_threshold_path: models_gspc/production_signal_threshold.json
   # Tuned execution params (trailing/partial/time-stop, ATR mults). Written
   # by run_training --tune; main.py merges into config.execution at startup.
-  execution_path: models/production_execution.json
+  execution_path: models_gspc/production_execution.json
   signal_threshold: 0.3
   # Walk-forward stride between consecutive test folds. 1 = every year tested
   # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
