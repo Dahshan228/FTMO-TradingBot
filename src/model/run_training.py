@@ -203,9 +203,16 @@ def main():
 
     # Resolve primary instrument. Default = SPY (legacy Alpaca path).
     # --primary GSPC selects ^GSPC (S&P 500 cash index) for the MT5/FTMO path.
+    # Symbols containing '=' (futures like GC=F) or already starting with '^'
+    # are passed through verbatim. Bare tokens get the '^' prefix for index
+    # convenience (NDX -> ^NDX, GSPC -> ^GSPC).
     primary_symbol = "SPY"
     if args.primary:
-        primary_symbol = args.primary if args.primary.startswith("^") else f"^{args.primary}"
+        p = args.primary
+        if p.startswith("^") or "=" in p or "." in p:
+            primary_symbol = p
+        else:
+            primary_symbol = f"^{p}"
     logger.info(f"Primary instrument: {primary_symbol}")
 
     # 1. Load data
