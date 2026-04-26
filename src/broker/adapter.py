@@ -156,12 +156,10 @@ class BrokerAdapter(ABC):
     ) -> float:
         """Convert a fraction-of-equity into broker-native order quantity.
 
-        Returns 0.0 if the resulting size is below the broker's minimum
-        increment -- callers skip the entry when this returns 0.0.
-
-        Default behavior: share-based ``float(int(size_frac * equity / price))``.
-        Subclasses override for instrument-specific quantization
-        (e.g. lot rounding for MT5).
+        Returns 0.0 if the resulting size is below the broker's minimum increment --
+        callers skip the entry when this returns 0.0. Default behaviour is share-based
+        (integer-valued float). Subclasses override for instrument-specific quantization
+        (e.g. lot rounding for MT5 -- see MT5Adapter.quantize_size).
         """
         notional = size_frac * equity
         return float(int(notional / price))

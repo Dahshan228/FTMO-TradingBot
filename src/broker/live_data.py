@@ -161,7 +161,6 @@ class MultiTickerFetcher:
             is_primary = ticker == primary
             attempts = self.primary_max_attempts if is_primary else 1
             if is_primary and self.primary_source == "mt5":
-                from datetime import date as _date
                 from src.data.mt5_fetcher import fetch_historical_mt5
                 _start_date = (datetime.now(self.tz) - timedelta(days=self.lookback_days)).date()
                 _end_date = datetime.now(self.tz).date()

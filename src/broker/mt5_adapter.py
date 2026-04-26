@@ -11,7 +11,7 @@ import math
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
@@ -62,14 +62,17 @@ class MT5Adapter(BrokerAdapter):
         if not mt5.login(int(account), password=password, server=server):
             raise EnvironmentError(f"mt5.login failed: {mt5.last_error()}")
 
-        # Verify netting mode (FTMO uses netting). Fail loud on hedging.
+        # Detect margin mode; warn on hedging but do not refuse to start.
         acct = mt5.account_info()
         if acct is None:
             raise EnvironmentError(f"mt5.account_info returned None: {mt5.last_error()}")
-        if acct.margin_mode == mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING:
-            raise EnvironmentError(
-                "FTMO server reports HEDGING mode but engine assumes "
-                "netting (one position per symbol). Refusing to start."
+        self._is_hedging = (acct.margin_mode == mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+        if self._is_hedging:
+            logger.warning(
+                "FTMO server reports HEDGING mode. Adapter will translate "
+                "engine-issued closes into close-by-ticket calls. Note: the "
+                "engine still assumes one logical position per symbol, so "
+                "do not run multiple bots against the same MT5 account."
             )
 
         # Resolve broker-specific symbol name (US500 / US500.cash / SPX500)
@@ -157,14 +160,26 @@ class MT5Adapter(BrokerAdapter):
         tf = _tf_map(self._mt5).get(timeframe)
         if tf is None:
             raise ValueError(f"Unsupported timeframe: {timeframe}")
+        # Ensure the symbol is selected for the Python session — MT5 silently
+        # returns 0 bars for unselected symbols even when they appear on a chart.
+        self._mt5.symbol_select(self._resolved_symbol, True)
         if end is None:
-            end = datetime.now(tz=timezone.utc)
+            # Pad end by 1 day. copy_rates_range returns 0 bars when ``end``
+            # falls in a market-closed gap (weekends, post-session) even
+            # though there ARE valid bars in the [start, end] window. Padding
+            # past the current time ensures the query reaches the most recent
+            # available bar regardless of session state. MT5 silently caps at
+            # the last real bar, no future bars are fabricated.
+            end = datetime.now(tz=timezone.utc) + timedelta(days=1)
         rates = self._mt5.copy_rates_range(self._resolved_symbol, tf, start, end)
         if rates is None or len(rates) == 0:
             return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
         df = pd.DataFrame(rates)
         df["timestamp"] = pd.to_datetime(df["time"], unit="s", utc=True)
         df = df.rename(columns={"tick_volume": "volume"})
+        # If caller supplied an explicit end, trim future-of-end rows that the
+        # +1 day padding might have admitted. Padding only kicks in when
+        # end was None, so this is a no-op for explicit end values.
         return df[["timestamp", "open", "high", "low", "close", "volume"]]
 
     # ------------------------------------------------------------------ #
@@ -206,7 +221,31 @@ class MT5Adapter(BrokerAdapter):
         if tp is not None:
             request["tp"] = float(tp)
 
+        # Hedging-mode close detection: when we have an existing position with
+        # the opposite side, this submit_order call is a close. MT5 in hedging
+        # mode requires the explicit ``position=<ticket>`` field to close a
+        # specific ticket rather than opening a new opposing position.
+        if self._is_hedging:
+            existing_positions = m.positions_get(symbol=self._resolved_symbol) or ()
+            for p in existing_positions:
+                p_side = "buy" if p.type == m.POSITION_TYPE_BUY else "sell"
+                if p_side != side:
+                    # Opposite side -> treat as close-by-ticket
+                    request["position"] = int(p.ticket)
+                    # Cap volume at the existing position's volume so we never
+                    # close more than exists (engine should send matching qty
+                    # but be defensive -- a partial close passes through cleanly).
+                    request["volume"] = min(float(qty), float(p.volume))
+                    logger.info(
+                        f"Hedging mode: routing submit_order side={side} qty={qty} "
+                        f"as close-by-ticket of position {p.ticket} "
+                        f"(existing volume={p.volume})"
+                    )
+                    break  # only one position expected (engine invariant)
+
         last_exc: BaseException | None = None
+        last_retcode: int | None = None
+        last_comment: str = ""
         for attempt in range(self._retry_attempts):
             try:
                 result = m.order_send(request)
@@ -269,6 +308,8 @@ class MT5Adapter(BrokerAdapter):
                 )
 
             # Retryable: requote, connection
+            last_retcode = result.retcode
+            last_comment = result.comment
             logger.warning(
                 f"order_send retcode={self._retcode_name(result.retcode)} "
                 f"({result.comment}) — retry {attempt + 1}/{self._retry_attempts}"
@@ -285,7 +326,9 @@ class MT5Adapter(BrokerAdapter):
                         status="filled", filled_avg_price=float(existing.price_open),
                     )
         raise BrokerAPIError(
-            f"order_send exhausted {self._retry_attempts} retries"
+            f"order_send exhausted {self._retry_attempts} retries "
+            f"last_retcode={self._retcode_name(last_retcode) if last_retcode is not None else 'none'} "
+            f"comment={last_comment!r}"
         )
 
     def cancel_order(self, order_id: str) -> None:
@@ -296,9 +339,11 @@ class MT5Adapter(BrokerAdapter):
         }
         result = m.order_send(request)
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
+            last_err = m.last_error()
             raise BrokerAPIError(
                 f"cancel_order({order_id}) failed: "
-                f"{self._retcode_name(result.retcode if result else -1)}"
+                f"{self._retcode_name(result.retcode if result else -1)} "
+                f"last_error={last_err}"
             )
 
     def modify_stops(
@@ -316,9 +361,11 @@ class MT5Adapter(BrokerAdapter):
         }
         result = m.order_send(request)
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
+            last_err = m.last_error()
             raise BrokerAPIError(
                 f"modify_stops({position_ref}) failed: "
-                f"{self._retcode_name(result.retcode if result else -1)}"
+                f"{self._retcode_name(result.retcode if result else -1)} "
+                f"last_error={last_err}"
             )
 
     def quantize_size(

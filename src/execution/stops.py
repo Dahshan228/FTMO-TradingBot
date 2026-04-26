@@ -31,6 +31,12 @@ class StopState:
 
     time_stop_bars: int
 
+    # ATR value used to compute stop/target prices at entry. Stored so the
+    # columnar ``atr`` column in the positions table reflects the real ATR
+    # (not an entry_price proxy). Defaults to 0.0 for backward-compat with
+    # legacy rows and direct StopState() constructions in tests.
+    atr: float = 0.0
+
     @classmethod
     def from_entry(
         cls,
@@ -67,6 +73,7 @@ class StopState:
             partial_profit_threshold=partial_profit_threshold,
             partial_taken=False,
             time_stop_bars=time_stop_bars,
+            atr=atr,
         )
 
 

@@ -350,6 +350,36 @@ pytest tests/test_engine.py
 
 The suite covers every module: data, features, labels, training, prediction, validation, execution, stops, sizing, risk, broker adapters, live loop, state, news gate, control bus, order stream, dashboard, metrics, integration.
 
+## Trading Modes
+
+The bot supports two brokers (Alpaca and MT5) and several modes per broker.
+The active mode is set in `config/settings.yaml` under `broker.<provider>.mode`.
+
+| `provider` | `mode` | What it is | Real money? |
+|---|---|---|---|
+| `alpaca` | `paper` | Alpaca paper trading API (default) | No |
+| `alpaca` | `live` | Alpaca live API | **Yes** |
+| `mt5` | `demo` | MT5 demo account (e.g., FTMO Free Trial) | No |
+| `mt5` | `challenge` | FTMO paid Challenge / Verification (still demo capital) | No |
+| `mt5` | `funded` | FTMO Funded account (post-Challenge) | **Yes** |
+
+Real-money modes require explicit confirmation at startup -- either interactive
+(`Type 'YES' to confirm`) or via `SPY_BOT_LIVE_CONFIRMED=YES` env var for
+non-interactive runs.
+
+### Switching modes
+
+* Alpaca paper -> Alpaca live: set `broker.alpaca.mode: live` and
+  `broker.alpaca.base_url: https://api.alpaca.markets`. Or pass `--live` as
+  a CLI flag (mutates both at startup).
+* FTMO demo -> Challenge: buy a Challenge from FTMO, update `.env` with the
+  new credentials, set `broker.mt5.mode: challenge` and `broker.mt5.symbol: US500`
+  (drop the `.sim` suffix), update `broker.mt5.server` to whatever FTMO assigns
+  (typically `FTMO-Server2`).
+* FTMO Challenge -> Funded: pass the Challenge, get new credentials, set
+  `broker.mt5.mode: funded` and `broker.mt5.server: FTMO-Server3` (or whatever
+  FTMO assigns).
+
 ## Recent Improvements (audit + remediation, 2026-04-25)
 
 A full read of every module surfaced 22 actionable issues; all fixed. Highlights:

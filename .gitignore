@@ -148,3 +148,4 @@ optuna_studies/
 /.claude
 CLAUDE.md
 /docs/superpowers
+mt5_smoke.log

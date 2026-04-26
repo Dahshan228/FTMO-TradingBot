@@ -220,16 +220,24 @@ def main() -> None:
 
     config = load_config()
 
+    from src.broker.mode import get_trading_mode
+
+    # CLI --live flag is a shorthand: forces alpaca.mode=live and live URL.
+    # Without --live, the mode comes from settings.yaml (provider-aware).
     if args.live:
-        # Override base_url in the alpaca sub-dict so make_broker flattens it correctly.
-        config["broker"].setdefault("alpaca", {})["base_url"] = "https://api.alpaca.markets"
+        config.setdefault("broker", {}).setdefault("alpaca", {})["mode"] = "live"
+        config["broker"]["alpaca"]["base_url"] = "https://api.alpaca.markets"
+
+    display_mode, is_real_money = get_trading_mode(config)
+
+    if is_real_money:
         # Without a TTY (CI/CD, supervisor-launched, nohup) input() either
         # hangs forever or raises EOFError on stdin close. Detect the
         # non-interactive case and require an explicit env var instead so the
         # bot can be launched non-interactively but never silently.
         if sys.stdin.isatty():
             confirm = input(
-                "WARNING: Running in LIVE mode with real money. Type 'YES' to confirm: "
+                f"WARNING: Running in {display_mode} with REAL MONEY. Type 'YES' to confirm: "
             )
             if confirm != "YES":
                 print("Aborted.")
@@ -238,19 +246,21 @@ def main() -> None:
             env_confirm = os.environ.get("SPY_BOT_LIVE_CONFIRMED", "")
             if env_confirm != "YES":
                 print(
-                    "ERROR: --live requires interactive confirmation OR "
+                    f"ERROR: {display_mode} requires interactive confirmation OR "
                     "SPY_BOT_LIVE_CONFIRMED=YES set in env (non-interactive run)."
                 )
                 sys.exit(1)
             logger.warning(
-                "LIVE mode confirmed via SPY_BOT_LIVE_CONFIRMED env var (non-TTY)"
+                f"{display_mode} confirmed via SPY_BOT_LIVE_CONFIRMED env var (non-TTY)"
             )
 
-    mode = "LIVE" if args.live else "PAPER"
-    logger.info(f"Starting SPY Trading Bot in {mode} mode")
+    logger.info(f"Starting SPY Trading Bot: {display_mode}")
     logger.info(f"Symbol: {active_symbol(config)}")
     logger.info(f"Timeframe: {get_active_broker_config(config)['timeframe']}")
-    logger.info(f"Risk limits: {config['risk']['daily_loss_limit_pct']:.0%} daily / {config['risk']['kill_switch_pct']:.0%} kill switch")
+    logger.info(
+        f"Risk limits: {config['risk']['daily_loss_limit_pct']:.0%} daily / "
+        f"{config['risk']['kill_switch_pct']:.0%} kill switch"
+    )
 
     broker = make_broker(config)
 

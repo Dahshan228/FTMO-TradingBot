@@ -106,3 +106,54 @@ def test_ftmo_gates_noop_when_compliance_is_none():
 
     loop._set_paused.assert_not_called()
     loop._set_killed.assert_not_called()
+
+
+def test_daily_reset_does_not_clear_pause_when_mt5_provider():
+    """When provider=mt5 and FTMO pause is active, NYSE _daily_reset must NOT
+    clear _paused -- only the FTMO 17:00 Prague baseline reset should."""
+    from src.broker.live_loop import LiveTradingLoop
+    from datetime import date
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._config = {"broker": {"provider": "mt5"}}
+    loop._ftmo_compliance = MagicMock()
+    loop._paused = True
+    loop._engine = MagicMock()
+    loop._entries_today = 0
+    loop._entries_today_date = date.today()
+    loop._last_entry_signal_score = None
+    loop._now = MagicMock(return_value=MagicMock(date=MagicMock(return_value=date.today())))
+    loop._set_paused = MagicMock()  # should NOT be called with False
+
+    LiveTradingLoop._daily_reset(loop)
+
+    # Verify _set_paused was not called with False (pause stays)
+    for call in loop._set_paused.call_args_list:
+        args, kwargs = call
+        assert not (len(args) > 0 and args[0] is False), (
+            "_set_paused(False) was called — MT5 daily reset must not clear FTMO pause"
+        )
+
+
+def test_daily_reset_clears_pause_when_alpaca_provider():
+    """Alpaca path: _daily_reset must still clear a daily-loss pause as before."""
+    from src.broker.live_loop import LiveTradingLoop
+    from datetime import date
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._config = {"broker": {"provider": "alpaca"}}
+    loop._ftmo_compliance = None
+    loop._paused = True
+    loop._killed = False
+    loop._fetch_circuit_tripped = False
+    loop._manual_pause = False
+    loop._engine = MagicMock()
+    loop._entries_today = 0
+    loop._entries_today_date = date.today()
+    loop._last_entry_signal_score = None
+    loop._now = MagicMock(return_value=MagicMock(date=MagicMock(return_value=date.today())))
+    loop._save_halt_flags = MagicMock()
+
+    LiveTradingLoop._daily_reset(loop)
+
+    loop._save_halt_flags.assert_called_once()

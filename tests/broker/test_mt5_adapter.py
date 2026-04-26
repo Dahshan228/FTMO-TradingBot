@@ -38,8 +38,12 @@ def _seed_symbol_info(mt5, symbol="US500"):
 
 
 def test_initialize_calls_mt5_initialize_and_login(mock_mt5, monkeypatch):
+    # Explicitly override all MT5 env vars (including any leaked from .env at
+    # process startup via src/config.py load_dotenv()) so the adapter sees only
+    # the values set here and uses the config-file server "FTMO-Demo".
     monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
     monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    monkeypatch.delenv("FTMO_MT5_SERVER", raising=False)
     _seed_symbol_info(mock_mt5)
     mock_mt5.account_info.return_value = SimpleNamespace(
         margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
@@ -53,7 +57,9 @@ def test_initialize_calls_mt5_initialize_and_login(mock_mt5, monkeypatch):
     mock_mt5.login.assert_called_once_with(12345, password="secret", server="FTMO-Demo")
 
 
-def test_initialize_fails_loud_on_hedging_mode(mock_mt5, monkeypatch):
+def test_initialize_warns_but_proceeds_on_hedging_mode(mock_mt5, monkeypatch, caplog):
+    """FTMO Free Trial demos are hedging -- adapter must warn and proceed."""
+    import logging
     monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
     monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
     _seed_symbol_info(mock_mt5)
@@ -63,11 +69,18 @@ def test_initialize_fails_loud_on_hedging_mode(mock_mt5, monkeypatch):
     )
 
     from src.broker.mt5_adapter import MT5Adapter
-    with pytest.raises(EnvironmentError, match="netting"):
-        MT5Adapter(_config())
+    with caplog.at_level(logging.WARNING):
+        a = MT5Adapter(_config())
+    assert a._is_hedging is True
+    assert any("HEDGING mode" in r.message for r in caplog.records)
 
 
-def test_initialize_fails_when_no_credentials(mock_mt5):
+def test_initialize_fails_when_no_credentials(mock_mt5, monkeypatch):
+    # Remove all MT5 credential env vars (including any loaded from .env by
+    # src/config.py load_dotenv() at process startup) so the adapter raises.
+    monkeypatch.delenv("FTMO_MT5_ACCOUNT", raising=False)
+    monkeypatch.delenv("FTMO_MT5_PASSWORD", raising=False)
+    monkeypatch.delenv("FTMO_MT5_SERVER", raising=False)
     _seed_symbol_info(mock_mt5)
     from src.broker.mt5_adapter import MT5Adapter
     with pytest.raises(EnvironmentError, match="FTMO_MT5_ACCOUNT"):
@@ -279,3 +292,95 @@ def test_modify_stops_sends_sltp_action(mock_mt5, monkeypatch):
     assert sent["position"] == 12345
     assert sent["sl"] == 5470.0
     assert sent["tp"] == 5610.0
+
+
+# ------------------------------------------------------------------ #
+# Hedging-mode tests                                                   #
+# ------------------------------------------------------------------ #
+
+def test_hedging_close_uses_position_ticket(mock_mt5, monkeypatch):
+    """When in hedging mode and an opposite-side position exists, submit_order
+    must include `position=<ticket>` so MT5 closes the existing position
+    rather than opening a hedge."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    # Existing long position with ticket 999
+    mock_mt5.positions_get.return_value = (
+        SimpleNamespace(
+            ticket=999, symbol="US500", volume=0.10,
+            type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+            price_current=5500.0, profit=0.0, magic=0,
+        ),
+    )
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=42, deal=43,
+        volume=0.10, price=5500.0, comment="ok",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    a.submit_order(side="sell", qty=0.10, symbol="US500", sl=None, tp=None)
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert sent["position"] == 999, "Hedging close must include the position ticket"
+    assert sent["volume"] == 0.10
+
+
+def test_hedging_partial_close_caps_volume_at_existing(mock_mt5, monkeypatch):
+    """Defensive: if engine sends qty > existing.volume, adapter caps at existing."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.positions_get.return_value = (
+        SimpleNamespace(
+            ticket=999, symbol="US500", volume=0.05,
+            type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+            price_current=5500.0, profit=0.0, magic=0,
+        ),
+    )
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=42, deal=43,
+        volume=0.05, price=5500.0, comment="ok",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    a.submit_order(side="sell", qty=0.10, symbol="US500", sl=None, tp=None)
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert sent["volume"] == 0.05  # capped at existing
+
+
+def test_hedging_open_does_not_use_position_field(mock_mt5, monkeypatch):
+    """When no opposite-side position exists, the request must NOT include
+    a position field (otherwise MT5 rejects with INVALID_REQUEST)."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.positions_get.return_value = ()  # flat
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=42, deal=43,
+        volume=0.10, price=5500.0, comment="ok",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert "position" not in sent, "Open request must not include position field"
+    assert sent["volume"] == 0.10
+    assert sent["sl"] == 5450.0

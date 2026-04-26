@@ -146,7 +146,7 @@ class StateManager:
                         float(position.qty),
                         ss.stop_loss_price,
                         ss.take_profit_price,
-                        ss.entry_price,  # ATR context — use entry_price as ATR proxy
+                        ss.atr,  # real ATR value used at entry
                         position.broker_ref,
                         stop_state_json,
                     ),

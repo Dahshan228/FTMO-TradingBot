@@ -4,11 +4,13 @@ broker:
   retry_backoff_base: 1.0
 
   alpaca:
+    mode: paper                    # paper | live (live = REAL MONEY)
     base_url: https://paper-api.alpaca.markets
     symbol: SPY
     timeframe: 15Min
 
   mt5:
+    mode: demo                     # demo | challenge | funded (funded = REAL MONEY)
     symbol: US500.sim              # FTMO Free Trial Demo symbol (.sim suffix);
                                    # funded accounts drop the suffix to plain US500.
     timeframe: M15

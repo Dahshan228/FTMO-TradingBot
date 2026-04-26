@@ -87,6 +87,16 @@ class MT5BarStream:
         self.start()
         self._stop_event.wait()
 
+    def flush_stale_window(self, now: datetime) -> None:
+        """No-op for MT5 -- there's no aggregator to flush.
+
+        MT5 polls bars at the target timeframe directly, so there's no partial
+        window that could go stale. Method exists only to match the BarStream
+        interface that live_loop expects (Alpaca's path uses BarAggregator
+        which DOES have a stale-window concept; MT5 doesn't need one).
+        """
+        return
+
     def _run(self) -> None:
         while not self._stop_event.is_set():
             try:

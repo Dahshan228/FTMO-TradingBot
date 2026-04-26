@@ -512,13 +512,13 @@ class LiveTradingLoop:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
-        _broker_cfg = self._config["broker"]
-        _provider = _broker_cfg.get("provider", "alpaca")
-        _provider_sub = _broker_cfg.get(_provider, _broker_cfg)
-        mode = "paper" if "paper" in _provider_sub.get("base_url", _broker_cfg.get("base_url", "")) else "live"
-        self._notifier.send_startup(mode)
-        logger.info(f"Live trading loop started in {mode} mode"
-                    f"{' (websocket)' if streaming else ' (polling)'}")
+        from src.broker.mode import get_trading_mode
+        display_mode, _ = get_trading_mode(self._config)
+        self._notifier.send_startup(display_mode)
+        logger.info(
+            f"Live trading loop started: {display_mode}"
+            f"{' (websocket)' if streaming else ' (polling)'}"
+        )
         self._check_calendar_coverage()
 
         if self._order_stream is not None:
@@ -786,9 +786,9 @@ class LiveTradingLoop:
         ``_on_stream_bar`` and ``on_bar_tick`` remain unchanged for the Alpaca
         path.
 
-        NOTE: This method is not subscribed to any bar stream here. The MT5
-        bar stream subscription (``subscribe([symbol], self._on_bar)``) is
-        wired in Task 13 (src/broker/main.py make_bar_stream factory).
+        Subscription wiring: ``LiveTradingLoop.start()`` calls
+        ``self._bar_stream.subscribe(self._on_bar)`` when provider=mt5.
+        The Alpaca path uses ``subscribe([symbol], self._on_stream_bar)`` instead.
         """
         if not self._is_cfd_session_open():
             return
@@ -796,6 +796,13 @@ class LiveTradingLoop:
         if not self._is_cash_session_open():
             return
         self._enforce_ftmo_gates()
+        # TODO: _update_mtm_and_stops (above) runs MTM/kill-switch checks, then
+        # _evaluate_signal_and_decide (below) re-runs them internally via
+        # _on_stream_bar. During the NYSE cash session this causes redundant MTM
+        # work. Idempotent in effect (double-fire of already-tripped kill-switch
+        # is harmless), but wasted CPU. Refactoring _evaluate_signal_and_decide
+        # to skip its MTM path when called from _on_bar would be invasive --
+        # deferred until the MT5 path has a full regression suite.
         self._evaluate_signal_and_decide(bar)
 
     def _update_mtm_and_stops(self, bar) -> None:
@@ -1907,7 +1914,7 @@ class LiveTradingLoop:
         if p.kind in ("enter_long", "enter_short"):
             assert p.new_position is not None
             old = p.new_position
-            # Reconcile size to the executed notional. _size_to_shares may have
+            # Reconcile size to the executed notional. broker.quantize_size may have
             # capped qty by buying_power or max_notional_pct, so the requested
             # Kelly fraction overstates what actually cleared. Risk manager P&L
             # = raw_pnl * size, so an inflated size inflates kill-switch math.
@@ -2434,6 +2441,11 @@ class LiveTradingLoop:
     ) -> int:
         """Convert position size fraction to number of shares.
 
+        NOTE: The live entry path no longer calls this directly; it routes
+        through self._broker.quantize_size() instead so MT5 lot-rounding is
+        handled by the adapter. This method is retained because existing tests
+        call it directly to verify the capping arithmetic in isolation.
+
         Capped by both the execution engine's sizing fraction and by the
         account's buying power (notional must not exceed buying_power) and
         by ``max_notional_pct`` of equity as a per-order ceiling.
@@ -2699,6 +2711,14 @@ class LiveTradingLoop:
         now so the bot resumes trading on a fresh day. The kill switch and the
         fetch-circuit pause are NOT daily — they persist until an operator acts.
         A manual pause is also left alone (the operator explicitly asked for it).
+
+        MT5/FTMO exception: when provider=mt5 and _ftmo_compliance is configured,
+        do NOT clear _paused at NYSE 09:30 ET. The FTMO daily-loss baseline resets
+        at 17:00 Europe/Prague (10:00-11:00 ET depending on DST), which is AFTER
+        the NYSE open. Clearing the pause here would allow entries for 30-90 minutes
+        while the account is still below yesterday's FTMO floor. The FTMO baseline
+        reset job (_ftmo_daily_baseline_reset) is responsible for un-pausing once
+        the new day's baseline is captured and compliance re-confirmed.
         """
         logger.info("Daily reset")
         self._engine._risk_manager.reset_daily()
@@ -2707,6 +2727,15 @@ class LiveTradingLoop:
         self._entries_today = 0
         self._entries_today_date = self._now().date()
         self._last_entry_signal_score = None
+        # On the MT5/FTMO path, defer pause-clearing to the FTMO baseline reset
+        # job so entries cannot fire before the new FTMO daily floor is set.
+        provider = self._config.get("broker", {}).get("provider", "")
+        if provider == "mt5" and self._ftmo_compliance is not None:
+            logger.info(
+                "Daily reset: MT5/FTMO provider detected — deferring pause-clear "
+                "to FTMO baseline reset job at 17:00 Prague"
+            )
+            return
         if (
             self._paused
             and not self._killed

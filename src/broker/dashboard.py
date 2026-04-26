@@ -280,20 +280,10 @@ def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
 
 
 def _render_header(config: dict, status: dict) -> None:
-    _broker_cfg = config["broker"]
-    _provider = _broker_cfg.get("provider", "alpaca")
-    _provider_sub = _broker_cfg.get(_provider, _broker_cfg)
-    is_paper = "paper" in _provider_sub.get("base_url", _broker_cfg.get("base_url", "paper"))
-    mode_color = COLOR_INFO if is_paper else COLOR_DANGER
-    mode_text = "PAPER" if is_paper else "LIVE"
-
-    # Provider badge — bracket-text format, no emojis.
-    if _provider == "mt5":
-        _server = _provider_sub.get("server", "?")
-        _provider_badge_text = f"[MT5] {_server}"
-    else:
-        _provider_badge_text = "[Alpaca] paper" if is_paper else "[Alpaca] live"
-    badges = [_badge(mode_text, mode_color), _badge(_provider_badge_text, COLOR_MUTED)]
+    from src.broker.mode import get_trading_mode
+    display_mode, is_real_money = get_trading_mode(config)
+    mode_color = COLOR_DANGER if is_real_money else COLOR_INFO
+    badges = [_badge(display_mode, mode_color)]
     if status["is_alive"]:
         badges.append(f"<span class='badge' style='background:{COLOR_PROFIT}18;"
                       f"color:{COLOR_PROFIT};border:1px solid {COLOR_PROFIT}40;"

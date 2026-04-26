@@ -4,8 +4,12 @@ from __future__ import annotations
 from src.broker.mock_adapter import MockAdapter
 
 
-def test_alpaca_modify_stops_is_noop():
-    """Alpaca path keeps in-software stops -- modify_stops is intentionally a no-op."""
+def test_default_modify_stops_is_noop():
+    """The ABC default keep stops in software -- modify_stops is intentionally a no-op.
+
+    MockAdapter inherits the BrokerAdapter base implementation (same as Alpaca).
+    MT5Adapter overrides with a broker-side SLTP call.
+    """
     adapter = MockAdapter(equity=100_000.0)
     # Should not raise; should not affect any state.
     adapter.modify_stops(position_ref="dummy", sl=100.0, tp=110.0)
