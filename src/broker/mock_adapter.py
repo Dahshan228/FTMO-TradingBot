@@ -46,24 +46,25 @@ class MockAdapter(BrokerAdapter):
     def submit_order(
         self,
         side: str,
-        qty: int,
+        qty: float,
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
     ) -> Order:
         filled_now = self._submit_status == "filled"
+        qty_int = int(qty)  # normalise to int for share-based mock positions
         order = Order(
             id=str(uuid4()),
             symbol=symbol,
             side=side,
-            qty=qty,
-            filled_qty=qty if filled_now else 0,
+            qty=qty_int,
+            filled_qty=qty_int if filled_now else 0,
             status=self._submit_status,
             filled_avg_price=self.fill_price if filled_now else None,
         )
         self.order_history.append(order)
         if filled_now:
-            self._update_position(symbol, side, qty, self.fill_price)
+            self._update_position(symbol, side, qty_int, self.fill_price)
         return order
 
     def cancel_order(self, order_id: str) -> None:

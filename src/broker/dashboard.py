@@ -36,6 +36,7 @@ from src.broker.dashboard_data import (
     env_check,
     equity_curve,
     format_countdown,
+    load_ftmo_progress,
     loop_status,
     market_state,
     open_position_summary,
@@ -279,11 +280,20 @@ def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
 
 
 def _render_header(config: dict, status: dict) -> None:
-    is_paper = "paper" in config["broker"].get("base_url", "")
+    _broker_cfg = config["broker"]
+    _provider = _broker_cfg.get("provider", "alpaca")
+    _provider_sub = _broker_cfg.get(_provider, _broker_cfg)
+    is_paper = "paper" in _provider_sub.get("base_url", _broker_cfg.get("base_url", "paper"))
     mode_color = COLOR_INFO if is_paper else COLOR_DANGER
     mode_text = "PAPER" if is_paper else "LIVE"
 
-    badges = [_badge(mode_text, mode_color)]
+    # Provider badge — bracket-text format, no emojis.
+    if _provider == "mt5":
+        _server = _provider_sub.get("server", "?")
+        _provider_badge_text = f"[MT5] {_server}"
+    else:
+        _provider_badge_text = "[Alpaca] paper" if is_paper else "[Alpaca] live"
+    badges = [_badge(mode_text, mode_color), _badge(_provider_badge_text, COLOR_MUTED)]
     if status["is_alive"]:
         badges.append(f"<span class='badge' style='background:{COLOR_PROFIT}18;"
                       f"color:{COLOR_PROFIT};border:1px solid {COLOR_PROFIT}40;"
@@ -435,6 +445,56 @@ def _render_health_strip(status: dict, autonomy: dict, env: dict) -> None:
         f"<div class='health-strip'>{''.join(pills)}</div>",
         unsafe_allow_html=True,
     )
+
+
+def _render_ftmo_panel(db: Database, config: dict) -> None:
+    """FTMO Compliance panel — only rendered when provider == 'mt5'.
+
+    Wrapped in try/except so a broker fetch failure does not crash the
+    rest of the dashboard.
+    """
+    _broker_cfg = config["broker"]
+    provider = _broker_cfg.get("provider", "alpaca")
+    if provider != "mt5":
+        return
+
+    st.subheader("FTMO Compliance")
+    try:
+        _mt5_cfg = _broker_cfg.get("mt5", {})
+        initial_balance = float(_mt5_cfg.get("challenge_initial_balance", 100_000.0))
+        profit_target_pct = float(_mt5_cfg.get("profit_target_pct", 0.10))
+
+        # Prefer live broker equity from the heartbeat-written state key;
+        # fall back to initial_balance as a neutral placeholder when the
+        # loop has not run yet.
+        eq_raw = db.get_state("account_equity")
+        equity = float(eq_raw) if eq_raw else initial_balance
+
+        progress = load_ftmo_progress(
+            db=db,
+            provider="mt5",
+            current_equity=equity,
+            initial_balance=initial_balance,
+            profit_target_pct=profit_target_pct,
+        )
+        col1, col2, col3 = st.columns(3)
+        col1.metric(
+            "Distance to daily loss",
+            f"{progress['distance_to_daily_loss_pct']:.2%}",
+        )
+        col2.metric(
+            "Distance to overall loss",
+            f"{progress['distance_to_overall_loss_pct']:.2%}",
+        )
+        col3.metric(
+            "Profit to target",
+            f"{progress['profit_to_target_pct']:.0%}",
+        )
+        st.write(f"Daily loss baseline: ${progress['daily_loss_baseline']:,.2f}")
+        st.write(f"Daily loss floor: ${progress['daily_loss_floor']:,.2f}")
+        st.write(f"Overall loss floor: ${progress['overall_loss_floor']:,.2f}")
+    except Exception as e:
+        st.error(f"FTMO Compliance panel error: {e}")
 
 
 def _render_equity_curve(db: Database, starting_equity: float) -> None:
@@ -1192,6 +1252,8 @@ def _render_basic_view(
     _render_basic_hero(db, jm, status=status, pos=pos,
                        starting_equity=starting_equity)
 
+    _render_ftmo_panel(db, config)
+
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
         st.markdown("<p class='styled-subheader'>SPY · last 5 days (15m bars)</p>",
@@ -1269,6 +1331,8 @@ def _render_advanced_view(
         with st.container(border=True):
             _render_drift_card(db)
 
+    _render_ftmo_panel(db, config)
+
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     _render_action_panel(db, bus, jm, has_position=pos is not None,
                          is_live_mode=is_live_mode)
@@ -1322,7 +1386,10 @@ def main() -> None:
     env = env_check()
     autonomy = autonomy_state(db)
     pos = open_position_summary(db)
-    is_live_mode = "paper" not in config["broker"].get("base_url", "")
+    _b = config["broker"]
+    _p = _b.get("provider", "alpaca")
+    _ps = _b.get(_p, _b)
+    is_live_mode = "paper" not in _ps.get("base_url", _b.get("base_url", "paper"))
 
     # View selector — defaults to Basic. Persists across auto-refreshes
     # via the radio's session_state key so the operator's choice sticks.

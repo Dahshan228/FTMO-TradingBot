@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+"""FTMO compliance overlay.
+
+FTMO Swing rules (verified against published rules 2024+):
+- Max daily loss: 5% from baseline = max(prev-day close, initial balance)
+- Max overall loss: 10% from initial balance (never updates)
+- Consistency rule: no single trading day's profit can exceed 50% of
+  total challenge profit (warn-only — only enforced at payout)
+
+Baseline reset cadence: 17:00 Europe/Prague server time daily, capturing
+broker.get_account().equity at that moment as the new prev-day close.
+The reset job is wired in Task 11; this module only implements the
+pure-logic gates and the state holder.
+"""
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+
+@dataclass
+class FTMOCompliance:
+    initial_balance: float
+    profit_target_pct: float          # 0.10 phase 1, 0.05 phase 2, 0 funded
+    daily_loss_pct: float = 0.05
+    overall_loss_pct: float = 0.10
+
+    _prev_day_close_equity: float | None = field(default=None, init=False)
+
+    @property
+    def daily_loss_baseline(self) -> float:
+        if self._prev_day_close_equity is None:
+            return self.initial_balance
+        return max(self._prev_day_close_equity, self.initial_balance)
+
+    def update_daily_baseline(self, close_equity: float) -> None:
+        """Capture today's closing equity as tomorrow's baseline reference."""
+        self._prev_day_close_equity = close_equity
+
+    def check_daily_limit(self, equity: float) -> bool:
+        """True = OK to keep trading; False = daily-loss limit hit."""
+        floor = self.daily_loss_baseline * (1.0 - self.daily_loss_pct)
+        return equity > floor
+
+    def check_overall_limit(self, equity: float) -> bool:
+        """True = OK; False = overall-loss limit hit."""
+        floor = self.initial_balance * (1.0 - self.overall_loss_pct)
+        return equity > floor
+
+    def check_consistency(self, today_pnl: float, total_profit: float) -> bool:
+        """True = no violation; False = today's profit exceeds 50% of total.
+
+        Vacuously true when total_profit <= 0 (no profit accumulated yet).
+        Warn-only; never used to block trading.
+        """
+        if total_profit <= 0:
+            return True
+        return today_pnl <= 0.5 * total_profit
+
+    def progress(self, equity: float) -> dict:
+        daily_floor = self.daily_loss_baseline * (1.0 - self.daily_loss_pct)
+        overall_floor = self.initial_balance * (1.0 - self.overall_loss_pct)
+        target_dollars = self.initial_balance * self.profit_target_pct
+        return {
+            "equity": equity,
+            "daily_loss_baseline": self.daily_loss_baseline,
+            "daily_loss_floor": daily_floor,
+            "overall_loss_floor": overall_floor,
+            "distance_to_daily_loss_pct": (equity - daily_floor) / equity if equity else 0.0,
+            "distance_to_overall_loss_pct": (equity - overall_floor) / equity if equity else 0.0,
+            "profit_to_target_pct": (
+                (equity - self.initial_balance) / target_dollars if target_dollars else 0.0
+            ),
+        }
+
+    @classmethod
+    def from_store(
+        cls,
+        initial_balance: float,
+        profit_target_pct: float,
+        store: "FTMOStateStore",
+        daily_loss_pct: float = 0.05,
+        overall_loss_pct: float = 0.10,
+    ) -> "FTMOCompliance":
+        """Rehydrate an FTMOCompliance instance from a persisted store.
+
+        The prev_day_close_equity is loaded from the store so that the daily
+        loss baseline is restored correctly across process restarts.
+        """
+        fc = cls(
+            initial_balance=initial_balance,
+            profit_target_pct=profit_target_pct,
+            daily_loss_pct=daily_loss_pct,
+            overall_loss_pct=overall_loss_pct,
+        )
+        prev_close = store.load_prev_day_close()
+        if prev_close is not None:
+            fc._prev_day_close_equity = prev_close
+        return fc
+
+
+class FTMOStateStore:
+    """Persist and retrieve FTMO compliance state in the ``ftmo_state`` SQLite table.
+
+    All rows are scoped by ``provider`` so that multiple broker adapters can
+    share the same database without leaking state across accounts.
+    """
+
+    def __init__(self, db: "Database", provider: str = "mt5") -> None:  # type: ignore[name-defined]
+        self._db = db
+        self._provider = provider
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _set(self, key: str, value: str) -> None:
+        with self._db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO ftmo_state (provider, key, value, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(provider, key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (self._provider, key, value, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+
+    def _get(self, key: str) -> str | None:
+        with self._db.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT value FROM ftmo_state WHERE provider = ? AND key = ?",
+                (self._provider, key),
+            )
+            row = cursor.fetchone()
+            return row[0] if row else None
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def save_prev_day_close(self, equity: float) -> None:
+        """Persist the previous-day closing equity used as the daily loss baseline."""
+        self._set("prev_day_close_equity", str(equity))
+
+    def load_prev_day_close(self) -> float | None:
+        """Return the persisted previous-day closing equity, or None if unset."""
+        v = self._get("prev_day_close_equity")
+        return float(v) if v is not None else None
+
+    def save_daily_pnl_history(self, history: list[tuple[str, float]]) -> None:
+        """Persist daily PnL history as a JSON-encoded list of (date, pnl) tuples."""
+        self._set("daily_pnl_history", json.dumps(history))
+
+    def load_daily_pnl_history(self) -> list[tuple[str, float]]:
+        """Return the persisted daily PnL history, or an empty list if unset."""
+        v = self._get("daily_pnl_history")
+        if not v:
+            return []
+        return [tuple(item) for item in json.loads(v)]  # type: ignore[return-value]

@@ -10,20 +10,88 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from src.broker.adapter import AlpacaAdapter, BrokerAPIError
+from src.broker.adapter import BrokerAPIError
 from src.broker.calendar_updater import CalendarUpdater, FMPProvider
 from src.broker.control_bus import ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_loop import LiveTradingLoop
 from src.broker.metrics import TradeMetrics
 from src.broker.news_gate import NewsGate
-from src.broker.order_stream import AlpacaOrderStream, OrderEventStore
+from src.broker.order_stream import OrderEventStore
 from src.broker.state import StateManager
-from src.broker.stream import AlpacaBarStream
 from src.config import load_config
 from src.data.database import Database
 from src.execution.engine import ExecutionEngine
 from src.model.train import load_sizing_stats
+
+
+def get_active_broker_config(config: dict) -> dict:
+    """Return the broker-specific subdict for the currently-selected provider.
+
+    Lets call sites read provider-specific keys without conditional branching.
+    """
+    provider = config["broker"]["provider"]
+    return config["broker"][provider]
+
+
+def active_symbol(config: dict) -> str:
+    return get_active_broker_config(config)["symbol"]
+
+
+def make_broker(config: dict):
+    """Construct the broker adapter for the configured provider."""
+    provider = config["broker"]["provider"]
+    if provider == "alpaca":
+        from src.broker.adapter import AlpacaAdapter
+        # AlpacaAdapter reads config["broker"]["base_url"] etc. from a flat
+        # broker section — flatten the alpaca sub-dict up into broker.
+        flat = {**config, "broker": {**config["broker"], **config["broker"]["alpaca"]}}
+        return AlpacaAdapter(flat)
+    if provider == "mt5":
+        from src.broker.mt5_adapter import MT5Adapter
+        return MT5Adapter(config)
+    raise ValueError(f"Unknown provider: {provider}")
+
+
+def make_bar_stream(config: dict, *, api_key: str = "", secret_key: str = ""):
+    """Construct the bar stream for the configured provider."""
+    provider = config["broker"]["provider"]
+    live_cfg = config.get("live", {})
+    if not live_cfg.get("websocket", True):
+        return None
+    if provider == "alpaca":
+        from src.broker.stream import AlpacaBarStream
+        return AlpacaBarStream(
+            api_key=api_key,
+            secret_key=secret_key,
+            timeframe_minutes=live_cfg.get("bar_interval_minutes", 15),
+            feed=live_cfg.get("websocket_feed", "iex"),
+        )
+    if provider == "mt5":
+        from src.broker.mt5_stream import MT5BarStream
+        mt5_cfg = config["broker"]["mt5"]
+        return MT5BarStream(
+            symbol=mt5_cfg["symbol"],
+            timeframe=mt5_cfg["timeframe"],
+            poll_interval_s=mt5_cfg.get("bar_poll_interval_s", 5),
+        )
+    raise ValueError(f"Unknown provider: {provider}")
+
+
+def make_order_stream(config: dict, *, api_key: str = "", secret_key: str = "", paper: bool = True):
+    """Construct the order stream for the configured provider."""
+    provider = config["broker"]["provider"]
+    if provider == "alpaca":
+        from src.broker.order_stream import AlpacaOrderStream
+        return AlpacaOrderStream(api_key=api_key, secret_key=secret_key, paper=paper)
+    if provider == "mt5":
+        from src.broker.mt5_stream import MT5OrderStream
+        mt5_cfg = config["broker"]["mt5"]
+        return MT5OrderStream(
+            symbol=mt5_cfg["symbol"],
+            poll_interval_s=mt5_cfg.get("order_poll_interval_s", 2),
+        )
+    raise ValueError(f"Unknown provider: {provider}")
 
 
 def is_daily_state_stale(
@@ -153,7 +221,8 @@ def main() -> None:
     config = load_config()
 
     if args.live:
-        config["broker"]["base_url"] = "https://api.alpaca.markets"
+        # Override base_url in the alpaca sub-dict so make_broker flattens it correctly.
+        config["broker"].setdefault("alpaca", {})["base_url"] = "https://api.alpaca.markets"
         # Without a TTY (CI/CD, supervisor-launched, nohup) input() either
         # hangs forever or raises EOFError on stdin close. Detect the
         # non-interactive case and require an explicit env var instead so the
@@ -179,11 +248,11 @@ def main() -> None:
 
     mode = "LIVE" if args.live else "PAPER"
     logger.info(f"Starting SPY Trading Bot in {mode} mode")
-    logger.info(f"Symbol: {config['broker']['symbol']}")
-    logger.info(f"Timeframe: {config['broker']['timeframe']}")
+    logger.info(f"Symbol: {active_symbol(config)}")
+    logger.info(f"Timeframe: {get_active_broker_config(config)['timeframe']}")
     logger.info(f"Risk limits: {config['risk']['daily_loss_limit_pct']:.0%} daily / {config['risk']['kill_switch_pct']:.0%} kill switch")
 
-    broker = AlpacaAdapter(config)
+    broker = make_broker(config)
 
     db = Database(config["data"]["db_path"])
     db.create_tables()
@@ -287,7 +356,23 @@ def main() -> None:
         logger.warning(msg)
         notifier.send_error(msg, context="news_gate_stale")
 
-    state_manager = StateManager(db)
+    state_manager = StateManager(db, provider=config["broker"]["provider"])
+
+    ftmo_compliance = None
+    if config["broker"]["provider"] == "mt5":
+        from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+        mt5_cfg = config["broker"]["mt5"]
+        ftmo_store = FTMOStateStore(db, provider="mt5")
+        ftmo_compliance = FTMOCompliance.from_store(
+            initial_balance=float(mt5_cfg["challenge_initial_balance"]),
+            profit_target_pct=float(mt5_cfg.get("profit_target_pct", 0.10)),
+            store=ftmo_store,
+        )
+        logger.info(
+            f"FTMO compliance loaded: initial_balance={mt5_cfg['challenge_initial_balance']}, "
+            f"profit_target={mt5_cfg.get('profit_target_pct', 0.10):.0%}"
+        )
+
     metrics = TradeMetrics(db)
     control_bus = ControlBus(db)
     order_event_store = OrderEventStore(db)
@@ -432,7 +517,7 @@ def main() -> None:
         logger.info(f"Restored bar count: {initial_bar_count}")
 
     try:
-        broker_pos = broker.get_position(config["broker"]["symbol"])
+        broker_pos = broker.get_position(active_symbol(config))
     except BrokerAPIError as exc:
         logger.error(
             f"Startup reconciliation failed: broker.get_position raised {exc}. "
@@ -461,14 +546,13 @@ def main() -> None:
                 "be verified without equity. Resolve broker connectivity and retry."
             )
             sys.exit(1)
+    _active_bcfg = get_active_broker_config(config)
     reconcile_status, reconcile_message = reconcile_startup(
         saved_pos=saved_pos,
         broker_pos=broker_pos,
         sizing_equity=sizing_equity,
-        qty_tolerance=config.get("broker", {}).get("reconcile_qty_tolerance", 0),
-        price_tolerance_bps=config.get("broker", {}).get(
-            "reconcile_price_tolerance_bps", 25.0
-        ),
+        qty_tolerance=_active_bcfg.get("reconcile_qty_tolerance", 0),
+        price_tolerance_bps=_active_bcfg.get("reconcile_price_tolerance_bps", 25.0),
     )
     if reconcile_status == "halt":
         logger.error(reconcile_message)
@@ -490,30 +574,30 @@ def main() -> None:
         logger.warning("No model.path configured — signals will return 0.0")
 
     live_cfg = config.get("live", {})
-    use_stream = live_cfg.get("websocket", True)
     bar_stream = None
-    if use_stream:
-        try:
-            tf_minutes = live_cfg.get("bar_interval_minutes", 15)
+    try:
+        bar_stream = make_bar_stream(
+            config,
+            api_key=os.environ.get("ALPACA_API_KEY", ""),
+            secret_key=os.environ.get("ALPACA_SECRET_KEY", ""),
+        )
+        if bar_stream is not None:
+            provider = config["broker"]["provider"]
             feed = live_cfg.get("websocket_feed", "iex")
-            bar_stream = AlpacaBarStream(
-                api_key=os.environ["ALPACA_API_KEY"],
-                secret_key=os.environ["ALPACA_SECRET_KEY"],
-                timeframe_minutes=tf_minutes,
-                feed=feed,
-            )
-            logger.info(f"Websocket bar streaming enabled ({feed}, {tf_minutes}Min)")
-        except (KeyError, EnvironmentError) as e:
-            logger.warning(f"Websocket streaming disabled: {e}")
+            tf_minutes = live_cfg.get("bar_interval_minutes", 15)
+            logger.info(f"Bar streaming enabled (provider={provider}, feed={feed}, {tf_minutes}Min)")
+    except (KeyError, EnvironmentError) as e:
+        logger.warning(f"Bar streaming disabled: {e}")
 
     order_stream = None
     try:
-        order_stream = AlpacaOrderStream(
-            api_key=os.environ["ALPACA_API_KEY"],
-            secret_key=os.environ["ALPACA_SECRET_KEY"],
+        order_stream = make_order_stream(
+            config,
+            api_key=os.environ.get("ALPACA_API_KEY", ""),
+            secret_key=os.environ.get("ALPACA_SECRET_KEY", ""),
             paper=not args.live,
         )
-        logger.info("Order/fill stream enabled (TradingStream)")
+        logger.info("Order/fill stream enabled")
     except (KeyError, EnvironmentError) as e:
         logger.warning(f"Order stream disabled: {e}")
 
@@ -547,6 +631,7 @@ def main() -> None:
         initial_killed=restored_killed,
         initial_fetch_circuit_tripped=restored_fetch_circuit,
         initial_manual_pause=restored_manual_pause,
+        ftmo_compliance=ftmo_compliance,
     )
 
     loop.start()

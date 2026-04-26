@@ -45,14 +45,16 @@ class Position:
     entry_time: datetime
     size: float
     stop_state: StopState
-    # Actual share count held — set by the live loop's fill adjuster and
-    # decremented on partial closes. Stable across restarts so startup
-    # reconciliation can compare broker qty directly instead of reconstructing
-    # via ``size × current_equity / entry_price`` (which drifts with MTM).
-    # Default 0 preserves backwards compat with legacy DB rows / tests that
+    # Actual qty held -- shares (int-valued for Alpaca) or lots (fractional
+    # for MT5). Float to support both. Decremented on partial closes.
+    # Default 0.0 preserves backwards compat with legacy DB rows / tests that
     # don't populate it; reconcile_startup falls back to the equity formula
     # when qty is 0.
-    qty: int = 0
+    qty: float = 0.0
+    # Broker-side reference for the open position. For MT5, this is the
+    # ticket string used by modify_stops. For Alpaca, this stays None --
+    # Alpaca doesn't use a per-position handle for stop modification.
+    broker_ref: str | None = None
 
 
 @dataclass
@@ -63,6 +65,12 @@ class TradeProposal:
 
     # Enter fields
     new_position: Optional[Position] = None
+    # Stop levels for broker-side SL/TP attachment at order time. Mirrors
+    # new_position.stop_state.sl_price / tp_price but lifted to TradeProposal
+    # so the broker layer doesn't reach into StopState. Both None -> no
+    # broker-side SL/TP (Alpaca path).
+    sl_price: float | None = None
+    tp_price: float | None = None
 
     # Close fields
     exit_price: float = 0.0
@@ -73,10 +81,9 @@ class TradeProposal:
     close_equity_frac: float = 0.0    # absolute fraction of equity closed
     partial_fraction: float = 0.0     # fraction of current position closed (partial only)
     new_stop_state: Optional[StopState] = None  # updated stop state (partial close only)
-    # Actual share count closed by this proposal — set by live loop before
-    # commit so engine decrements Position.qty in lockstep with the broker.
-    # 0 means "derive from partial_fraction" (engine-only path / backtest).
-    close_qty: int = 0
+    # Actual qty closed -- shares or lots. 0 means "derive from
+    # partial_fraction" (engine-only path / backtest).
+    close_qty: float = 0.0
 
 
 class ExecutionEngine:
@@ -534,8 +541,8 @@ class ExecutionEngine:
             # the live loop uses (int(fraction * qty)), so backtest and live
             # stay in sync.
             if pos.qty > 0:
-                closed = p.close_qty if p.close_qty > 0 else int(p.partial_fraction * pos.qty)
-                pos.qty = max(0, pos.qty - closed)
+                closed = p.close_qty if p.close_qty > 0 else float(p.partial_fraction) * float(pos.qty)
+                pos.qty = max(0.0, float(pos.qty) - closed)
 
     # ------------------------------------------------------------------
     # Back-compat helper used by the live loop's force-close path.

@@ -53,8 +53,41 @@ class Database:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL DEFAULT 'alpaca',
+                side TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                entry_bar INTEGER NOT NULL,
+                entry_time TEXT NOT NULL,
+                size REAL NOT NULL,
+                qty REAL NOT NULL DEFAULT 0.0,
+                sl_price REAL NOT NULL,
+                tp_price REAL NOT NULL,
+                atr REAL NOT NULL,
+                broker_ref TEXT,
+                stop_state_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS ftmo_state (
+                provider TEXT NOT NULL DEFAULT 'mt5',
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider, key)
+            );
         """)
         self.conn.commit()
+
+    def get_connection(self):
+        """Return the underlying SQLite connection as a context manager.
+
+        Callers use ``with db.get_connection() as conn:`` to get an implicit
+        BEGIN/COMMIT around their statements (or ROLLBACK on exception), which
+        is the standard sqlite3 connection context-manager behaviour.
+        """
+        return self.conn
 
     def insert_bars(self, df: pd.DataFrame):
         records = df.to_records(index=False)

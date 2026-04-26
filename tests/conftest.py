@@ -29,3 +29,55 @@ def tmp_db():
     """Temporary SQLite database path."""
     with tempfile.TemporaryDirectory() as d:
         yield str(Path(d) / "test.db")
+
+
+import sys
+from unittest.mock import MagicMock
+
+
+@pytest.fixture
+def mock_mt5():
+    """Stub the MetaTrader5 module so tests run on non-Windows.
+
+    Returns the MagicMock so individual tests can configure return values
+    on initialize/login/copy_rates_*/order_send/positions_get/etc.
+    """
+    mt5 = MagicMock()
+    # Sensible defaults so __init__ paths succeed
+    mt5.initialize.return_value = True
+    mt5.login.return_value = True
+    mt5.last_error.return_value = (0, "no error")
+    # Constants used by MT5Adapter
+    mt5.TIMEFRAME_M1 = 1
+    mt5.TIMEFRAME_M5 = 5
+    mt5.TIMEFRAME_M15 = 15
+    mt5.TIMEFRAME_M30 = 30
+    mt5.TIMEFRAME_H1 = 60
+    mt5.TIMEFRAME_D1 = 1440
+    mt5.ORDER_TYPE_BUY = 0
+    mt5.ORDER_TYPE_SELL = 1
+    mt5.POSITION_TYPE_BUY = 0
+    mt5.POSITION_TYPE_SELL = 1
+    mt5.TRADE_ACTION_DEAL = 1
+    mt5.TRADE_ACTION_SLTP = 7
+    mt5.TRADE_ACTION_REMOVE = 8
+    mt5.ORDER_FILLING_IOC = 1
+    mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING = 0
+    mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING = 2
+    mt5.TRADE_RETCODE_DONE = 10009
+    mt5.TRADE_RETCODE_REQUOTE = 10004
+    mt5.TRADE_RETCODE_CONNECTION = 10031
+    mt5.TRADE_RETCODE_INVALID_VOLUME = 10014
+    mt5.TRADE_RETCODE_NO_MONEY = 10019
+    mt5.TRADE_RETCODE_MARKET_CLOSED = 10018
+
+    # Sensible default account_info so test files don't all need to set it
+    from types import SimpleNamespace
+    mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+
+    sys.modules["MetaTrader5"] = mt5
+    yield mt5
+    del sys.modules["MetaTrader5"]

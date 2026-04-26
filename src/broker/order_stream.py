@@ -24,8 +24,8 @@ class OrderEvent:
     event_type: str          # "new", "partial_fill", "fill", "canceled", "rejected", "expired", "replaced"
     symbol: str
     side: str                # "buy" | "sell"
-    qty: int                 # ordered qty
-    filled_qty: int          # cumulative filled
+    qty: float               # ordered qty (float to support fractional MT5 lots; integer for Alpaca shares)
+    filled_qty: float        # cumulative filled (float to support fractional MT5 lots)
     filled_avg_price: float | None
     status: str              # "new", "filled", "partially_filled", "canceled", "rejected", "expired"
     timestamp: datetime
@@ -44,8 +44,8 @@ class OrderEventStore:
                 event_type TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 side TEXT NOT NULL,
-                qty INTEGER NOT NULL,
-                filled_qty INTEGER NOT NULL,
+                qty REAL NOT NULL,
+                filled_qty REAL NOT NULL,
                 filled_avg_price REAL,
                 status TEXT NOT NULL,
                 timestamp TEXT NOT NULL

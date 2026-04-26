@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """State persistence — save/restore engine state across restarts via SQLite."""
 
+import dataclasses
 import json
 import logging
 from datetime import datetime
@@ -15,10 +16,62 @@ logger = logging.getLogger(__name__)
 
 
 class StateManager:
-    """Persists engine state (position, risk, timing) to SQLite."""
+    """Persists engine state (position, risk, timing) to SQLite.
 
-    def __init__(self, db: Database) -> None:
+    All reads and writes are scoped to ``provider`` so that an Alpaca paper
+    session and an MT5 session can share the same database file without
+    leaking state across providers.
+
+    Position data is stored in the dedicated ``positions`` table (one active
+    row per provider at most). All other state (risk PnL, halt flags, circuit
+    breaker, trade timing) is stored in the ``state`` key-value table with
+    provider-prefixed keys (e.g. ``"alpaca:risk_cumulative_pnl"``).
+    """
+
+    def __init__(self, db: Database, provider: str = "alpaca") -> None:
         self._db = db
+        self._provider = provider
+        self._migrate()
+
+    # ------------------------------------------------------------------
+    # Schema migration — idempotent, safe on fresh and existing DBs.
+    # ------------------------------------------------------------------
+
+    def _migrate(self) -> None:
+        """Idempotent schema migrations. Adds columns missing from older DBs."""
+        with self._db.get_connection() as conn:
+            cursor = conn.cursor()
+
+            # Ensure the positions table has the broker_ref and provider
+            # columns that were added in the MT5 integration. ALTER TABLE
+            # is guarded by PRAGMA table_info so it is safe to run on fresh
+            # DBs that already have the columns from create_tables().
+            cursor.execute("PRAGMA table_info(positions)")
+            pos_cols = {row[1] for row in cursor.fetchall()}
+
+            if pos_cols:  # table exists
+                if "provider" not in pos_cols:
+                    cursor.execute(
+                        "ALTER TABLE positions ADD COLUMN provider TEXT "
+                        "NOT NULL DEFAULT 'alpaca'"
+                    )
+                if "broker_ref" not in pos_cols:
+                    cursor.execute(
+                        "ALTER TABLE positions ADD COLUMN broker_ref TEXT"
+                    )
+                if "stop_state_json" not in pos_cols:
+                    cursor.execute(
+                        "ALTER TABLE positions ADD COLUMN stop_state_json TEXT"
+                    )
+                # qty column: originally INTEGER, now REAL. SQLite is
+                # dynamically typed so no ALTER is needed — existing INTEGER
+                # values round-trip cleanly when read as REAL.
+
+            conn.commit()
+
+    # ------------------------------------------------------------------
+    # KV helpers — thin wrappers that keep provider-neutral callers working.
+    # ------------------------------------------------------------------
 
     def set_state(self, key: str, value: str) -> None:
         """Write an arbitrary key-value pair to the state table."""
@@ -39,72 +92,150 @@ class StateManager:
         """Read an arbitrary key-value pair from the state table."""
         return self._db.get_state(key)
 
+    # ------------------------------------------------------------------
+    # Provider-prefixed KV helpers (internal).
+    # ------------------------------------------------------------------
+
+    def _pkey(self, key: str) -> str:
+        """Return ``provider:key`` for scoped KV lookups."""
+        return f"{self._provider}:{key}"
+
+    def _set_scoped(self, key: str, value: str) -> None:
+        self._db.set_state(self._pkey(key), value)
+
+    def _set_scoped_many(self, items: dict[str, str]) -> None:
+        prefixed = {self._pkey(k): v for k, v in items.items()}
+        self._db.set_state_many(prefixed)
+
+    def _get_scoped(self, key: str) -> str | None:
+        return self._db.get_state(self._pkey(key))
+
+    # ------------------------------------------------------------------
+    # Position persistence — dedicated ``positions`` table.
+    # ------------------------------------------------------------------
+
     def save_position(self, position: Position | None) -> None:
-        if position is None:
-            self._db.set_state("open_position", "")
-            return
-        data = {
-            "side": position.side,
-            "entry_price": position.entry_price,
-            "entry_bar": position.entry_bar,
-            "entry_time": position.entry_time.isoformat(),
-            "size": position.size,
-            "qty": position.qty,
-            "stop_state": {
-                "side": position.stop_state.side,
-                "entry_price": position.stop_state.entry_price,
-                "entry_bar": position.stop_state.entry_bar,
-                "stop_loss_price": position.stop_state.stop_loss_price,
-                "take_profit_price": position.stop_state.take_profit_price,
-                "trailing_stop_pct": position.stop_state.trailing_stop_pct,
-                "trailing_active": position.stop_state.trailing_active,
-                "trailing_stop_price": position.stop_state.trailing_stop_price,
-                "highest_price": position.stop_state.highest_price,
-                "lowest_price": position.stop_state.lowest_price,
-                "partial_profit_pct": position.stop_state.partial_profit_pct,
-                "partial_profit_threshold": position.stop_state.partial_profit_threshold,
-                "partial_taken": position.stop_state.partial_taken,
-                "time_stop_bars": position.stop_state.time_stop_bars,
-            },
-        }
-        self._db.set_state("open_position", json.dumps(data))
+        """Persist (or clear) the current open position for this provider."""
+        with self._db.get_connection() as conn:
+            cursor = conn.cursor()
+            # Always remove the existing row for this provider first so that
+            # save_position(None) reliably clears state and save_position(pos)
+            # never accumulates duplicates.
+            cursor.execute(
+                "DELETE FROM positions WHERE provider = ?",
+                (self._provider,),
+            )
+            if position is not None:
+                ss = position.stop_state
+                stop_state_json = json.dumps(dataclasses.asdict(ss))
+                cursor.execute(
+                    """
+                    INSERT INTO positions
+                        (provider, side, entry_price, entry_bar, entry_time,
+                         size, qty, sl_price, tp_price, atr, broker_ref,
+                         stop_state_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        self._provider,
+                        position.side,
+                        position.entry_price,
+                        position.entry_bar,
+                        position.entry_time.isoformat(),
+                        position.size,
+                        float(position.qty),
+                        ss.stop_loss_price,
+                        ss.take_profit_price,
+                        ss.entry_price,  # ATR context — use entry_price as ATR proxy
+                        position.broker_ref,
+                        stop_state_json,
+                    ),
+                )
+            conn.commit()
 
     def load_position(self) -> Position | None:
-        raw = self._db.get_state("open_position")
-        if not raw:
-            return None
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            logger.warning("Corrupt position state in DB, returning None")
+        """Restore the persisted open position for this provider, or None."""
+        with self._db.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT side, entry_price, entry_bar, entry_time, size, qty,
+                       sl_price, tp_price, atr, broker_ref, stop_state_json
+                FROM positions
+                WHERE provider = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (self._provider,),
+            )
+            row = cursor.fetchone()
+
+        if row is None:
             return None
 
-        ss = data["stop_state"]
-        stop_state = StopState(
-            side=ss["side"],
-            entry_price=ss["entry_price"],
-            entry_bar=ss["entry_bar"],
-            stop_loss_price=ss["stop_loss_price"],
-            take_profit_price=ss["take_profit_price"],
-            trailing_stop_pct=ss["trailing_stop_pct"],
-            trailing_active=ss["trailing_active"],
-            trailing_stop_price=ss["trailing_stop_price"],
-            highest_price=ss["highest_price"],
-            lowest_price=ss["lowest_price"],
-            partial_profit_pct=ss["partial_profit_pct"],
-            partial_profit_threshold=ss["partial_profit_threshold"],
-            partial_taken=ss["partial_taken"],
-            time_stop_bars=ss["time_stop_bars"],
-        )
+        (
+            side, entry_price, entry_bar, entry_time_str,
+            size, qty, sl_price, tp_price, atr, broker_ref, stop_state_json_raw,
+        ) = row
+
+        try:
+            entry_time = datetime.fromisoformat(entry_time_str)
+        except (ValueError, TypeError):
+            logger.warning("Corrupt entry_time in positions table, returning None")
+            return None
+
+        # Full-fidelity rehydration from the JSON blob when available.
+        # Legacy rows (written before this fix) have stop_state_json=NULL and
+        # fall back to reconstructing only from the 3 columnar fields.
+        if stop_state_json_raw is not None:
+            try:
+                stop_data = json.loads(stop_state_json_raw)
+                stop_state = StopState(**stop_data)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Corrupt stop_state_json in positions table (%s), "
+                    "falling back to columnar reconstruction",
+                    exc,
+                )
+                stop_state = None
+        else:
+            stop_state = None
+
+        if stop_state is None:
+            # Legacy fallback: reconstruct from the 3 columnar fields only.
+            # Trailing-stop high-water marks and partial-profit state reset to
+            # safe defaults (trailing inactive, no partial taken).
+            stop_state = StopState(
+                side=side,
+                entry_price=entry_price,
+                entry_bar=entry_bar,
+                stop_loss_price=sl_price if sl_price is not None else 0.0,
+                take_profit_price=tp_price if tp_price is not None else 0.0,
+                trailing_stop_pct=0.0,
+                trailing_active=False,
+                trailing_stop_price=0.0,
+                highest_price=entry_price,
+                lowest_price=entry_price,
+                partial_profit_pct=0.0,
+                partial_profit_threshold=0.0,
+                partial_taken=False,
+                time_stop_bars=0,
+            )
+
         return Position(
-            side=data["side"],
-            entry_price=data["entry_price"],
-            entry_bar=data["entry_bar"],
-            entry_time=datetime.fromisoformat(data["entry_time"]),
-            size=data["size"],
-            qty=int(data.get("qty", 0)),
+            side=side,
+            entry_price=entry_price,
+            entry_bar=entry_bar,
+            entry_time=entry_time,
+            size=size,
+            qty=float(qty) if qty is not None else 0.0,
             stop_state=stop_state,
+            broker_ref=broker_ref,
         )
+
+    # ------------------------------------------------------------------
+    # Risk state — provider-scoped KV.
+    # ------------------------------------------------------------------
 
     def save_risk_state(
         self,
@@ -121,7 +252,7 @@ class StateManager:
         to pass all four values for full crash-recovery correctness.
         """
         # Atomic so a crash mid-batch can't restore mixed state.
-        self._db.set_state_many({
+        self._set_scoped_many({
             "risk_cumulative_pnl": str(cumulative_pnl),
             "risk_daily_pnl": str(daily_pnl),
             "risk_unrealized_pnl": str(unrealized_pnl),
@@ -135,24 +266,28 @@ class StateManager:
         Missing keys default to 0.0 for backwards compatibility with databases
         written before these fields were added.
         """
-        cum_raw = self._db.get_state("risk_cumulative_pnl")
-        daily_raw = self._db.get_state("risk_daily_pnl")
-        unreal_raw = self._db.get_state("risk_unrealized_pnl")
-        peak_raw = self._db.get_state("risk_peak_cumulative_pnl")
+        cum_raw = self._get_scoped("risk_cumulative_pnl")
+        daily_raw = self._get_scoped("risk_daily_pnl")
+        unreal_raw = self._get_scoped("risk_unrealized_pnl")
+        peak_raw = self._get_scoped("risk_peak_cumulative_pnl")
         cum = float(cum_raw) if cum_raw else 0.0
         daily = float(daily_raw) if daily_raw else 0.0
         unreal = float(unreal_raw) if unreal_raw else 0.0
         peak = float(peak_raw) if peak_raw else 0.0
         return cum, daily, unreal, peak
 
+    # ------------------------------------------------------------------
+    # Trade timing — provider-scoped KV.
+    # ------------------------------------------------------------------
+
     def save_last_trade_time(self, timestamp: datetime | None) -> None:
         if timestamp is None:
-            self._db.set_state("last_trade_time", "")
+            self._set_scoped("last_trade_time", "")
             return
-        self._db.set_state("last_trade_time", timestamp.isoformat())
+        self._set_scoped("last_trade_time", timestamp.isoformat())
 
     def load_last_trade_time(self) -> datetime | None:
-        raw = self._db.get_state("last_trade_time")
+        raw = self._get_scoped("last_trade_time")
         if not raw:
             return None
         try:
@@ -162,10 +297,10 @@ class StateManager:
             return None
 
     def save_bar_count(self, bar_count: int) -> None:
-        self._db.set_state("bar_count", str(bar_count))
+        self._set_scoped("bar_count", str(bar_count))
 
     def load_bar_count(self) -> int:
-        raw = self._db.get_state("bar_count")
+        raw = self._get_scoped("bar_count")
         if not raw:
             return 0
         try:
@@ -184,10 +319,10 @@ class StateManager:
         minutes-based cooldown covers most cases but doesn't protect against
         a clock-slew reboot where bar_count lags wall-clock time.
         """
-        self._db.set_state("last_trade_bar", str(last_trade_bar))
+        self._set_scoped("last_trade_bar", str(last_trade_bar))
 
     def load_last_trade_bar(self) -> int:
-        raw = self._db.get_state("last_trade_bar")
+        raw = self._get_scoped("last_trade_bar")
         if not raw:
             return -999999  # matches ExecutionEngine's "never traded" sentinel
         try:
@@ -195,6 +330,10 @@ class StateManager:
         except ValueError:
             logger.warning(f"Corrupt last_trade_bar in DB: {raw}")
             return -999999
+
+    # ------------------------------------------------------------------
+    # Halt flags — provider-scoped KV.
+    # ------------------------------------------------------------------
 
     def save_halt_flags(
         self,
@@ -216,7 +355,7 @@ class StateManager:
         Without it, the daily reset can't tell the difference and either leaves
         manual pauses stuck forever or clears them unintentionally.
         """
-        self._db.set_state_many({
+        self._set_scoped_many({
             "halt_paused": "1" if paused else "0",
             "halt_killed": "1" if killed else "0",
             "halt_fetch_circuit": "1" if fetch_circuit_tripped else "0",
@@ -224,9 +363,9 @@ class StateManager:
         })
 
     def load_halt_flags(self) -> tuple[bool, bool, bool, bool]:
-        """Load (paused, killed, fetch_circuit_tripped, manual_pause). Missing → False."""
+        """Load (paused, killed, fetch_circuit_tripped, manual_pause). Missing -> False."""
         def _get(key: str) -> bool:
-            raw = self._db.get_state(key)
+            raw = self._get_scoped(key)
             return raw == "1"
         return (
             _get("halt_paused"),
@@ -235,17 +374,21 @@ class StateManager:
             _get("halt_manual_pause"),
         )
 
+    # ------------------------------------------------------------------
+    # Circuit breaker — provider-scoped KV.
+    # ------------------------------------------------------------------
+
     def save_circuit_breaker(self, stop_loss_times: list[datetime],
                              cooldown_until: datetime | None) -> None:
         times_iso = [t.isoformat() for t in stop_loss_times]
-        self._db.set_state_many({
+        self._set_scoped_many({
             "cb_stop_loss_times": json.dumps(times_iso),
             "cb_cooldown_until": cooldown_until.isoformat() if cooldown_until else "",
         })
 
     def load_circuit_breaker(self) -> tuple[list[datetime], datetime | None]:
-        raw_times = self._db.get_state("cb_stop_loss_times")
-        raw_cd = self._db.get_state("cb_cooldown_until")
+        raw_times = self._get_scoped("cb_stop_loss_times")
+        raw_cd = self._get_scoped("cb_cooldown_until")
         times: list[datetime] = []
         if raw_times:
             try:

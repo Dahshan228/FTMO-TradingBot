@@ -36,9 +36,38 @@ MIN_BACKOFF_S = 30.0
 MAX_BACKOFF_S = 300.0
 MAX_RESTARTS_PER_HOUR = 10
 BRAKE_WINDOW_S = 3600.0
+MT5_HEALTH_POLL_S = 30.0
 
 
-def _run_once(extra_args: list[str], child_handle: dict) -> int:
+def _check_mt5_health(config: dict) -> bool:
+    """Return True if MT5 is healthy or not in use; False if terminal disconnected.
+
+    Called periodically from the supervisor wait loop. When the terminal
+    reports disconnected (terminal_info() returns None) the supervisor
+    terminates the child so it restarts fresh — MT5 reconnects on the next
+    initialize() call inside MT5Adapter.__init__.
+
+    Returns True (healthy / skip) in these cases:
+    - provider != "mt5"
+    - MetaTrader5 package not importable (non-Windows host, or not installed)
+    - Any unexpected exception from the terminal_info() call
+
+    Returns False only when the package is importable AND terminal_info()
+    explicitly returns None, which the MT5 API uses to signal disconnection.
+    """
+    if config.get("broker", {}).get("provider") != "mt5":
+        return True
+    try:
+        import MetaTrader5 as mt5
+        if mt5.terminal_info() is None:
+            return False
+        return True
+    except Exception as exc:
+        logger.warning(f"MT5 health check failed: {exc}")
+        return True  # don't trigger restart on import error
+
+
+def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
     """Launch the main loop in a subprocess, forward signals, return exit code.
 
     The subprocess handle is published to ``child_handle["proc"]`` so the
@@ -48,13 +77,41 @@ def _run_once(extra_args: list[str], child_handle: dict) -> int:
     keeps running orphaned. The dashboard then SIGKILLs the supervisor
     after the grace window but the child survives, so the heartbeat keeps
     pulsing and the LIVE badge never clears.
+
+    When provider=mt5, the terminal connection is checked every
+    MT5_HEALTH_POLL_S seconds. If the terminal reports disconnected, the
+    child is terminated so the supervisor can restart it (MT5Adapter
+    re-initializes on __init__).
     """
     cmd = [sys.executable, "-m", "src.broker.main", *extra_args]
     logger.info(f"Launching: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd)
     child_handle["proc"] = proc
     try:
-        return proc.wait()
+        last_health_check = time.monotonic()
+        while True:
+            # Poll every second so we remain responsive to the shutdown flag
+            # and can run periodic health checks without blocking.
+            try:
+                code = proc.wait(timeout=1.0)
+                return code
+            except subprocess.TimeoutExpired:
+                pass
+
+            now = time.monotonic()
+            if now - last_health_check >= MT5_HEALTH_POLL_S:
+                last_health_check = now
+                if not _check_mt5_health(config):
+                    logger.error(
+                        "MT5 terminal disconnected (terminal_info() returned None). "
+                        "Terminating child process so supervisor can restart it."
+                    )
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    return -2  # distinct exit code so reason is clear in logs
     except KeyboardInterrupt:
         proc.send_signal(signal.SIGINT)
         try:
@@ -157,7 +214,7 @@ def main() -> int:
 
     while not shutdown["flag"]:
         start = time.monotonic()
-        code = _run_once(extra, child_handle)
+        code = _run_once(extra, child_handle, config)
         elapsed = time.monotonic() - start
 
         if shutdown["flag"]:
@@ -170,6 +227,8 @@ def main() -> int:
 
         restart_count += 1
         reason = f"exit_code={code}"
+        if code == -2:
+            reason = "mt5_terminal_disconnected"
         _record_restart(db_path, restart_count, reason)
 
         now = time.monotonic()

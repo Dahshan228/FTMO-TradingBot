@@ -19,8 +19,8 @@ class Order:
     id: str
     symbol: str
     side: str          # "buy" or "sell"
-    qty: int
-    filled_qty: int
+    qty: float
+    filled_qty: float
     status: str        # "new", "filled", "partially_filled", "canceled", "rejected"
     filled_avg_price: float | None = None
 
@@ -28,7 +28,7 @@ class Order:
 @dataclass
 class BrokerPosition:
     symbol: str
-    qty: int
+    qty: float
     side: str          # "long" or "short"
     avg_entry_price: float
     current_price: float
@@ -98,7 +98,7 @@ class BrokerAdapter(ABC):
     def submit_order(
         self,
         side: str,
-        qty: int,
+        qty: float,
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
@@ -134,6 +134,47 @@ class BrokerAdapter(ABC):
         """Return DataFrame with columns: timestamp, open, high, low, close, volume."""
         ...
 
+    def modify_stops(
+        self,
+        position_ref: str,
+        sl: float | None = None,
+        tp: float | None = None,
+    ) -> None:
+        """Modify the SL/TP attached to an open position at the broker.
+
+        Base is a no-op: Alpaca manages stops in software and does not
+        need broker-side SL/TP attachment. MT5Adapter overrides this with
+        a position_modify call to the broker.
+        """
+        return
+
+    def quantize_size(
+        self,
+        size_frac: float,
+        equity: float,
+        price: float,
+    ) -> float:
+        """Convert a fraction-of-equity into broker-native order quantity.
+
+        Returns 0.0 if the resulting size is below the broker's minimum
+        increment -- callers skip the entry when this returns 0.0.
+
+        Default behavior: share-based ``float(int(size_frac * equity / price))``.
+        Subclasses override for instrument-specific quantization
+        (e.g. lot rounding for MT5).
+        """
+        notional = size_frac * equity
+        return float(int(notional / price))
+
+    def min_order_qty(self) -> float:
+        """Minimum tradeable quantity in broker-native units.
+
+        Returns 1.0 for share-based brokers (Alpaca). MT5Adapter overrides this
+        with symbol_info.volume_min so the close path can detect positions that
+        are too small to partially close.
+        """
+        return 1.0
+
 
 class AlpacaAdapter(BrokerAdapter):
     """Alpaca broker adapter using alpaca-py SDK."""
@@ -160,7 +201,7 @@ class AlpacaAdapter(BrokerAdapter):
     def submit_order(
         self,
         side: str,
-        qty: int,
+        qty: float,
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
@@ -178,7 +219,7 @@ class AlpacaAdapter(BrokerAdapter):
 
         request = MarketOrderRequest(
             symbol=symbol,
-            qty=qty,
+            qty=int(qty),  # Alpaca SDK expects integer share count
             side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
             time_in_force=TimeInForce.DAY if time_in_force == "day" else TimeInForce.GTC,
             client_order_id=client_order_id,

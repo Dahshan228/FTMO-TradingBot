@@ -93,8 +93,45 @@ def signal_distribution_df(db: Database, n_days: int = 30) -> pd.DataFrame:
     return df
 
 
-def open_position_summary(db: Database) -> Optional[dict]:
-    """Flatten the saved position state for display."""
+def open_position_summary(db: Database, provider: str = "alpaca") -> Optional[dict]:
+    """Flatten the saved position state for display.
+
+    Reads from the ``positions`` table (introduced in the MT5/FTMO integration)
+    which supports provider scoping. Falls back to the legacy JSON KV entry
+    ``open_position`` for databases that have not been migrated yet.
+    """
+    try:
+        row = db.conn.execute(
+            """
+            SELECT side, entry_price, entry_time, size, sl_price, tp_price,
+                   broker_ref
+            FROM positions
+            WHERE provider = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (provider,),
+        ).fetchone()
+        if row is not None:
+            side, entry_price, entry_time, size, sl_price, tp_price, broker_ref = row
+            return {
+                "side": side,
+                "entry_price": entry_price,
+                "entry_time": entry_time,
+                "size": size,
+                "stop_loss": sl_price,
+                "take_profit": tp_price,
+                "trailing_active": False,
+                "trailing_stop": None,
+                "partial_taken": False,
+                "broker_ref": broker_ref,
+            }
+        # Table exists but no position row for this provider — do NOT fall through
+        # to the legacy KV path, which could surface a stale pre-migration entry.
+        return None
+    except Exception:
+        pass
+
+    # Legacy path: JSON blob in the KV state table.
     raw = db.get_state("open_position")
     if not raw:
         return None
@@ -113,12 +150,19 @@ def open_position_summary(db: Database) -> Optional[dict]:
         "trailing_active": ss.get("trailing_active"),
         "trailing_stop": ss.get("trailing_stop_price"),
         "partial_taken": ss.get("partial_taken"),
+        "broker_ref": None,
     }
 
 
-def risk_state(db: Database) -> dict:
-    cum_raw = db.get_state("risk_cumulative_pnl")
-    daily_raw = db.get_state("risk_daily_pnl")
+def risk_state(db: Database, provider: str = "alpaca") -> dict:
+    """Load risk state for the given provider.
+
+    Keys are stored with a provider prefix (e.g. ``"alpaca:risk_cumulative_pnl"``)
+    since the MT5/FTMO integration added provider scoping. Falls back to
+    unprefixed keys for legacy databases that pre-date the migration.
+    """
+    cum_raw = db.get_state(f"{provider}:risk_cumulative_pnl") or db.get_state("risk_cumulative_pnl")
+    daily_raw = db.get_state(f"{provider}:risk_daily_pnl") or db.get_state("risk_daily_pnl")
     return {
         "cumulative_pnl": float(cum_raw) if cum_raw else 0.0,
         "daily_pnl": float(daily_raw) if daily_raw else 0.0,
@@ -516,6 +560,27 @@ def autonomy_state(db: Database) -> dict:
         "adaptive_value": _f("adaptive_threshold_value"),
         "adaptive_sharpe": _f("adaptive_threshold_sharpe"),
     }
+
+
+def load_ftmo_progress(
+    db,
+    provider: str,
+    current_equity: float,
+    initial_balance: float,
+    profit_target_pct: float,
+) -> dict:
+    """Compute FTMO progress + risk-distance metrics for the dashboard panel.
+
+    Pure data function — testable without Streamlit.
+    """
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+    store = FTMOStateStore(db, provider=provider)
+    fc = FTMOCompliance.from_store(
+        initial_balance=initial_balance,
+        profit_target_pct=profit_target_pct,
+        store=store,
+    )
+    return fc.progress(current_equity)
 
 
 def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:

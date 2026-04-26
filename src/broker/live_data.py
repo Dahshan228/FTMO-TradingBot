@@ -75,6 +75,12 @@ class MultiTickerFetcher:
     # cold start otherwise zeros the cache and any simultaneous yfinance
     # outage trips the fetch circuit before the loop can trade.
     cache_dir: str | None = None
+    # Data source for the primary ticker. "yfinance" (default) preserves the
+    # existing behaviour. "mt5" routes the primary ticker through MT5
+    # copy_rates_range (D1) so SPY-equivalent CFDs (e.g. US500) can feed the
+    # feature engine without depending on yfinance for the signal ticker.
+    # Secondary/macro tickers always use yfinance regardless of this setting.
+    primary_source: str = "yfinance"
     _cache: dict[str, pd.DataFrame] = field(default_factory=dict, init=False, repr=False)
     _cache_dates: dict[str, date] = field(default_factory=dict, init=False, repr=False)
     _cached_on: date | None = field(default=None, init=False, repr=False)
@@ -154,7 +160,20 @@ class MultiTickerFetcher:
         for ticker in self.tickers:
             is_primary = ticker == primary
             attempts = self.primary_max_attempts if is_primary else 1
-            df = self._fetch_with_retry(ticker, start, attempts)
+            if is_primary and self.primary_source == "mt5":
+                from datetime import date as _date
+                from src.data.mt5_fetcher import fetch_historical_mt5
+                _start_date = (datetime.now(self.tz) - timedelta(days=self.lookback_days)).date()
+                _end_date = datetime.now(self.tz).date()
+                try:
+                    df = fetch_historical_mt5(ticker, timeframe="D1", start=_start_date, end=_end_date)
+                except Exception as exc:
+                    logger.warning(f"MT5 fetch failed for primary {ticker}: {exc}")
+                    df = None
+                if df is not None and df.empty:
+                    df = None
+            else:
+                df = self._fetch_with_retry(ticker, start, attempts)
 
             if df is None or getattr(df, "empty", True):
                 cached, cached_age = self._cached_copy(ticker, today)

@@ -86,19 +86,17 @@ class TestPositionPersistence:
         assert loaded.qty == 17
 
     def test_qty_defaults_to_zero_for_legacy_rows(self):
-        # Legacy rows written before the qty field was added have no "qty"
-        # key — load must default to 0 so reconcile falls back to the equity
-        # formula instead of crashing.
-        import json
+        # Legacy rows written before the qty field was added stored qty=0
+        # or NULL — load must default to 0 so reconcile falls back to the
+        # equity formula instead of crashing.
         db = _make_db()
         mgr = StateManager(db)
         pos = _make_position()
         mgr.save_position(pos)
-        # Strip qty from the persisted JSON to simulate a legacy row.
-        raw = db.get_state("open_position")
-        data = json.loads(raw)
-        data.pop("qty", None)
-        db.set_state("open_position", json.dumps(data))
+        # Simulate a legacy row by zeroing out qty directly in the DB.
+        with db.get_connection() as conn:
+            conn.execute("UPDATE positions SET qty = 0")
+            conn.commit()
         loaded = mgr.load_position()
         assert loaded is not None
         assert loaded.qty == 0
@@ -143,13 +141,20 @@ class TestRiskStatePersistence:
 
     def test_legacy_db_missing_new_fields_defaults_to_zero(self):
         """Databases written before unrealized/peak fields were added must load
-        without error and default both new fields to 0.0."""
+        without error and default both new fields to 0.0.
+
+        Since provider scoping was added, risk state keys are prefixed with the
+        provider name (e.g. ``"alpaca:risk_cumulative_pnl"``). A legacy DB that
+        only has the first two fields (no unrealized/peak) must still load the
+        two present fields and default the missing ones to 0.0.
+        """
         db = _make_db()
         mgr = StateManager(db)
-        # Simulate legacy write: only the original two fields present.
+        # Simulate legacy write: only the original two fields present,
+        # with the provider prefix that the current implementation uses.
         db.set_state_many({
-            "risk_cumulative_pnl": "-0.04",
-            "risk_daily_pnl": "-0.01",
+            "alpaca:risk_cumulative_pnl": "-0.04",
+            "alpaca:risk_daily_pnl": "-0.01",
         })
         cum, daily, unreal, peak = mgr.load_risk_state()
         assert cum == pytest.approx(-0.04)
@@ -245,7 +250,8 @@ class TestAtomicMultiKeyWrites:
 
     def test_save_risk_state_uses_set_state_many(self):
         """Multi-key writes must go through set_state_many (single transaction),
-        not separate set_state calls. All four fields must be present."""
+        not separate set_state calls. All four fields must be present (keys are
+        provider-prefixed since provider scoping was added)."""
         db = _make_db()
         mgr = StateManager(db)
         single_calls = []
@@ -260,10 +266,11 @@ class TestAtomicMultiKeyWrites:
         )
         assert single_calls == [], f"expected batched write, got {single_calls}"
         assert len(batch_calls) == 1
-        assert batch_calls[0]["risk_cumulative_pnl"] == "-0.05"
-        assert batch_calls[0]["risk_daily_pnl"] == "-0.02"
-        assert batch_calls[0]["risk_unrealized_pnl"] == "-0.01"
-        assert batch_calls[0]["risk_peak_cumulative_pnl"] == "0.03"
+        # Keys are provider-prefixed (default provider="alpaca").
+        assert batch_calls[0]["alpaca:risk_cumulative_pnl"] == "-0.05"
+        assert batch_calls[0]["alpaca:risk_daily_pnl"] == "-0.02"
+        assert batch_calls[0]["alpaca:risk_unrealized_pnl"] == "-0.01"
+        assert batch_calls[0]["alpaca:risk_peak_cumulative_pnl"] == "0.03"
 
     def test_save_halt_flags_uses_set_state_many(self):
         db = _make_db()
@@ -277,8 +284,9 @@ class TestAtomicMultiKeyWrites:
         )
         assert single_calls == []
         assert len(batch_calls) == 1
-        assert batch_calls[0]["halt_paused"] == "1"
-        assert batch_calls[0]["halt_fetch_circuit"] == "1"
+        # Keys are provider-prefixed.
+        assert batch_calls[0]["alpaca:halt_paused"] == "1"
+        assert batch_calls[0]["alpaca:halt_fetch_circuit"] == "1"
 
     def test_save_circuit_breaker_uses_set_state_many(self):
         db = _make_db()
@@ -293,5 +301,6 @@ class TestAtomicMultiKeyWrites:
         )
         assert single_calls == []
         assert len(batch_calls) == 1
-        assert "cb_stop_loss_times" in batch_calls[0]
-        assert "cb_cooldown_until" in batch_calls[0]
+        # Keys are provider-prefixed.
+        assert "alpaca:cb_stop_loss_times" in batch_calls[0]
+        assert "alpaca:cb_cooldown_until" in batch_calls[0]

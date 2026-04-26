@@ -1,0 +1,120 @@
+"""Provider-scoped state persistence: positions, risk state, halt flags
+must not leak across broker providers."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from src.broker.state import StateManager
+from src.data.database import Database
+from src.execution.engine import Position
+from src.execution.stops import StopState
+
+
+@pytest.fixture
+def db(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    db.create_tables()
+    return db
+
+
+def _make_position(side: str, qty: float, price: float, broker_ref: str | None = None) -> Position:
+    return Position(
+        side=side,
+        entry_price=price,
+        entry_bar=0,
+        entry_time=datetime(2026, 4, 25, 14, 30, tzinfo=timezone.utc),
+        size=0.05,
+        stop_state=StopState(
+            entry_price=price,
+            entry_bar=0,
+            side=side,
+            stop_loss_price=price - 3.0,
+            take_profit_price=price + 6.0,
+            trailing_stop_pct=0.0,
+            trailing_active=False,
+            trailing_stop_price=0.0,
+            highest_price=price,
+            lowest_price=price,
+            partial_profit_pct=0.0,
+            partial_profit_threshold=0.0,
+            partial_taken=False,
+            time_stop_bars=0,
+        ),
+        qty=qty,
+        broker_ref=broker_ref,
+    )
+
+
+def test_alpaca_position_invisible_to_mt5_load(db):
+    sm_alpaca = StateManager(db, provider="alpaca")
+    sm_mt5 = StateManager(db, provider="mt5")
+
+    pos = _make_position(side="long", qty=10.0, price=400.0)
+    sm_alpaca.save_position(pos)
+
+    assert sm_alpaca.load_position() is not None
+    assert sm_mt5.load_position() is None
+
+
+def test_mt5_lot_qty_round_trips_as_float(db):
+    sm = StateManager(db, provider="mt5")
+    pos = _make_position(side="long", qty=0.07, price=5500.0, broker_ref="123456789")
+    sm.save_position(pos)
+
+    loaded = sm.load_position()
+    assert loaded is not None
+    assert loaded.qty == pytest.approx(0.07)
+    assert loaded.broker_ref == "123456789"
+
+
+def test_legacy_alpaca_rows_default_to_alpaca_provider(db):
+    """Existing rows written before the migration must be visible to a
+    StateManager(provider='alpaca') after schema migration."""
+    # Simulate a legacy row by inserting directly without provider column.
+    # Use the actual column set the existing schema uses (read state.py to
+    # match column order). Note: a freshly created DB will already have the
+    # provider column from the migration, so the DEFAULT 'alpaca' clause
+    # ensures rows inserted without the provider column still get it.
+    with db.get_connection() as conn:
+        # Inspect columns first to construct a minimal-but-valid INSERT
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(positions)")
+        cols = [row[1] for row in cursor.fetchall()]
+        # Build INSERT without the provider column to simulate legacy
+        insert_cols = [c for c in cols if c != "provider" and c != "id"]
+        placeholders = ",".join(["?"] * len(insert_cols))
+        cols_csv = ",".join(insert_cols)
+        # Map column name -> a sensible default value
+        defaults = {
+            "side": "long", "entry_price": 400.0, "entry_bar": 0,
+            "entry_time": "2026-04-25T14:30:00+00:00", "size": 0.05,
+            "qty": 10, "sl_price": 397.0, "tp_price": 406.0, "atr": 2.0,
+            "broker_ref": None,
+        }
+        values = [defaults.get(c) for c in insert_cols]
+        cursor.execute(
+            f"INSERT INTO positions ({cols_csv}) VALUES ({placeholders})",
+            values,
+        )
+        conn.commit()
+
+    sm = StateManager(db, provider="alpaca")
+    loaded = sm.load_position()
+    assert loaded is not None
+    assert loaded.side == "long"
+
+
+def test_risk_state_scoped_per_provider(db):
+    sm_alpaca = StateManager(db, provider="alpaca")
+    sm_mt5 = StateManager(db, provider="mt5")
+
+    sm_alpaca.save_risk_state(cumulative_pnl=0.05, daily_pnl=0.01)
+    cum_a, day_a, _, _ = sm_alpaca.load_risk_state()
+    cum_m, day_m, _, _ = sm_mt5.load_risk_state()
+
+    assert cum_a == pytest.approx(0.05)
+    assert day_a == pytest.approx(0.01)
+    assert cum_m == 0.0
+    assert day_m == 0.0

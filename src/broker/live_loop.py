@@ -82,6 +82,7 @@ class LiveTradingLoop:
         initial_killed: bool = False,
         initial_fetch_circuit_tripped: bool = False,
         initial_manual_pause: bool = False,
+        ftmo_compliance: "FTMOCompliance | None" = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -107,7 +108,9 @@ class LiveTradingLoop:
         self._market_open = live_cfg["market_open"]
         self._market_close = live_cfg["market_close"]
         self._force_close_eod = live_cfg.get("force_close_eod", True)
-        self._symbol = config["broker"]["symbol"]
+        provider = config["broker"].get("provider", "alpaca")
+        _broker_sub = config["broker"].get(provider, config["broker"])
+        self._symbol = _broker_sub.get("symbol", config["broker"].get("symbol", "SPY"))
 
         self._tz = ZoneInfo(live_cfg.get("timezone", "US/Eastern"))
         self._fill_timeout_s = float(live_cfg.get("order_fill_timeout_s", 5.0))
@@ -128,8 +131,18 @@ class LiveTradingLoop:
         if multi_ticker_fetcher is not None:
             self._fetcher = multi_ticker_fetcher
         else:
-            tickers = config.get("data", {}).get("tickers", [])
+            tickers = list(config.get("data", {}).get("tickers", []))
             lookback = live_cfg.get("feature_lookback_days", 365)
+            # When using MT5, replace the primary (first) ticker with the MT5
+            # symbol so the feature engine fetches signal data from MT5 instead
+            # of yfinance. Secondary/macro tickers (VIX, TLT, etc.) always use
+            # yfinance regardless of primary_source.
+            primary_source = "yfinance"
+            if provider == "mt5":
+                primary_source = "mt5"
+                mt5_symbol = config["broker"].get("mt5", {}).get("symbol", self._symbol)
+                if tickers and tickers[0] != mt5_symbol:
+                    tickers[0] = mt5_symbol
             # DEFAULT_CACHE_DIR enables disk persistence so a cold restart
             # picks up the last good snapshot. Tests construct the fetcher
             # directly and leave cache_dir at its in-memory-only default.
@@ -142,6 +155,7 @@ class LiveTradingLoop:
                 tickers=tickers,
                 lookback_days=max(lookback, 365),
                 cache_dir=_CACHE_DIR,
+                primary_source=primary_source,
             ) if tickers else None
 
         self._feature_cols = config.get("model", {}).get("features", [])
@@ -211,7 +225,7 @@ class LiveTradingLoop:
         # TradeProposal.close_qty so engine.Position.qty decrements exactly
         # match the broker — keeps startup reconciliation stable across
         # restarts mid-trade (partial-profit already fired, etc.).
-        self._last_close_qty: int | None = None
+        self._last_close_qty: float | None = None
 
         # Cache last known VIX close so exit events can be tagged with the
         # vol regime for the dashboard's VIX-bucketed KPI panel. Populated
@@ -307,6 +321,40 @@ class LiveTradingLoop:
             )
         else:
             self._adaptive_threshold = None
+
+        # FTMO compliance overlay. Optional — None means Alpaca / non-FTMO path.
+        # When present, the daily baseline reset job fires at 17:00 Europe/Prague
+        # to capture broker equity as the new prev-day close.
+        self._ftmo_compliance = ftmo_compliance
+        self._ftmo_store: "FTMOStateStore | None" = None  # type: ignore[name-defined]
+        if ftmo_compliance is not None and config.get("broker", {}).get("provider") == "mt5":
+            from src.risk.ftmo_compliance import FTMOStateStore
+            self._ftmo_store = FTMOStateStore(state_manager._db, provider="mt5")
+
+        # modify_stops throttle. After each successful broker-side SL push we
+        # record the level; the next push fires only when the level has moved by
+        # at least sl_modify_min_delta_bps basis points. This prevents sending
+        # a modify_stops RPC on every bar when trailing is ticking up in tiny
+        # increments — on MT5 that would saturate the order channel.
+        self._last_pushed_sl: float | None = None
+        self._sl_modify_min_delta_bps: float = float(
+            config.get("broker", {}).get("mt5", {}).get("sl_modify_min_delta_bps", 5)
+        )
+
+    # ------------------------------------------------------------------
+    # Public property
+    # ------------------------------------------------------------------
+
+    @property
+    def broker(self) -> BrokerAdapter:
+        """Active broker adapter.
+
+        Returning ``_broker`` through a property ensures callers (FTMO gate,
+        SL sync helpers) always see the current adapter even if ``_broker`` is
+        swapped during a reconnection — a stale direct reference to the old
+        ``self.broker`` field would silently diverge.
+        """
+        return self._broker
 
     def start(self) -> None:
         """Start the scheduler. Blocks until stop() is called or signal received.
@@ -439,6 +487,21 @@ class LiveTradingLoop:
             id="drift_check",
         )
 
+        # FTMO daily baseline reset. Fires at 17:00 Europe/Prague (server EOD)
+        # to capture broker equity as the new prev-day close for the daily loss
+        # limit calculation. Only scheduled when ftmo_compliance is configured.
+        if self._ftmo_compliance is not None:
+            server_tz_str = (
+                self._config.get("broker", {}).get("mt5", {}).get("server_tz", "Europe/Prague")
+            )
+            server_tz = ZoneInfo(server_tz_str)
+            scheduler.add_job(
+                self._ftmo_daily_baseline_reset,
+                CronTrigger(hour=17, minute=0, timezone=server_tz),
+                id="ftmo_daily_baseline_reset",
+                misfire_grace_time=3600,
+            )
+
         def _signal_handler(sig, frame):
             logger.info(f"Received signal {sig}, shutting down...")
             self.stop()
@@ -449,7 +512,10 @@ class LiveTradingLoop:
         signal.signal(signal.SIGINT, _signal_handler)
         signal.signal(signal.SIGTERM, _signal_handler)
 
-        mode = "paper" if "paper" in self._config["broker"].get("base_url", "") else "live"
+        _broker_cfg = self._config["broker"]
+        _provider = _broker_cfg.get("provider", "alpaca")
+        _provider_sub = _broker_cfg.get(_provider, _broker_cfg)
+        mode = "paper" if "paper" in _provider_sub.get("base_url", _broker_cfg.get("base_url", "")) else "live"
         self._notifier.send_startup(mode)
         logger.info(f"Live trading loop started in {mode} mode"
                     f"{' (websocket)' if streaming else ' (polling)'}")
@@ -491,7 +557,13 @@ class LiveTradingLoop:
         try:
             if streaming:
                 scheduler.start()  # non-blocking
-                self._bar_stream.subscribe([self._symbol], self._on_stream_bar)
+                if self._config.get("broker", {}).get("provider") == "mt5":
+                    # MT5BarStream.subscribe(handler) takes only the handler;
+                    # _on_bar is the hybrid-hours dispatcher (fires stops 23/5,
+                    # entries only during NYSE cash session).
+                    self._bar_stream.subscribe(self._on_bar)
+                else:
+                    self._bar_stream.subscribe([self._symbol], self._on_stream_bar)
                 # _bar_stream.run() blocks until stop(). If it returns or
                 # raises mid-session (clean disconnect, SDK bug, auth blip),
                 # we log + alert + raise — the supervisor (scripts/run_forever)
@@ -661,6 +733,223 @@ class LiveTradingLoop:
         """Current time in the configured trading timezone."""
         return datetime.now(self._tz)
 
+    # ------------------------------------------------------------------
+    # Hybrid-hours session helpers
+    # ------------------------------------------------------------------
+
+    def _is_cfd_session_open(self) -> bool:
+        """Return True when the 23/5 CFD session is currently open.
+
+        Uses the CFD calendar's maintenance-window and holiday logic so
+        stops continue to fire (and trailing stops continue to advance)
+        even during the NYSE off-hours window.
+        """
+        from src.broker.cfd_calendar import is_cfd_session_open
+        return is_cfd_session_open(datetime.now(tz=self._tz))
+
+    def _is_cash_session_open(self) -> bool:
+        """Return True during the NYSE regular cash session (09:30-16:00 ET).
+
+        Uses the same ``is_market_open`` helper as the existing polling and
+        streaming paths so holiday/half-day logic is applied consistently.
+        """
+        now = datetime.now(tz=self._tz)
+        return is_market_open(now, self._market_open, self._market_close)
+
+    def _set_paused(self, paused: bool = True) -> None:
+        """Set the pause flag and persist it to durable storage."""
+        self._paused = paused
+        self._save_halt_flags()
+
+    def _set_killed(self, killed: bool = True) -> None:
+        """Set the kill-switch flag (also pauses) and persist."""
+        self._killed = killed
+        if killed:
+            self._paused = True
+        self._save_halt_flags()
+
+    # ------------------------------------------------------------------
+    # Hybrid _on_bar dispatcher (CFD / MT5 path)
+    # ------------------------------------------------------------------
+
+    def _on_bar(self, bar) -> None:
+        """Bar dispatcher for the hybrid 23/5 + NYSE-hours gate.
+
+        Stop checks (MTM, trailing, SL/TP) fire whenever the CFD session is
+        open. Signal evaluation and new entries are restricted to the NYSE
+        cash session (09:30-16:00 ET). This mirrors the real risk profile of
+        FTMO CFD instruments: overnight gaps can hit stops, but the LightGBM
+        signal is trained on daily cash closes and should only enter during
+        the NYSE session.
+
+        This method is the entry point for the MT5 bar stream. The existing
+        ``_on_stream_bar`` and ``on_bar_tick`` remain unchanged for the Alpaca
+        path.
+
+        NOTE: This method is not subscribed to any bar stream here. The MT5
+        bar stream subscription (``subscribe([symbol], self._on_bar)``) is
+        wired in Task 13 (src/broker/main.py make_bar_stream factory).
+        """
+        if not self._is_cfd_session_open():
+            return
+        self._update_mtm_and_stops(bar)
+        if not self._is_cash_session_open():
+            return
+        self._enforce_ftmo_gates()
+        self._evaluate_signal_and_decide(bar)
+
+    def _update_mtm_and_stops(self, bar) -> None:
+        """Run mark-to-market and stop checks for the current bar.
+
+        Extracts the close price from the bar object (StreamBar or compatible
+        dict/object), updates unrealized P&L in the risk manager, checks the
+        MTM kill-switch / daily-loss limits, and pushes any updated trailing
+        SL to the broker via ``modify_stops`` (throttled by
+        ``_sl_modify_min_delta_bps``).
+
+        Called on every CFD bar regardless of NYSE session status so that
+        positions are always protected.
+        """
+        close = float(bar.close) if hasattr(bar, "close") else float(bar["close"])
+        now = self._now()
+
+        self._update_unrealized_pnl(close)
+        _halted, pending_flatten = self._check_mtm_kill_switch(now)
+
+        if pending_flatten is not None:
+            try:
+                self._flatten_on_halt_now(now, halt_reason=pending_flatten)
+            except Exception:
+                logger.exception("_update_mtm_and_stops: flatten-on-halt raised")
+
+        # Push updated trailing SL to broker when it has moved enough.
+        self._maybe_push_sl_to_broker()
+
+    def _maybe_push_sl_to_broker(self) -> None:
+        """Sync the current trailing SL to the broker if it has moved enough.
+
+        Only fires when:
+          - An open position exists with a broker_ref (MT5 ticket string).
+          - The stop has moved by at least ``_sl_modify_min_delta_bps`` bps
+            since the last successful push.
+
+        Silent no-op when the broker adapter's ``modify_stops`` is the
+        default no-op (Alpaca path).
+        """
+        pos = self._engine.position
+        if pos is None or pos.broker_ref is None:
+            return
+        if pos.stop_state is None:
+            return
+        new_sl = pos.stop_state.stop_loss_price
+        if new_sl is None or new_sl <= 0:
+            return
+        if not self._should_modify_stop(new_sl):
+            return
+        try:
+            self.broker.modify_stops(
+                position_ref=pos.broker_ref,
+                sl=new_sl,
+                tp=pos.stop_state.take_profit_price if pos.stop_state else None,
+            )
+            self._last_pushed_sl = new_sl
+        except Exception as e:
+            logger.warning(f"modify_stops failed (non-fatal): {e}")
+
+    def _should_modify_stop(self, new_sl: float) -> bool:
+        """Return True when new_sl has moved far enough from the last pushed SL."""
+        if self._last_pushed_sl is None:
+            return True
+        if self._last_pushed_sl <= 0:
+            return True
+        delta_bps = abs(new_sl - self._last_pushed_sl) / self._last_pushed_sl * 10_000
+        return delta_bps >= self._sl_modify_min_delta_bps
+
+    def _evaluate_signal_and_decide(self, bar) -> None:
+        """Compute signal, run engine.decide(), and execute proposals.
+
+        This is the signal-gated half of the per-bar logic. It only runs
+        during the NYSE cash session so the daily signal and entry/exit
+        decisions are made against settled, in-session prices.
+
+        Internally delegates to the existing ``_on_stream_bar`` logic. For
+        the MT5/hybrid path, the bar object must be a ``StreamBar`` or
+        duck-typed equivalent. If the bar stream has already performed its
+        own halting checks, this method skips duplicating them and lets the
+        caller manage the session gate.
+
+        Implementation note: this method is intentionally thin. It exists
+        so the hybrid ``_on_bar`` dispatcher can call it as a named unit,
+        making the split visible in tests and traceable in logs. The heavy
+        lifting stays in the existing streaming / polling paths.
+        """
+        # For the MT5 streaming path, re-use the existing _on_stream_bar
+        # handler. The stream bar must have the standard StreamBar attributes.
+        # The call acquires _decision_lock internally, performing all the
+        # same halt checks, signal computation, and order execution as the
+        # Alpaca streaming path.
+        try:
+            self._on_stream_bar(bar)
+        except Exception:
+            logger.exception("_evaluate_signal_and_decide: _on_stream_bar raised")
+
+    # ------------------------------------------------------------------
+    # FTMO gate enforcement
+    # ------------------------------------------------------------------
+
+    def _enforce_ftmo_gates(self) -> None:
+        """Check FTMO loss limits and pause/kill the loop if breached.
+
+        Called before every entry decision during the NYSE cash session.
+        No-op when ``_ftmo_compliance`` is None (Alpaca / non-FTMO path).
+
+        Order of checks:
+          1. Overall limit (10% drawdown from initial balance) — kills the
+             loop and requires operator intervention.
+          2. Daily limit (5% drawdown from prev-day close) — pauses the loop
+             for the rest of the session; daily reset clears it at open.
+        """
+        if self._ftmo_compliance is None:
+            return
+        try:
+            equity = self.broker.get_account().equity
+        except Exception as e:
+            logger.warning(f"FTMO gate: get_account failed, skipping check: {e}")
+            return
+
+        if not self._ftmo_compliance.check_overall_limit(equity):
+            logger.error(
+                f"FTMO OVERALL LIMIT HIT -- equity={equity:.2f} below "
+                f"floor={self._ftmo_compliance.initial_balance * 0.90:.2f}"
+            )
+            try:
+                self._notifier.send_error(
+                    "FTMO overall loss limit (10%) hit -- kill switch + flatten",
+                    context="ftmo_overall_limit",
+                )
+            except Exception:
+                logger.exception("notifier failed on FTMO overall limit")
+            self._set_killed(True)
+            return
+
+        if not self._ftmo_compliance.check_daily_limit(equity):
+            baseline = getattr(self._ftmo_compliance, "daily_loss_baseline", None)
+            floor_str = (
+                f"{baseline * 0.95:.2f}" if baseline else "n/a"
+            )
+            logger.error(
+                f"FTMO DAILY LIMIT HIT -- equity={equity:.2f} below "
+                f"floor={floor_str}"
+            )
+            try:
+                self._notifier.send_error(
+                    "FTMO daily loss limit (5%) hit -- pausing entries",
+                    context="ftmo_daily_limit",
+                )
+            except Exception:
+                logger.exception("notifier failed on FTMO daily limit")
+            self._set_paused(True)
+
     def on_bar_tick(self) -> None:
         """Called every 15 minutes by the scheduler.
 
@@ -764,13 +1053,20 @@ class LiveTradingLoop:
             self._refresh_bar_buffer()
         return self._bars_buffer.copy() if self._bars_buffer is not None else pd.DataFrame()
 
+    def _active_timeframe(self) -> str:
+        """Return the timeframe string for the active provider."""
+        broker_cfg = self._config["broker"]
+        provider = broker_cfg.get("provider", "alpaca")
+        sub = broker_cfg.get(provider, broker_cfg)
+        return sub.get("timeframe", broker_cfg.get("timeframe", "15Min"))
+
     def _warm_bar_buffer(self) -> None:
         """One-time load of the full lookback window into the buffer."""
         lookback = self._config["live"]["feature_lookback_days"]
         start = self._now() - timedelta(days=lookback)
         df = self._broker.get_bars(
             self._symbol,
-            self._config["broker"]["timeframe"],
+            self._active_timeframe(),
             start=start,
         )
         self._bars_buffer = self._trim_buffer(df)
@@ -781,7 +1077,7 @@ class LiveTradingLoop:
         start = self._now() - timedelta(days=window_days)
         df = self._broker.get_bars(
             self._symbol,
-            self._config["broker"]["timeframe"],
+            self._active_timeframe(),
             start=start,
         )
         if df is None or df.empty:
@@ -1416,9 +1712,23 @@ class LiveTradingLoop:
                     return None
                 if not self._reconcile_before_entry():
                     return None
-                qty = self._size_to_shares(action.size, equity, current_price, buying_power)
+                # Apply notional caps (max_notional_pct and buying_power) before
+                # handing off to the broker's quantize_size for instrument-specific
+                # rounding (shares for Alpaca, lots for MT5).
+                _eq = float(equity)
+                _pr = float(current_price)
+                _requested_notional = action.size * _eq
+                _capped_notional = min(_requested_notional, self._max_notional_pct * _eq)
+                if buying_power is not None:
+                    _capped_notional = min(_capped_notional, float(buying_power))
+                _capped_size_frac = _capped_notional / _eq if _eq > 0 else 0.0
+                qty = self._broker.quantize_size(
+                    size_frac=_capped_size_frac,
+                    equity=_eq,
+                    price=_pr,
+                )
                 if qty <= 0:
-                    logger.warning(f"Computed qty=0 for action {action}, skipping")
+                    logger.warning(f"Quantized size below minimum -- skipping entry. action.size={action.size}")
                     return None
                 order = self._broker.submit_order(
                     side=action.action,
@@ -1443,7 +1753,7 @@ class LiveTradingLoop:
                         )
                         self._flatten_entry_partial(
                             action.action,
-                            int(final.filled_qty),
+                            float(final.filled_qty),
                             entry_price=partial_fill_price,
                             equity=float(equity),
                         )
@@ -1456,7 +1766,7 @@ class LiveTradingLoop:
                 fill_price = final.filled_avg_price if final.filled_avg_price else current_price
                 # Stash for _adjust_proposal_to_fill so engine pos.size reflects
                 # the executed notional, not the requested Kelly fraction.
-                self._last_fill_qty = int(final.filled_qty) if final.filled_qty else qty
+                self._last_fill_qty = float(final.filled_qty) if final.filled_qty else float(qty)
                 self._last_fill_equity = equity
                 self._notifier.send_trade({
                     "side": action.action,
@@ -1494,13 +1804,15 @@ class LiveTradingLoop:
                 if action.size >= 1.0:
                     close_qty = pos_qty_at_submit
                 else:
-                    # Partial close — must leave at least 1 share on the book,
-                    # otherwise we'd silently flatten and defeat the scale-out.
-                    close_qty = max(1, int(action.size * pos_qty_at_submit))
-                    if close_qty >= pos_qty_at_submit:
+                    # Partial close — compute fractional qty preserving float precision
+                    # so MT5 fractional lots (0.05, 0.10 etc.) round correctly.
+                    close_qty = round(float(pos_qty_at_submit) * float(action.size), 8)
+                    min_qty = self._broker.min_order_qty()
+                    if close_qty < min_qty or close_qty >= pos_qty_at_submit:
                         logger.warning(
                             f"Skipping partial close: pos.qty={pos_qty_at_submit} too small "
-                            f"for size={action.size} (would flatten). Mark partial taken."
+                            f"for size={action.size} (close_qty={close_qty}, min={min_qty}). "
+                            f"Mark partial taken."
                         )
                         # Advance stop_state so the same partial does not re-fire every bar.
                         engine_pos = self._engine.position
@@ -1527,7 +1839,7 @@ class LiveTradingLoop:
                         return self._handle_close_partial_fill(
                             action=action,
                             close_side=close_side,
-                            initial_fill_qty=int(final.filled_qty),
+                            initial_fill_qty=float(final.filled_qty),
                             initial_fill_price=final.filled_avg_price,
                             pos_qty_before=pos_qty_at_submit,
                             pos_avg_entry_price=pos_entry_at_submit,
@@ -1544,7 +1856,7 @@ class LiveTradingLoop:
                 # Stash actual cleared qty so _adjust_proposal_to_fill can
                 # thread it into TradeProposal.close_qty for an exact
                 # Position.qty decrement.
-                self._last_close_qty = int(final.filled_qty) if final.filled_qty else close_qty
+                self._last_close_qty = float(final.filled_qty) if final.filled_qty else float(close_qty)
                 pnl_pct = (
                     (fill_price - pos.avg_entry_price) / pos.avg_entry_price
                     if pos.side == "long"
@@ -1607,7 +1919,7 @@ class LiveTradingLoop:
                 and self._last_fill_equity > 0
             ):
                 actual_size = (self._last_fill_qty * fill_price) / self._last_fill_equity
-                actual_qty = int(self._last_fill_qty)
+                actual_qty = float(self._last_fill_qty)
             stop_state = StopState.from_entry(
                 side=old.side,
                 entry_price=fill_price,
@@ -1896,7 +2208,7 @@ class LiveTradingLoop:
         if equity is not None:
             self._record_phantom_exit(
                 side=broker_pos.side,
-                qty=int(final.filled_qty or broker_pos.qty),
+                qty=float(final.filled_qty or broker_pos.qty),
                 entry_price=float(broker_pos.avg_entry_price),
                 exit_price=exit_price,
                 equity=equity,
@@ -1956,7 +2268,7 @@ class LiveTradingLoop:
     def _flatten_entry_partial(
         self,
         entry_side: str,
-        filled_qty: int,
+        filled_qty: float,
         *,
         entry_price: float,
         equity: float,
@@ -1995,10 +2307,10 @@ class LiveTradingLoop:
             return
         counter_final = self._wait_for_fill(counter)
         if counter_final.status != "filled":
-            stuck = filled_qty - int(counter_final.filled_qty or 0)
+            stuck = float(filled_qty) - float(counter_final.filled_qty or 0)
             self._notifier.send_error(
                 f"CRITICAL: partial-fill flatten incomplete — {stuck} {self._symbol} "
-                f"shares still on broker (counter status={counter_final.status}). "
+                f"units still on broker (counter status={counter_final.status}). "
                 "Manual reconcile required.",
                 context="partial_fill_stuck",
             )
@@ -2010,7 +2322,7 @@ class LiveTradingLoop:
         )
         self._record_phantom_exit(
             side="long" if entry_side == "buy" else "short",
-            qty=int(counter_final.filled_qty or filled_qty),
+            qty=float(counter_final.filled_qty or filled_qty),
             entry_price=float(entry_price),
             exit_price=exit_price,
             equity=float(equity),
@@ -2022,9 +2334,9 @@ class LiveTradingLoop:
         *,
         action: TradeAction,
         close_side: str,
-        initial_fill_qty: int,
+        initial_fill_qty: float,
         initial_fill_price: float | None,
-        pos_qty_before: int,
+        pos_qty_before: float,
         pos_avg_entry_price: float,
         pos_side: str,
         current_price: float,
@@ -2057,8 +2369,8 @@ class LiveTradingLoop:
 
             if retry_final is not None and (retry_final.filled_qty or 0) > 0:
                 retry_fill_price = retry_final.filled_avg_price or current_price
-                total_filled_qty += int(retry_final.filled_qty)
-                total_fill_notional += retry_fill_price * int(retry_final.filled_qty)
+                total_filled_qty += float(retry_final.filled_qty)
+                total_fill_notional += retry_fill_price * float(retry_final.filled_qty)
 
             if retry_final is None or retry_final.status != "filled":
                 still_stuck = pos_qty_before - total_filled_qty
@@ -2319,7 +2631,7 @@ class LiveTradingLoop:
         self,
         *,
         side: str,
-        qty: int,
+        qty: float,
         entry_price: float,
         exit_price: float,
         equity: float,
@@ -2404,6 +2716,23 @@ class LiveTradingLoop:
             logger.info("Clearing daily-loss pause at daily reset")
             self._paused = False
             self._save_halt_flags()
+
+    def _ftmo_daily_baseline_reset(self) -> None:
+        """Capture broker equity at 17:00 Europe/Prague as the FTMO daily baseline.
+
+        Called by the APScheduler cron job. No-op when ftmo_compliance or
+        ftmo_store are not configured (Alpaca / non-FTMO path).
+        """
+        if self._ftmo_compliance is None or self._ftmo_store is None:
+            return
+        try:
+            equity = self._broker.get_account().equity
+        except Exception as exc:
+            logger.error(f"FTMO baseline reset: get_account failed: {exc}")
+            return
+        self._ftmo_store.save_prev_day_close(equity)
+        self._ftmo_compliance.update_daily_baseline(equity)
+        logger.info(f"FTMO daily baseline reset: equity={equity:.2f}")
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00."""
