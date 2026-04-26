@@ -451,6 +451,12 @@ class BTCTrendRunner:
                 tp=None,
             )
         except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                # FTMO crypto can close briefly for daily maintenance / holidays.
+                # Quiet skip — bot retries at the next signal tick.
+                logger.info("BTCTrendRunner: entry skipped — market closed")
+                return
             logger.error("BTCTrendRunner: entry order failed: %s", exc)
             self._notifier.send_error(str(exc), context="btc_entry")
             return
@@ -505,6 +511,14 @@ class BTCTrendRunner:
                 order_type="market",
             )
         except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                # Position stays open; server-side ATR SL still active.
+                logger.info(
+                    "BTCTrendRunner: close (%s) skipped — market closed; "
+                    "server-side SL still active", reason,
+                )
+                return
             logger.error("BTCTrendRunner: close order failed (reason=%s): %s", reason, exc)
             self._notifier.send_error(str(exc), context=f"btc_close_{reason}")
             return

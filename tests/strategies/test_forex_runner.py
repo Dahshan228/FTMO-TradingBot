@@ -979,3 +979,145 @@ def test_import():
     from src.strategies.forex_runner import ForexTrendRunner  # noqa
     from src.strategies.forex_runner import reconcile_forex_startup  # noqa
     assert ForexTrendRunner is not None
+
+
+# ---------------------------------------------------------------------------
+# Market hours gate + MarketClosedError quiet handling
+# ---------------------------------------------------------------------------
+
+
+class TestForexMarketHoursGate:
+    def test_market_open_during_weekday(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # Wednesday 12:00 UTC — definitely open.
+        assert _is_forex_market_open(datetime(2026, 4, 29, 12, 0, tzinfo=timezone.utc))
+
+    def test_market_closed_saturday(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        for hour in (0, 6, 12, 18, 23):
+            now = datetime(2026, 4, 25, hour, 0, tzinfo=timezone.utc)  # Saturday
+            assert not _is_forex_market_open(now), f"Sat {hour}:00 should be closed"
+
+    def test_market_closed_sunday_before_2200_utc(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # Sunday 21:59 UTC — still closed.
+        assert not _is_forex_market_open(datetime(2026, 4, 26, 21, 59, tzinfo=timezone.utc))
+
+    def test_market_open_sunday_after_2200_utc(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # Sunday 22:00 UTC — opens.
+        assert _is_forex_market_open(datetime(2026, 4, 26, 22, 0, tzinfo=timezone.utc))
+
+    def test_market_closed_friday_after_2200_utc(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # Friday 22:00 UTC — closes.
+        assert not _is_forex_market_open(datetime(2026, 5, 1, 22, 0, tzinfo=timezone.utc))
+
+    def test_market_open_friday_before_2200_utc(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # Friday 21:59 UTC — still open.
+        assert _is_forex_market_open(datetime(2026, 5, 1, 21, 59, tzinfo=timezone.utc))
+
+
+def test_check_signal_skips_when_market_closed_no_existing_position(tmp_db_path, monkeypatch):
+    """During weekend, _check_signal must NOT attempt an entry on a flat pair."""
+    from src.strategies import forex_runner as fr
+
+    bars = _make_daily_bars(n=250, trend="up")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": float(bars["close"].iloc[-1]), "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+
+    # Force the market-hours check to return False.
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: False)
+
+    runner._check_signal("EURUSD.sim")
+
+    # No entry attempted, no Discord error.
+    assert runner._positions["EURUSD.sim"] is None
+    notifier.send_trade.assert_not_called()
+    notifier.send_error.assert_not_called()
+
+
+def test_check_signal_runs_with_existing_position_even_when_closed(tmp_db_path, monkeypatch):
+    """An existing position MUST still be checkable — death cross can fire
+    a close even when market is closed (server-side SL handles the actual
+    close if broker is unreachable)."""
+    from src.strategies import forex_runner as fr
+
+    bars_down = _make_daily_bars(n=250, trend="flat")
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim"],
+        prices={"EURUSD.sim": float(bars_down["close"].iloc[-1])},
+    )
+    runner = _make_runner(tmp_db_path, broker=broker, pairs=[
+        {"symbol": "EURUSD.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+         "position_size_pct": 0.05, "atr_stop_mult": 2.0},
+    ])
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 2.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    runner._fetch_daily_bars_with_source = lambda sym: (bars_down, False)
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: False)
+
+    # Even with market closed, an existing position can be evaluated. The flat
+    # bars produce a death-cross signal so close fires.
+    runner._check_signal("EURUSD.sim")
+    assert runner._positions["EURUSD.sim"] is None  # closed by death cross
+
+
+def test_enter_long_quiet_on_market_closed_error(tmp_db_path):
+    """If broker raises MarketClosedError, no Discord notification fires."""
+    from src.broker.adapter import MarketClosedError
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim"], prices={"EURUSD.sim": 1.10},
+    )
+    # Make submit_order raise MarketClosedError.
+    broker.submit_order = MagicMock(side_effect=MarketClosedError("MARKET_CLOSED"))
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier, pairs=[
+        {"symbol": "EURUSD.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+         "position_size_pct": 0.05, "atr_stop_mult": 2.0},
+    ])
+
+    runner._enter_long("EURUSD.sim", price=1.10, atr_price=0.005, atr_stop_mult=2.0)
+
+    assert runner._positions["EURUSD.sim"] is None
+    notifier.send_error.assert_not_called()
+    notifier.send_trade.assert_not_called()
+
+
+def test_close_position_quiet_on_market_closed_error(tmp_db_path):
+    """A close that fails with MarketClosedError keeps the position open and
+    does NOT spam Discord."""
+    from src.broker.adapter import MarketClosedError
+
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim"], prices={"EURUSD.sim": 1.10},
+    )
+    broker.submit_order = MagicMock(side_effect=MarketClosedError("MARKET_CLOSED"))
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier, pairs=[
+        {"symbol": "EURUSD.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+         "position_size_pct": 0.05, "atr_stop_mult": 2.0},
+    ])
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 2.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+
+    runner._close_position("EURUSD.sim", price=1.10, reason="death_cross")
+
+    # Position stays open.
+    assert runner._positions["EURUSD.sim"] is not None
+    notifier.send_error.assert_not_called()

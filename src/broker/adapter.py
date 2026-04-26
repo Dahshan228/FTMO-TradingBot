@@ -48,6 +48,16 @@ class BrokerAPIError(Exception):
     result — a transient 500 from the broker must not be treated as 'flat'."""
 
 
+class MarketClosedError(BrokerAPIError):
+    """Raised when an order is rejected because the market is closed.
+
+    Subclass of BrokerAPIError so existing ``except BrokerAPIError`` catches
+    still work. Bots SHOULD catch MarketClosedError separately and treat it
+    as informational (no Discord notification, no alarming log) — it's an
+    expected condition during weekends, holidays, and broker-side maintenance
+    breaks. Operator never needs to act on it."""
+
+
 def _is_no_position_error(exc: BaseException) -> bool:
     """Alpaca raises APIError with status_code=404 when the symbol has no open
     position. Any other status means something went wrong and callers must not

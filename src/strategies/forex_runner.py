@@ -45,6 +45,26 @@ _HALTED_KEY = "mt5_forex:halted"
 _POSITION_KEY_PREFIX = "mt5_forex:position:"
 _MIN_BARS_FOR_SIGNAL = 200
 
+# Forex market hours (UTC). Forex is 24/5: opens Sunday 22:00 UTC (5pm ET),
+# closes Friday 22:00 UTC. Used to gate entry attempts so the bot can be
+# launched at any time without spamming MARKET_CLOSED errors to Discord.
+def _is_forex_market_open(now: datetime | None = None) -> bool:
+    """Return True if the forex market is currently open (Sun 22:00 UTC -
+    Fri 22:00 UTC).  Conservative — uses fixed UTC boundaries.  DST shifts
+    the boundary by an hour; the cost is at most one hour of delayed open
+    detection per week, which is acceptable for a daily-bar strategy."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    weekday = now.weekday()  # Monday=0 ... Sunday=6
+    hour = now.hour
+    if weekday == 5:                       # Saturday - all day closed
+        return False
+    if weekday == 6 and hour < 22:         # Sunday before 22:00 UTC - closed
+        return False
+    if weekday == 4 and hour >= 22:        # Friday at/after 22:00 UTC - closed
+        return False
+    return True
+
 
 def _to_yfinance_symbol(broker_symbol: str) -> str:
     """Map an MT5 broker symbol to the yfinance ticker for fallback bars.
@@ -255,6 +275,17 @@ class ForexTrendRunner:
         if halted:
             return
 
+        # Skip entirely when forex markets are closed.  Avoids MARKET_CLOSED
+        # error spam to Discord when the bot is launched any time outside
+        # Sun 22:00 UTC - Fri 22:00 UTC.  Existing positions are still
+        # protected by server-side ATR SLs (broker-side, fires regardless).
+        if position_snapshot is None and not _is_forex_market_open():
+            logger.debug(
+                "ForexTrendRunner: %s market closed (UTC weekend) — "
+                "skipping signal check", symbol,
+            )
+            return
+
         try:
             bars, from_yfinance = self._fetch_daily_bars_with_source(symbol)
         except Exception as exc:
@@ -382,6 +413,17 @@ class ForexTrendRunner:
                 order_type="market", sl=sl_price, tp=None,
             )
         except Exception as exc:
+            # Import deferred so adapter import doesn't pull MetaTrader5 module
+            # at runner-module import time.
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                # Quiet path — expected during weekend / holiday startup. The
+                # market-hours gate above usually catches this, but a broker-
+                # side maintenance close can still slip through.
+                logger.info(
+                    "ForexTrendRunner: %s entry skipped — market closed", symbol,
+                )
+                return
             logger.error("ForexTrendRunner: %s entry order failed: %s", symbol, exc)
             self._notifier.send_error(str(exc), context=f"forex_entry_{symbol}")
             return
@@ -432,6 +474,17 @@ class ForexTrendRunner:
                 side="sell", qty=lots, symbol=symbol, order_type="market",
             )
         except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                # Position stays open — server-side ATR SL still protects it.
+                # Bot will retry the close at the next monitor tick or when
+                # market re-opens.  No Discord alert.
+                logger.info(
+                    "ForexTrendRunner: %s close (%s) skipped — market closed; "
+                    "server-side SL still active",
+                    symbol, reason,
+                )
+                return
             logger.error(
                 "ForexTrendRunner: %s close order failed (reason=%s): %s",
                 symbol, reason, exc,

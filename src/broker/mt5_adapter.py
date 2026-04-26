@@ -21,6 +21,7 @@ from src.broker.adapter import (
     BrokerAPIError,
     BrokerAdapter,
     BrokerPosition,
+    MarketClosedError,
     Order,
 )
 
@@ -360,7 +361,13 @@ class MT5Adapter(BrokerAdapter):
                     )
                 return filled_order
 
-            # Non-retryable retcodes raise immediately
+            # Non-retryable retcodes raise immediately. MARKET_CLOSED gets a
+            # dedicated subclass so callers can suppress the (expected, noisy)
+            # weekend / holiday / broker-maintenance case.
+            if result.retcode == m.TRADE_RETCODE_MARKET_CLOSED:
+                raise MarketClosedError(
+                    f"order_send MARKET_CLOSED: {result.comment}"
+                )
             if self._is_non_retryable(result.retcode):
                 raise BrokerAPIError(
                     f"order_send {self._retcode_name(result.retcode)}: {result.comment}"
