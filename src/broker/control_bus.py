@@ -101,6 +101,16 @@ class ControlBus:
         polling threads of the SAME bot don't double-claim — and per-bot target
         filtering keeps three different bots from stealing each other's commands.
         """
+        # Sibling threads (heartbeat, state writers) share this connection
+        # and may have an implicit transaction open from a recent DML — Python
+        # sqlite3's default isolation_level="" auto-opens a tx on any UPDATE/
+        # INSERT/DELETE. Issuing ``BEGIN IMMEDIATE`` while one is active
+        # raises "cannot start a transaction within a transaction". Commit
+        # first to clear any leftover implicit tx; this is safe because the
+        # other thread's later commit() is a no-op when no tx is open, and
+        # any intended writes already executed are persisted by our commit.
+        if self.db.conn.in_transaction:
+            self.db.conn.commit()
         self.db.conn.execute("BEGIN IMMEDIATE")
         try:
             cur = self.db.conn.execute(

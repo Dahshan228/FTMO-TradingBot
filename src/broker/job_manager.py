@@ -70,6 +70,7 @@ SUPERVISOR_STARTED_AT_KEY = "supervisor_started_at"
 SUPERVISOR_KINDS: dict[str, dict[str, str]] = {
     "equity": {
         "module": "scripts.run_forever",
+        "bot_module": "src.broker.main",
         "pid_key": SUPERVISOR_PID_KEY,
         "started_at_key": SUPERVISOR_STARTED_AT_KEY,
         "restart_count_key": "supervisor_restarts",
@@ -79,6 +80,7 @@ SUPERVISOR_KINDS: dict[str, dict[str, str]] = {
     },
     "btc": {
         "module": "scripts.run_forever_btc",
+        "bot_module": "src.broker.btc_main",
         "pid_key": "btc_supervisor_pid",
         "started_at_key": "btc_supervisor_started_at",
         "restart_count_key": "btc_supervisor_restarts",
@@ -88,6 +90,7 @@ SUPERVISOR_KINDS: dict[str, dict[str, str]] = {
     },
     "forex": {
         "module": "scripts.run_forever_forex",
+        "bot_module": "src.broker.forex_main",
         "pid_key": "forex_supervisor_pid",
         "started_at_key": "forex_supervisor_started_at",
         "restart_count_key": "forex_supervisor_restarts",
@@ -207,6 +210,133 @@ def _terminate(pid: int, grace_s: float = 10.0) -> bool:
         pass
     time.sleep(0.5)
     return not _pid_alive(pid)
+
+
+# Module names that count as "console" parents — when a manually-launched
+# bot has one of these as an ancestor, we close it on stop so the user's
+# terminal window goes away with the bot.
+_CONSOLE_PROCESS_NAMES = {
+    "cmd.exe", "powershell.exe", "pwsh.exe",
+    "wt.exe", "windowsterminal.exe", "conhost.exe",
+}
+
+
+def _kill_tree(pid: int, grace_s: float = 5.0) -> None:
+    """Terminate a process AND every descendant. No-op if pid is dead.
+
+    Used after `_terminate` to guarantee orphan children (e.g. the bot
+    spawned by an exited supervisor) don't keep running. A graceful
+    SIGTERM/CTRL_BREAK is tried first, then SIGKILL after grace_s.
+    """
+    try:
+        import psutil
+    except ImportError:
+        # Best-effort fallback: just terminate the head pid.
+        _terminate(pid, grace_s=grace_s)
+        return
+    try:
+        parent = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return
+    descendants = []
+    try:
+        descendants = parent.children(recursive=True)
+    except psutil.NoSuchProcess:
+        pass
+    procs = descendants + [parent]
+    for p in procs:
+        try:
+            p.terminate()
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError) as exc:
+            logger.warning(f"_kill_tree: could not terminate {p.pid}: {exc}")
+    gone, alive = psutil.wait_procs(procs, timeout=grace_s)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError) as exc:
+            logger.warning(f"_kill_tree: could not kill {p.pid}: {exc}")
+
+
+def _close_console_ancestor(pid: int) -> None:
+    """Walk UP from pid; if a console wrapper (cmd.exe / powershell / wt.exe)
+    is an ancestor, terminate it so the user's terminal window closes.
+
+    Stops at the first console ancestor — won't touch grandparent shells.
+    No-op when the bot was launched detached (no console in the chain),
+    which is what dashboard's `_spawn_detached` produces.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return
+    try:
+        proc = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return
+    try:
+        ancestors = proc.parents()
+    except psutil.NoSuchProcess:
+        return
+    for a in ancestors:
+        try:
+            name = (a.name() or "").lower()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if name in _CONSOLE_PROCESS_NAMES:
+            try:
+                a.terminate()
+            except psutil.NoSuchProcess:
+                return
+            except (psutil.AccessDenied, OSError) as exc:
+                logger.warning(
+                    f"_close_console_ancestor: could not terminate {a.pid} ({name}): {exc}"
+                )
+                return
+            try:
+                a.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                try:
+                    a.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            return  # only close the nearest console ancestor
+
+
+def _find_bot_processes(bot_module: str) -> list[int]:
+    """Scan running processes for ``python -m <bot_module>`` invocations.
+
+    Used to clean up orphan bots — i.e., a bot whose supervisor died
+    earlier but whose own python process is still trading. Without this,
+    Stop All can't reach those processes because the state DB only
+    knows about the (now-dead) supervisor PID.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return []
+    pids: list[int] = []
+    self_pid = os.getpid()
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if proc.info["pid"] == self_pid:
+                continue
+            name = (proc.info["name"] or "").lower()
+            if "python" not in name:
+                continue
+            cmdline = proc.info.get("cmdline") or []
+            # Match `-m bot_module` exactly to avoid catching unrelated
+            # processes that happen to mention the module name in args.
+            for i, arg in enumerate(cmdline):
+                if arg == "-m" and i + 1 < len(cmdline) and cmdline[i + 1] == bot_module:
+                    pids.append(proc.info["pid"])
+                    break
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return pids
 
 
 def _utcnow_iso() -> str:
