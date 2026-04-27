@@ -746,3 +746,68 @@ def test_cancel_order_raises_market_closed_on_closed_market(mock_mt5, monkeypatc
     )
     with pytest.raises(MarketClosedError):
         a.cancel_order(order_id="98765")
+
+
+# ------------------------------------------------------------------ #
+# Post-fill avg_entry_price reconciliation                             #
+# ------------------------------------------------------------------ #
+
+def test_submit_order_uses_broker_avg_entry_when_slippage(mock_mt5, monkeypatch):
+    """When result.price disagrees with the broker's recorded avg_entry_price
+    (slippage between request and fill), the adapter must use the broker's
+    price_open. Otherwise a startup reconcile sees a price mismatch and halts
+    even though the position is healthy.
+    """
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    # order_send returns the request-time price; broker's actual fill
+    # avg_entry was lower (e.g. BTC drift between signal and fill).
+    captured: dict[str, object] = {}
+    def order_send_with_slippage(req):
+        captured["magic"] = req["magic"]
+        captured["comment"] = req["comment"]
+        return SimpleNamespace(
+            retcode=mock_mt5.TRADE_RETCODE_DONE,
+            order=999_111, deal=999_112,
+            volume=0.10, price=5500.0, comment="ok",  # request-time price
+        )
+    mock_mt5.order_send.side_effect = order_send_with_slippage
+
+    def positions_get_returns_actual_fill(symbol=None):
+        # Broker preserves both magic and comment from the order request, so
+        # post-fill scans match by both fields.
+        return (SimpleNamespace(
+            ticket=999_111, symbol="US500", volume=0.10,
+            type=mock_mt5.POSITION_TYPE_BUY,
+            price_open=5460.0,   # broker's actual fill price (slipped down)
+            price_current=5460.0, profit=0.0,
+            magic=captured.get("magic", 0),
+            comment=captured.get("comment", ""),
+            sl=5450.0, tp=5600.0,
+        ),)
+    mock_mt5.positions_get.side_effect = positions_get_returns_actual_fill
+
+    order = a.submit_order(
+        side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0,
+    )
+    # Engine should record the broker's actual price, not the request price.
+    assert order.filled_avg_price == 5460.0, (
+        f"expected broker's price_open=5460.0, got {order.filled_avg_price}"
+    )
+
+
+def test_submit_order_falls_back_to_result_price_when_position_not_found(mock_mt5, monkeypatch):
+    """If positions_get returns nothing matching our magic (broker-side delay
+    / odd timing), fall back to result.price rather than crashing."""
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE,
+        order=42, deal=43, volume=0.10, price=5500.0, comment="ok",
+    )
+    mock_mt5.positions_get.return_value = ()  # no match
+
+    order = a.submit_order(
+        side="buy", qty=0.10, symbol="US500", sl=None, tp=None,
+    )
+    assert order.filled_avg_price == 5500.0  # falls back to result.price

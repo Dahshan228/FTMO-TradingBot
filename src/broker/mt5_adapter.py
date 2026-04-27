@@ -381,11 +381,26 @@ class MT5Adapter(BrokerAdapter):
                 )
 
             if result.retcode == m.TRADE_RETCODE_DONE:
+                # ``result.price`` can disagree with the broker's recorded
+                # avg_entry_price when there's slippage between the request
+                # and the fill (e.g. BTC drifted 1.2% overnight while the
+                # bot used yesterday's close as its reference price). The
+                # broker's positions_get is authoritative; result.price is
+                # only used as a fallback when we can't find the position
+                # by magic+comment. This prevents the BTC reconcile from
+                # halting on price mismatches that are real but inevitable.
+                broker_price = self._post_fill_avg_entry_price(
+                    magic=magic, comment=comment, resolved=resolved,
+                )
+                fill_price = (
+                    broker_price if broker_price is not None
+                    else float(result.price)
+                )
                 filled_order = Order(
                     id=str(result.order), symbol=symbol, side=side,
                     qty=float(qty), filled_qty=float(qty),
                     status="filled",
-                    filled_avg_price=float(result.price),
+                    filled_avg_price=fill_price,
                 )
                 # Verify the broker actually attached the requested SL.
                 # MT5 can silently drop SL/TP (e.g. on netting-mode close
@@ -728,6 +743,39 @@ class MT5Adapter(BrokerAdapter):
             getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017): "TRADE_DISABLED",
             getattr(m, "TRADE_RETCODE_REJECT", 10006): "REJECT",
         }.get(retcode, f"UNKNOWN({retcode})")
+
+    def _post_fill_avg_entry_price(
+        self,
+        magic: int,
+        comment: str,
+        resolved: str,
+    ) -> float | None:
+        """Read the broker's authoritative avg_entry_price for the just-filled order.
+
+        ``order_send.result.price`` is documented as the deal execution price
+        but in practice can disagree with the position's actual ``price_open``
+        when there's slippage between request and fill. Storing
+        ``result.price`` as the engine's entry leaves the DB out of sync with
+        what the broker reports — the next startup reconcile then halts on
+        the mismatch.
+
+        Strategy: look up the position by magic+comment (set on the request),
+        return its ``price_open``. Returns None if no matching position is
+        found, in which case the caller falls back to ``result.price``.
+        """
+        try:
+            existing = self._find_position_by_magic(magic, resolved, comment)
+        except Exception as exc:
+            logger.warning(
+                f"_post_fill_avg_entry_price: magic scan raised: {exc}"
+            )
+            return None
+        if existing is None:
+            return None
+        try:
+            return float(existing.price_open)
+        except (AttributeError, TypeError, ValueError):
+            return None
 
     def _find_position_by_magic(
         self,
