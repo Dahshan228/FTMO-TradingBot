@@ -537,7 +537,11 @@ class LiveTradingLoop:
 
         from src.broker.mode import get_trading_mode
         display_mode, _ = get_trading_mode(self._config)
-        self._notifier.send_startup(display_mode)
+        # Match BTC/Forex startup format ("<Bot Name> | <mode> | <symbol>")
+        # so the Discord notifications identify which bot just came up.
+        self._notifier.send_startup(
+            f"Equity Bot | {display_mode} | {self._symbol}"
+        )
         logger.info(
             f"Live trading loop started: {display_mode}"
             f"{' (websocket)' if streaming else ' (polling)'}"
