@@ -8,7 +8,7 @@ import signal
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from pathlib import Path
@@ -420,16 +420,33 @@ class LiveTradingLoop:
             ),
             id="calendar_watchdog",
         )
+        # Heartbeat publishes loop liveness regardless of whether a control bus
+        # is configured. Dashboard reads heartbeat_iso freshness to decide
+        # is_alive — if heartbeat were gated on control_bus, a deployment
+        # without one would appear permanently offline while trading happily.
+        scheduler.add_job(
+            self._heartbeat,
+            IntervalTrigger(seconds=10),
+            id="heartbeat",
+        )
+
         if self._control_bus is not None:
+            # Reap commands stuck in 'executing' from a prior crash so the
+            # dashboard audit log doesn't show them frozen forever and the
+            # operator's last command isn't lost.
+            try:
+                reaped = self._control_bus.reap_stuck(target="equity")
+                if reaped:
+                    logger.warning(
+                        "LiveTradingLoop: reaped %d stuck control command(s) "
+                        "from prior crash", reaped,
+                    )
+            except Exception as exc:
+                logger.error("LiveTradingLoop: reap_stuck failed: %s", exc)
             scheduler.add_job(
                 self._poll_control,
                 IntervalTrigger(seconds=5),
                 id="control_poll",
-            )
-            scheduler.add_job(
-                self._heartbeat,
-                IntervalTrigger(seconds=10),
-                id="heartbeat",
             )
 
             def _check_shutdown():
@@ -634,7 +651,11 @@ class LiveTradingLoop:
             with self._decision_lock:
                 raw_ts = bar.timestamp
                 if raw_ts.tzinfo is None:
-                    now = raw_ts.replace(tzinfo=self._tz)
+                    # Alpaca bars are documented as UTC. A naive datetime from
+                    # the SDK must be labeled UTC, NOT self._tz (US/Eastern),
+                    # or every timestamp shifts by 4-5 hours and EOD logic
+                    # fires at the wrong wall-clock time.
+                    now = raw_ts.replace(tzinfo=timezone.utc).astimezone(self._tz)
                 else:
                     now = raw_ts.astimezone(self._tz)
                 if not is_market_open(now, self._market_open, self._market_close):
@@ -969,6 +990,18 @@ class LiveTradingLoop:
                 )
             except Exception:
                 logger.exception("notifier failed on FTMO overall limit")
+            # Flatten BEFORE setting killed, so any remaining open exposure
+            # is closed before the bot stops processing ticks. The alert
+            # text already promises "+ flatten"; the code must match.
+            try:
+                self._flatten_on_halt_now(
+                    self._now(), halt_reason="ftmo_overall_limit",
+                )
+            except Exception:
+                logger.exception(
+                    "FTMO overall limit: flatten-on-halt raised — "
+                    "position may remain open"
+                )
             self._set_killed(True)
             return
 
@@ -988,6 +1021,19 @@ class LiveTradingLoop:
                 )
             except Exception:
                 logger.exception("notifier failed on FTMO daily limit")
+            # Flatten on daily-limit trip too. A position underwater enough
+            # to have triggered the daily floor can keep dropping; pausing
+            # entries alone leaves the existing position fully exposed to a
+            # gap below the floor before the next monitor tick.
+            try:
+                self._flatten_on_halt_now(
+                    self._now(), halt_reason="ftmo_daily_limit",
+                )
+            except Exception:
+                logger.exception(
+                    "FTMO daily limit: flatten-on-halt raised — "
+                    "position may remain open"
+                )
             self._set_paused(True)
 
     def _track_ftmo_daily_pnl(
@@ -1175,8 +1221,15 @@ class LiveTradingLoop:
         """Append a freshly-completed bar from the websocket — no REST call."""
         if self._bars_buffer is None:
             self._warm_bar_buffer()
+        # Normalize tz: the historical buffer is tz-naive (yfinance default).
+        # A tz-aware Alpaca timestamp would make pandas refuse to sort the
+        # combined frame ("Cannot compare tz-naive and tz-aware timestamps").
+        # Store the UTC value as tz-naive to preserve sort + dedupe.
+        ts = bar.timestamp
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
         row = pd.DataFrame([{
-            "timestamp": bar.timestamp,
+            "timestamp": ts,
             "open": bar.open,
             "high": bar.high,
             "low": bar.low,
@@ -2835,6 +2888,11 @@ class LiveTradingLoop:
 
         Called by the APScheduler cron job. No-op when ftmo_compliance or
         ftmo_store are not configured (Alpaca / non-FTMO path).
+
+        After resetting the baseline, clears _paused if the only reason for
+        the pause was an FTMO daily-loss trip and the new baseline brings
+        equity comfortably above both FTMO limits. Manual pause / kill
+        switch / fetch-circuit / drift-pause are NOT auto-cleared.
         """
         if self._ftmo_compliance is None or self._ftmo_store is None:
             return
@@ -2846,6 +2904,25 @@ class LiveTradingLoop:
         self._ftmo_store.save_prev_day_close(equity)
         self._ftmo_compliance.update_daily_baseline(equity)
         logger.info(f"FTMO daily baseline reset: equity={equity:.2f}")
+
+        # Auto-clear an FTMO-trip-only pause. The new baseline grants a fresh
+        # 5% daily envelope; if no other halt source is active and both FTMO
+        # gates pass against the new baseline, the bot can resume trading at
+        # the next signal without operator intervention.
+        if (
+            self._paused
+            and not self._killed
+            and not self._manual_pause
+            and not self._fetch_circuit_tripped
+            and self._ftmo_compliance.check_overall_limit(equity)
+            and self._ftmo_compliance.check_daily_limit(equity)
+        ):
+            self._paused = False
+            self._save_halt_flags()
+            logger.info(
+                "FTMO baseline reset: auto-cleared _paused (no other halt "
+                "source active, equity above both FTMO floors)"
+            )
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00."""
@@ -3309,6 +3386,31 @@ class LiveTradingLoop:
                 self._fetch_circuit_tripped = False
         elif self._fetch_circuit_tripped and force:
             self._fetch_circuit_tripped = False
+        # Re-check FTMO compliance before clearing pause. An FTMO daily-loss
+        # trip set _paused=True; if the operator force-resumes before the
+        # 17:00 Prague baseline reset, equity is still below yesterday's
+        # FTMO floor and the next entry signal would re-trip the limit.
+        # Force-flag bypasses (operator may have out-of-band evidence).
+        if not force and self._ftmo_compliance is not None:
+            try:
+                equity = self._broker.get_account().equity
+            except Exception as exc:
+                raise RuntimeError(
+                    f"resume FTMO probe failed: get_account raised "
+                    f"{type(exc).__name__}: {exc}. Resume with args={{'force': true}} "
+                    "to bypass."
+                ) from exc
+            if not self._ftmo_compliance.check_overall_limit(equity):
+                raise RuntimeError(
+                    f"resume blocked: equity {equity:.2f} below FTMO overall floor. "
+                    "Resume with args={'force': true} to bypass."
+                )
+            if not self._ftmo_compliance.check_daily_limit(equity):
+                raise RuntimeError(
+                    f"resume blocked: equity {equity:.2f} below FTMO daily floor. "
+                    "Wait for 17:00 Prague baseline reset or resume with "
+                    "args={'force': true}."
+                )
         self._paused = False
         self._manual_pause = False
         self._save_halt_flags()

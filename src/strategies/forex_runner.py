@@ -45,23 +45,31 @@ _HALTED_KEY = "mt5_forex:halted"
 _POSITION_KEY_PREFIX = "mt5_forex:position:"
 _MIN_BARS_FOR_SIGNAL = 200
 
-# Forex market hours (UTC). Forex is 24/5: opens Sunday 22:00 UTC (5pm ET),
-# closes Friday 22:00 UTC. Used to gate entry attempts so the bot can be
-# launched at any time without spamming MARKET_CLOSED errors to Discord.
+# Forex market hours: opens Sunday 17:00 ET, closes Friday 17:00 ET.
+# In UTC that's 21:00 (US summer / DST) to 22:00 (US winter / standard).
+# Hardcoding UTC boundaries off-by-1 during the wrong half of the year
+# either delays the open-detection by an hour (harmless on a daily bar)
+# or — more dangerously — admits Friday entries between 21:00 and 22:00 UTC
+# when the broker has already shut the session, leading to a flurry of
+# Discord-spamming MARKET_CLOSED errors. Resolve dynamically via ET tz.
 def _is_forex_market_open(now: datetime | None = None) -> bool:
-    """Return True if the forex market is currently open (Sun 22:00 UTC -
-    Fri 22:00 UTC).  Conservative — uses fixed UTC boundaries.  DST shifts
-    the boundary by an hour; the cost is at most one hour of delayed open
-    detection per week, which is acceptable for a daily-bar strategy."""
+    """Return True if the forex market is currently open.
+
+    The session opens Sunday 17:00 ET and closes Friday 17:00 ET. Computing
+    this against America/New_York (which observes DST) keeps the boundary
+    correct year-round.
+    """
+    from zoneinfo import ZoneInfo
     if now is None:
         now = datetime.now(timezone.utc)
-    weekday = now.weekday()  # Monday=0 ... Sunday=6
-    hour = now.hour
+    et = now.astimezone(ZoneInfo("America/New_York"))
+    weekday = et.weekday()  # Monday=0 ... Sunday=6
+    hour = et.hour
     if weekday == 5:                       # Saturday - all day closed
         return False
-    if weekday == 6 and hour < 22:         # Sunday before 22:00 UTC - closed
+    if weekday == 6 and hour < 17:         # Sunday before 17:00 ET - closed
         return False
-    if weekday == 4 and hour >= 22:        # Friday at/after 22:00 UTC - closed
+    if weekday == 4 and hour >= 17:        # Friday at/after 17:00 ET - closed
         return False
     return True
 
@@ -116,9 +124,25 @@ class ForexTrendRunner:
         self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
         self._position_lock = threading.Lock()
         self._halted: bool = False
+        # Per-pair disabled set: pairs flagged here are skipped by signal
+        # checks (no entries) but still flat. Used by startup reconcile when
+        # a single pair has dirty state but the rest are healthy. Operator
+        # clears via control-bus or restart after fixing the underlying issue.
+        self._disabled_pairs: set[str] = set()
         self._scheduler = None
 
         self._restore_state()
+
+    def disable_pair(self, symbol: str, reason: str = "") -> None:
+        """Disable a pair until restart / explicit re-enable.
+
+        Marks the pair so signal checks skip it (no entries). Existing
+        position state is left untouched — if there's an open broker
+        position it remains monitored by stop-checks but not by entry logic.
+        """
+        with self._position_lock:
+            self._disabled_pairs.add(symbol)
+        logger.warning("ForexTrendRunner: pair %s disabled (%s)", symbol, reason)
 
     # ------------------------------------------------------------------
     # Public API
@@ -164,6 +188,17 @@ class ForexTrendRunner:
             id="forex_ftmo_daily_baseline_reset", misfire_grace_time=3600,
         )
         if self._control_bus is not None:
+            # Reap stuck commands left over from a prior crash. Scoped to
+            # 'forex' so we don't touch BTC or equity rows.
+            try:
+                reaped = self._control_bus.reap_stuck(target="forex")
+                if reaped:
+                    logger.warning(
+                        "ForexTrendRunner: reaped %d stuck control "
+                        "command(s) from prior crash", reaped,
+                    )
+            except Exception as exc:
+                logger.error("ForexTrendRunner: reap_stuck failed: %s", exc)
             scheduler.add_job(
                 self._poll_control, "interval",
                 seconds=5, id="forex_control_poll",
@@ -272,9 +307,16 @@ class ForexTrendRunner:
     def _check_signal(self, symbol: str, *, log_bars: bool = False) -> None:
         with self._position_lock:
             halted = self._halted
+            disabled = symbol in self._disabled_pairs
             position_snapshot = (
                 dict(self._positions[symbol]) if self._positions.get(symbol) else None
             )
+
+        if disabled:
+            # Pair was flagged at startup-reconcile or by an operator command.
+            # Stop-checks still run for any existing position; only entries
+            # are blocked.
+            return
 
         if halted:
             self._persist_last_intent(
@@ -400,12 +442,16 @@ class ForexTrendRunner:
                 cap_pct=combined_cap,
             )
         except Exception as exc:
-            logger.warning(
-                "ForexTrendRunner: combined exposure check failed: %s — allowing entry",
-                exc,
+            # Fail-CLOSED. See BTCTrendRunner for rationale.
+            logger.error(
+                "ForexTrendRunner: %s combined exposure check raised: %s — "
+                "refusing entry (fail-CLOSED)", symbol, exc,
             )
-            allowed = True
-            combined_pct = size_pct
+            self._notifier.send_error(
+                f"{symbol}: combined exposure check failed: {exc}",
+                context=f"forex_combined_exposure_{symbol}",
+            )
+            return
 
         if not allowed:
             logger.warning(
@@ -428,13 +474,46 @@ class ForexTrendRunner:
 
         sl_price = price - atr_stop_mult * atr_price
         if sl_price <= 0:
-            sl_price = None
+            # Degenerate ATR (extreme volatility, ATR > 50% of price). Without
+            # a client-side SL the inner-kill is the only protection — and we
+            # also can't pass the SL to the broker. Skip the entry rather than
+            # opening an unprotected position that may lose more than the
+            # 4% inner-kill cap before the next monitor tick.
+            logger.error(
+                "ForexTrendRunner: %s ATR-derived SL=%.5f <= 0 (extreme "
+                "volatility) — refusing to enter unprotected position",
+                symbol, sl_price,
+            )
+            self._notifier.send_error(
+                f"{symbol}: ATR-derived SL <= 0; refused entry to avoid naked position",
+                context=f"forex_atr_degenerate_{symbol}",
+            )
+            return
 
         logger.info(
             "ForexTrendRunner: %s golden cross — entering LONG lots=%.4f "
             "price=%.5f sl=%.5f atr_price=%.5f",
-            symbol, lots, price, sl_price or 0.0, atr_price,
+            symbol, lots, price, sl_price, atr_price,
         )
+
+        # Re-check halt + per-symbol position state under lock immediately
+        # before order submission. Kill_switch / shutdown commands flip
+        # self._halted with no lock-coordination, so a command that arrived
+        # during the slow equity / quantize_size path above must not turn
+        # into an executed order.
+        with self._position_lock:
+            if self._halted:
+                logger.warning(
+                    "ForexTrendRunner: %s entry aborted — halt flag set "
+                    "between signal check and order submission", symbol,
+                )
+                return
+            if self._positions.get(symbol) is not None:
+                logger.warning(
+                    "ForexTrendRunner: %s entry aborted — position appeared "
+                    "between signal check and order submission", symbol,
+                )
+                return
 
         try:
             order = self._broker.submit_order(
@@ -458,6 +537,9 @@ class ForexTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
+        # Hold the lock across position-write AND persist so a concurrent
+        # close_position can't race a torn write that leaves DB and broker
+        # disagreeing.
         with self._position_lock:
             self._positions[symbol] = {
                 "entry_price": fill_price,
@@ -472,7 +554,7 @@ class ForexTrendRunner:
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,
             }
-        self._persist_position(symbol)
+            self._persist_position(symbol)
 
         self._notifier.send_trade({
             "bot": "FOREX",
@@ -545,9 +627,11 @@ class ForexTrendRunner:
             symbol, fill_price, pnl * 100, reason,
         )
 
+        # Hold the lock across mutation AND persist so a concurrent enter
+        # can't race a torn write that leaves DB and broker disagreeing.
         with self._position_lock:
             self._positions[symbol] = None
-        self._persist_position(symbol)
+            self._persist_position(symbol)
 
     # ------------------------------------------------------------------
     # Intent persistence (per-symbol dashboard signal)

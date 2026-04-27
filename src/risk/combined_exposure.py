@@ -19,10 +19,15 @@ Design notes:
 - Reads JSON blobs from the KV store (same format _persist_position writes).
 - Providers to read are hard-coded to the two known bots; extend the list if
   more bots are added to the account.
+- Per-provider DB read failures fail-CLOSED: the failed read returns
+  +infinity so the caller's cap check ALWAYS rejects the entry. The earlier
+  fail-open behavior silently disabled the cap when a single provider's
+  positions table happened to be locked.
 """
 
 import json
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +114,11 @@ def _read_equity_exposure_pct(db) -> float:
         )
         row = cur.fetchone()
     except Exception as exc:
-        logger.warning("combined_exposure: equity positions read failed: %s", exc)
-        return 0.0
+        logger.error(
+            "combined_exposure: equity positions read failed: %s — "
+            "fail-CLOSED (returning +inf so caller rejects entry)", exc,
+        )
+        return math.inf
     if row is None:
         return 0.0
     size = float(row[0]) if row[0] is not None else 0.0
@@ -134,8 +142,11 @@ def _read_btc_exposure_pct(db, equity: float) -> float:
         notional = lots * entry_price
         return notional / equity
     except Exception as exc:
-        logger.warning("combined_exposure: BTC position read failed: %s", exc)
-        return 0.0
+        logger.error(
+            "combined_exposure: BTC position read failed: %s — "
+            "fail-CLOSED (returning +inf so caller rejects entry)", exc,
+        )
+        return math.inf
 
 
 def _read_forex_exposure_pct(db, equity: float) -> float:
@@ -156,8 +167,11 @@ def _read_forex_exposure_pct(db, equity: float) -> float:
     try:
         keys = db.list_state_keys(_FOREX_POSITION_KEY_PREFIX)
     except Exception as exc:
-        logger.warning("combined_exposure: forex key scan failed: %s", exc)
-        return 0.0
+        logger.error(
+            "combined_exposure: forex key scan failed: %s — "
+            "fail-CLOSED (returning +inf so caller rejects entry)", exc,
+        )
+        return math.inf
     total = 0.0
     for key in keys:
         raw = db.get_state(key)

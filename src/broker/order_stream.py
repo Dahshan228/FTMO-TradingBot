@@ -152,8 +152,13 @@ class AlpacaOrderStream(OrderStream):
                 event_type=str(data.event),
                 symbol=str(order.symbol),
                 side=str(order.side),
-                qty=int(order.qty) if order.qty else 0,
-                filled_qty=int(order.filled_qty) if order.filled_qty else 0,
+                # Preserve fractional qty. Alpaca supports fractional shares
+                # and MT5 always uses fractional lots; truncating via int()
+                # records 1.5 → 1 and a 0.4 partial fill on a 1.0-share
+                # order would round to "0/1" — a missed-fill signature in
+                # reconciliation tooling.
+                qty=float(order.qty) if order.qty else 0.0,
+                filled_qty=float(order.filled_qty) if order.filled_qty else 0.0,
                 filled_avg_price=float(order.filled_avg_price) if order.filled_avg_price else None,
                 status=str(order.status),
                 timestamp=datetime.now(timezone.utc),

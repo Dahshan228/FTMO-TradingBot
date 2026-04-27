@@ -246,6 +246,16 @@ class MT5Adapter(BrokerAdapter):
             raise NotImplementedError("Only market orders supported on MT5 path")
 
         resolved = self._resolve_for_call(symbol)
+        si = self._lookup_symbol_info(resolved)
+
+        # Pick filling mode supported by THIS symbol. BTCUSD.sim on FTMO
+        # rejects IOC with retcode 10030; the symbol bitmask says FOK only.
+        primary_fill = self._pick_filling_mode(si)
+        secondary_fill = (
+            m.ORDER_FILLING_IOC if primary_fill == self._fok_request_const()
+            else self._fok_request_const()
+        )
+        use_secondary = False
 
         # Generate magic + comment for idempotent retries.
         client_uuid = uuid.uuid4()
@@ -258,7 +268,7 @@ class MT5Adapter(BrokerAdapter):
             "symbol": resolved,
             "volume": float(qty),
             "type": order_type_mt5,
-            "type_filling": m.ORDER_FILLING_IOC,
+            "type_filling": primary_fill,
             "magic": magic,
             "comment": comment,
             "deviation": 20,  # max slippage in points
@@ -301,19 +311,34 @@ class MT5Adapter(BrokerAdapter):
                     f"order_send raised on attempt {attempt + 1}: {e}. "
                     f"Scanning positions for magic={magic} before retry"
                 )
-                existing = self._find_position_by_magic(magic, resolved)
+                existing = self._find_position_by_magic(magic, resolved, comment)
                 if existing is not None:
                     logger.info(f"Found landed order via magic — ticket={existing.ticket}")
                     return Order(
                         id=str(existing.ticket), symbol=symbol, side=side,
-                        qty=float(existing.volume),
+                        qty=float(qty),
                         filled_qty=float(existing.volume),
-                        status="filled", filled_avg_price=float(existing.price_open),
+                        status=("partially_filled"
+                                if float(existing.volume) < float(qty)
+                                else "filled"),
+                        filled_avg_price=float(existing.price_open),
                     )
                 last_exc = e
                 if attempt < self._retry_attempts - 1:
                     time.sleep(self._retry_backoff * (2 ** attempt))
                     continue
+                # Final scan in case the very last attempt landed despite raising
+                existing = self._find_position_by_magic(magic, resolved, comment)
+                if existing is not None:
+                    return Order(
+                        id=str(existing.ticket), symbol=symbol, side=side,
+                        qty=float(qty),
+                        filled_qty=float(existing.volume),
+                        status=("partially_filled"
+                                if float(existing.volume) < float(qty)
+                                else "filled"),
+                        filled_avg_price=float(existing.price_open),
+                    )
                 raise BrokerAPIError(
                     f"order_send raised after {self._retry_attempts} attempts: {e}"
                 ) from e
@@ -324,17 +349,32 @@ class MT5Adapter(BrokerAdapter):
                     f"order_send returned None on attempt {attempt + 1}. "
                     f"Scanning positions for magic={magic} before retry"
                 )
-                existing = self._find_position_by_magic(magic, resolved)
+                existing = self._find_position_by_magic(magic, resolved, comment)
                 if existing is not None:
                     return Order(
                         id=str(existing.ticket), symbol=symbol, side=side,
-                        qty=float(existing.volume),
+                        qty=float(qty),
                         filled_qty=float(existing.volume),
-                        status="filled", filled_avg_price=float(existing.price_open),
+                        status=("partially_filled"
+                                if float(existing.volume) < float(qty)
+                                else "filled"),
+                        filled_avg_price=float(existing.price_open),
                     )
                 if attempt < self._retry_attempts - 1:
                     time.sleep(self._retry_backoff * (2 ** attempt))
                     continue
+                # Final scan in case the very last attempt landed despite returning None
+                existing = self._find_position_by_magic(magic, resolved, comment)
+                if existing is not None:
+                    return Order(
+                        id=str(existing.ticket), symbol=symbol, side=side,
+                        qty=float(qty),
+                        filled_qty=float(existing.volume),
+                        status=("partially_filled"
+                                if float(existing.volume) < float(qty)
+                                else "filled"),
+                        filled_avg_price=float(existing.price_open),
+                    )
                 raise BrokerAPIError(
                     f"order_send returned None after {self._retry_attempts} attempts: "
                     f"{self._mt5.last_error()}"
@@ -368,6 +408,26 @@ class MT5Adapter(BrokerAdapter):
                 raise MarketClosedError(
                     f"order_send MARKET_CLOSED: {result.comment}"
                 )
+
+            # INVALID_FILL: broker rejected our filling mode. Swap FOK<->IOC
+            # for the next attempt without consuming retry budget, so a
+            # symbol whose advertised bitmask disagrees with what the broker
+            # actually accepts still goes through on the second attempt.
+            if self._is_invalid_fill_retcode(result.retcode):
+                if not use_secondary:
+                    use_secondary = True
+                    request["type_filling"] = secondary_fill
+                    logger.warning(
+                        f"order_send INVALID_FILL with type_filling={primary_fill} "
+                        f"({result.comment}) — swapping to {secondary_fill} and retrying"
+                    )
+                    continue  # immediate retry with swapped fill
+                # Both FOK and IOC rejected — non-retryable
+                raise BrokerAPIError(
+                    f"order_send INVALID_FILL: both FOK and IOC rejected "
+                    f"({result.comment})"
+                )
+
             if self._is_non_retryable(result.retcode):
                 raise BrokerAPIError(
                     f"order_send {self._retcode_name(result.retcode)}: {result.comment}"
@@ -383,14 +443,30 @@ class MT5Adapter(BrokerAdapter):
             if attempt < self._retry_attempts - 1:
                 time.sleep(self._retry_backoff * (2 ** attempt))
                 # Before retrying, scan for an existing position with our magic
-                existing = self._find_position_by_magic(magic, resolved)
+                existing = self._find_position_by_magic(magic, resolved, comment)
                 if existing is not None:
                     return Order(
                         id=str(existing.ticket), symbol=symbol, side=side,
-                        qty=float(existing.volume),
+                        qty=float(qty),
                         filled_qty=float(existing.volume),
-                        status="filled", filled_avg_price=float(existing.price_open),
+                        status=("partially_filled"
+                                if float(existing.volume) < float(qty)
+                                else "filled"),
+                        filled_avg_price=float(existing.price_open),
                     )
+        # Final magic-scan after retry exhaustion: a transient connection
+        # failure on the LAST attempt may still have landed broker-side.
+        existing = self._find_position_by_magic(magic, resolved, comment)
+        if existing is not None:
+            return Order(
+                id=str(existing.ticket), symbol=symbol, side=side,
+                qty=float(qty),
+                filled_qty=float(existing.volume),
+                status=("partially_filled"
+                        if float(existing.volume) < float(qty)
+                        else "filled"),
+                filled_avg_price=float(existing.price_open),
+            )
         raise BrokerAPIError(
             f"order_send exhausted {self._retry_attempts} retries "
             f"last_retcode={self._retcode_name(last_retcode) if last_retcode is not None else 'none'} "
@@ -406,9 +482,14 @@ class MT5Adapter(BrokerAdapter):
         result = m.order_send(request)
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
             last_err = m.last_error()
+            retcode = result.retcode if result else -1
+            if result is not None and retcode == m.TRADE_RETCODE_MARKET_CLOSED:
+                raise MarketClosedError(
+                    f"cancel_order({order_id}) MARKET_CLOSED: {result.comment}"
+                )
             raise BrokerAPIError(
                 f"cancel_order({order_id}) failed: "
-                f"{self._retcode_name(result.retcode if result else -1)} "
+                f"{self._retcode_name(retcode)} "
                 f"last_error={last_err}"
             )
 
@@ -428,9 +509,17 @@ class MT5Adapter(BrokerAdapter):
         result = m.order_send(request)
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
             last_err = m.last_error()
+            retcode = result.retcode if result else -1
+            # MARKET_CLOSED needs the dedicated subclass so callers (notably
+            # _verify_sl_attached) can suppress the (expected) weekend case
+            # rather than reporting a "naked position".
+            if result is not None and retcode == m.TRADE_RETCODE_MARKET_CLOSED:
+                raise MarketClosedError(
+                    f"modify_stops({position_ref}) MARKET_CLOSED: {result.comment}"
+                )
             raise BrokerAPIError(
                 f"modify_stops({position_ref}) failed: "
-                f"{self._retcode_name(result.retcode if result else -1)} "
+                f"{self._retcode_name(retcode)} "
                 f"last_error={last_err}"
             )
 
@@ -443,21 +532,66 @@ class MT5Adapter(BrokerAdapter):
     ) -> float:
         """Convert a fraction-of-equity sizing into a broker lot count.
 
-        ``symbol`` selects the per-symbol trade_contract_size and volume_min;
-        when omitted the configured default symbol (equity bot path) is used.
-        Forex pairs *must* pass an explicit symbol because contract_size differs
-        by 5 orders of magnitude vs an equity index CFD.
+        Semantics: ``size_frac=0.05`` means 5% of equity exposed to the move.
+        A 1% price move on the resulting position should P&L roughly
+        ``0.01 * size_frac * equity`` in account currency. This matches the
+        backtest formula ``pnl = (close - entry) / entry * size_pct * equity``
+        which is asset-class neutral.
+
+        Implementation uses MT5's ``order_calc_profit`` to derive PnL per lot
+        for a hypothetical 1% move. This auto-handles all FX conversions:
+        - BTC/US500 (USD-quoted, contract_size=1): 1 lot * 1% move = price/100
+        - GBPUSD (USD-quoted forex): 1 lot * 1% = 100,000 * price * 0.01
+        - GBPJPY (JPY-quoted forex): broker converts JPY P&L to USD via USDJPY
+
+        The legacy formula ``notional / (price * contract_size)`` only worked
+        for USD-quoted contracts with contract_size=1. It returned 0 for forex
+        because a 100,000-unit lot at $5K notional yields ~0.0002 lots, below
+        every broker's 0.01 minimum.
+
+        Falls back to the legacy formula when ``order_calc_profit`` is
+        unavailable (older MT5 SDK or returns None).
         """
         if symbol:
             resolved = self._resolve_for_call(symbol)
             si = self._lookup_symbol_info(resolved)
         else:
+            resolved = self._resolved_symbol
             si = self._symbol_info
-        notional = size_frac * equity
-        raw_lots = notional / (price * si.trade_contract_size)
-        lots = math.floor(raw_lots / si.volume_step) * si.volume_step
-        lots = round(lots, 8)  # FP cleanup
-        return lots if lots >= si.volume_min else 0.0
+
+        target_pnl = float(size_frac) * 0.01 * float(equity)
+        raw_lots: float | None = None
+
+        calc = getattr(self._mt5, "order_calc_profit", None)
+        if calc is not None and target_pnl > 0:
+            try:
+                one_lot_pnl = calc(
+                    self._mt5.ORDER_TYPE_BUY,
+                    resolved,
+                    1.0,
+                    float(price),
+                    float(price) * 1.01,
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"order_calc_profit raised for {resolved}: {exc} "
+                    "— falling back to legacy lot formula"
+                )
+                one_lot_pnl = None
+            if one_lot_pnl is not None and float(one_lot_pnl) > 0:
+                raw_lots = target_pnl / float(one_lot_pnl)
+
+        if raw_lots is None:
+            # Legacy fallback. Correct for USD-quoted instruments with
+            # contract_size=1; under-sizes forex.
+            notional = size_frac * equity
+            raw_lots = notional / (price * si.trade_contract_size)
+
+        # Tolerance on the floor so 0.3 / 0.01 = 29.999... rounds up to 30
+        step = float(si.volume_step)
+        lots = math.floor(raw_lots / step + 1e-9) * step
+        lots = round(lots, 8)
+        return lots if lots >= float(si.volume_min) else 0.0
 
     def min_order_qty(self, symbol: str | None = None) -> float:
         """Return the minimum lot size for an MT5 symbol (volume_min)."""
@@ -526,6 +660,12 @@ class MT5Adapter(BrokerAdapter):
         try:
             self.modify_stops(position_ref=str(pos.ticket), sl=sl, tp=tp)
             logger.info(f"Defensive modify_stops succeeded for ticket={ticket}")
+        except MarketClosedError:
+            # Market closed during weekend / holiday: broker-side stops were
+            # set when the position was opened in-session, so client-side
+            # modify failing here is expected. Re-raise as-is so callers can
+            # treat it as the (quiet) market-closed case.
+            raise
         except BrokerAPIError as exc:
             raise BrokerAPIError(
                 f"Position {ticket} is naked — SL/TP attach and defensive "
@@ -538,7 +678,40 @@ class MT5Adapter(BrokerAdapter):
             m.TRADE_RETCODE_INVALID_VOLUME,
             m.TRADE_RETCODE_NO_MONEY,
             m.TRADE_RETCODE_MARKET_CLOSED,
+            getattr(m, "TRADE_RETCODE_INVALID_PRICE", 10015),
+            getattr(m, "TRADE_RETCODE_INVALID_STOPS", 10016),
+            getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017),
+            getattr(m, "TRADE_RETCODE_LIMIT_ORDERS", 10027),
+            getattr(m, "TRADE_RETCODE_LIMIT_VOLUME", 10028),
+            getattr(m, "TRADE_RETCODE_REJECT", 10006),
         }
+
+    def _is_invalid_fill_retcode(self, retcode: int) -> bool:
+        m = self._mt5
+        return retcode == getattr(m, "TRADE_RETCODE_INVALID_FILL", 10030)
+
+    def _fok_request_const(self) -> int:
+        return getattr(self._mt5, "ORDER_FILLING_FOK", 0)
+
+    def _pick_filling_mode(self, si) -> int:
+        """Pick a market-order filling mode supported by THIS symbol.
+
+        si.filling_mode is a bitmask: SYMBOL_FILLING_FOK | SYMBOL_FILLING_IOC.
+        BTCUSD.sim on FTMO advertises FOK only and rejects IOC with retcode
+        10030. We prefer FOK (atomic, no partial fills); fall back to IOC if
+        only IOC is supported. Default to FOK as last resort so a symbol with
+        a missing/zero bitmask fails visibly rather than silently using
+        whatever the legacy hardcoded value was.
+        """
+        m = self._mt5
+        bits = int(getattr(si, "filling_mode", 0) or 0)
+        fok_bit = getattr(m, "SYMBOL_FILLING_FOK", 1)
+        ioc_bit = getattr(m, "SYMBOL_FILLING_IOC", 2)
+        if bits & fok_bit:
+            return self._fok_request_const()
+        if bits & ioc_bit:
+            return m.ORDER_FILLING_IOC
+        return self._fok_request_const()
 
     def _retcode_name(self, retcode: int) -> str:
         m = self._mt5
@@ -549,16 +722,38 @@ class MT5Adapter(BrokerAdapter):
             m.TRADE_RETCODE_INVALID_VOLUME: "INVALID_VOLUME",
             m.TRADE_RETCODE_NO_MONEY: "NO_MONEY",
             m.TRADE_RETCODE_MARKET_CLOSED: "MARKET_CLOSED",
+            getattr(m, "TRADE_RETCODE_INVALID_FILL", 10030): "INVALID_FILL",
+            getattr(m, "TRADE_RETCODE_INVALID_PRICE", 10015): "INVALID_PRICE",
+            getattr(m, "TRADE_RETCODE_INVALID_STOPS", 10016): "INVALID_STOPS",
+            getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017): "TRADE_DISABLED",
+            getattr(m, "TRADE_RETCODE_REJECT", 10006): "REJECT",
         }.get(retcode, f"UNKNOWN({retcode})")
 
-    def _find_position_by_magic(self, magic: int, resolved_symbol: str | None = None):
+    def _find_position_by_magic(
+        self,
+        magic: int,
+        resolved_symbol: str | None = None,
+        comment: str | None = None,
+    ):
+        """Find an open position by magic, optionally tightening with comment.
+
+        Magic alone is 31-bit (truncated UUID) so collisions across long-running
+        sessions are possible. Comment carries 24 hex chars from the same UUID,
+        so requiring both effectively eliminates false matches against stale or
+        manually-opened positions.
+        """
         target = resolved_symbol or self._resolved_symbol
         positions = self._mt5.positions_get(symbol=target)
         if positions is None or len(positions) == 0:
             return None
         for p in positions:
-            if getattr(p, "magic", None) == magic:
-                return p
+            if getattr(p, "magic", None) != magic:
+                continue
+            if comment is not None:
+                p_comment = getattr(p, "comment", None)
+                if p_comment is not None and p_comment != comment:
+                    continue
+            return p
         return None
 
     def _map_order_state(self, state: int) -> str:

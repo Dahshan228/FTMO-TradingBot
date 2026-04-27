@@ -180,13 +180,28 @@ def test_submit_order_request_carries_resolved_symbol(mock_mt5, monkeypatch):
 def test_quantize_size_uses_per_symbol_contract_size(mock_mt5, monkeypatch):
     """An equity index CFD has contract_size=1.0; a forex pair has 100_000.
 
-    For a 5% size on $100k equity at price 1.10:
-      - US500: notional $5000 / (1.10 * 1.0) = 4545.45 → floor to 4545.45 lots
-      - EURUSD: notional $5000 / (1.10 * 100_000) = 0.0454 → floor to 0.04 lots
-    The 100_000x difference would catastrophically over-size if the wrong
-    contract_size were used.
+    Sized via order_calc_profit (PnL per 1% move on 1 lot):
+      - US500: 1 lot * 1% of 1.10 = $0.011 PnL/1%/lot. Target $50 PnL/1% →
+        50/0.011 ≈ 4545 lots.
+      - EURUSD.sim: 100_000 base * 0.011 quote = $1100 PnL/1%/lot. Target
+        $50 → 50/1100 ≈ 0.045 lots, floored to 0.04.
+
+    The 100_000x contract_size difference must be reflected in the live MT5
+    order_calc_profit response — that's what the broker engine returns. We
+    simulate that here and verify the adapter sizes correctly.
     """
     a = _build_adapter(mock_mt5, monkeypatch)
+
+    # Per-symbol order_calc_profit: emulate what MT5 returns for 1 lot * 1%.
+    def calc_profit_per_symbol(action, symbol, volume, open_price, close_price):
+        delta = float(close_price) - float(open_price)
+        if symbol.startswith("US500"):
+            return float(volume) * delta * 1.0       # contract_size 1
+        if "EUR" in symbol or "GBP" in symbol or "USD" in symbol:
+            return float(volume) * delta * 100_000.0  # standard forex lot
+        return float(volume) * delta
+
+    mock_mt5.order_calc_profit.side_effect = calc_profit_per_symbol
 
     lots_us500 = a.quantize_size(
         size_frac=0.05, equity=100_000.0, price=1.10, symbol="US500",

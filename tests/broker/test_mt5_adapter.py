@@ -27,10 +27,13 @@ def _config():
     }
 
 
-def _seed_symbol_info(mt5, symbol="US500"):
+def _seed_symbol_info(mt5, symbol="US500", filling_mode=None):
+    if filling_mode is None:
+        filling_mode = mt5.SYMBOL_FILLING_FOK | mt5.SYMBOL_FILLING_IOC
     info = SimpleNamespace(
         name=symbol, point=0.01, trade_contract_size=1.0,
         volume_min=0.01, volume_max=100.0, volume_step=0.01,
+        filling_mode=filling_mode,
     )
     mt5.symbols_get.return_value = [info]
     mt5.symbol_info.return_value = info
@@ -464,3 +467,282 @@ def test_submit_order_raises_when_defensive_modify_also_fails(mock_mt5, monkeypa
 
     with pytest.raises(BrokerAPIError, match="naked"):
         a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+
+
+# ------------------------------------------------------------------ #
+# Filling-mode selection (BTC retcode 10030 fix)                       #
+# ------------------------------------------------------------------ #
+
+def test_submit_order_uses_fok_when_symbol_advertises_fok_only(mock_mt5, monkeypatch):
+    """BTCUSD.sim on FTMO advertises filling_mode=SYMBOL_FILLING_FOK and
+    rejects IOC with retcode 10030. Adapter must pick FOK from the symbol
+    bitmask, not the legacy hardcoded IOC."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5, filling_mode=mock_mt5.SYMBOL_FILLING_FOK)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=1, deal=2,
+        volume=0.10, price=5500.0, comment="ok",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert sent["type_filling"] == mock_mt5.ORDER_FILLING_FOK
+
+
+def test_submit_order_uses_ioc_when_symbol_advertises_ioc_only(mock_mt5, monkeypatch):
+    """If a symbol's bitmask advertises IOC only, adapter picks IOC (not FOK)."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5, filling_mode=mock_mt5.SYMBOL_FILLING_IOC)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=1, deal=2,
+        volume=0.10, price=5500.0, comment="ok",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert sent["type_filling"] == mock_mt5.ORDER_FILLING_IOC
+
+
+def test_submit_order_swaps_filling_on_invalid_fill_retcode(mock_mt5, monkeypatch):
+    """If broker rejects with retcode 10030 INVALID_FILL despite the symbol
+    bitmask claiming support, adapter swaps FOK<->IOC and retries. Defends
+    against incorrect symbol metadata from the broker."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5, filling_mode=mock_mt5.SYMBOL_FILLING_IOC)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.positions_get.return_value = ()
+
+    # Record type_filling at call time. MagicMock's call_args_list stores
+    # request dicts by reference, so the adapter's in-place dict mutation
+    # would otherwise overwrite the captured first-call value.
+    fillings_seen: list[int] = []
+
+    def order_send_records(req):
+        fillings_seen.append(req["type_filling"])
+        if len(fillings_seen) == 1:
+            return SimpleNamespace(
+                retcode=mock_mt5.TRADE_RETCODE_INVALID_FILL,
+                order=0, deal=0, volume=0.0, price=0.0,
+                comment="Unsupported filling mode",
+            )
+        return SimpleNamespace(
+            retcode=mock_mt5.TRADE_RETCODE_DONE, order=1, deal=2,
+            volume=0.10, price=5500.0, comment="ok",
+        )
+
+    mock_mt5.order_send.side_effect = order_send_records
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    order = a.submit_order(side="buy", qty=0.10, symbol="US500", sl=None, tp=None)
+
+    assert order.status == "filled"
+    assert len(fillings_seen) == 2
+    assert fillings_seen[0] == mock_mt5.ORDER_FILLING_IOC
+    assert fillings_seen[1] == mock_mt5.ORDER_FILLING_FOK
+
+
+def test_submit_order_raises_when_both_fillings_rejected(mock_mt5, monkeypatch):
+    """If both FOK and IOC return INVALID_FILL, raise BrokerAPIError so the
+    bot doesn't retry forever and the operator gets a visible error."""
+    from src.broker.adapter import BrokerAPIError
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5, filling_mode=mock_mt5.SYMBOL_FILLING_FOK)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.positions_get.return_value = ()
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_INVALID_FILL,
+        order=0, deal=0, volume=0.0, price=0.0,
+        comment="Unsupported filling mode",
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    with pytest.raises(BrokerAPIError, match="INVALID_FILL"):
+        a.submit_order(side="buy", qty=0.10, symbol="US500", sl=None, tp=None)
+
+
+# ------------------------------------------------------------------ #
+# Forex sizing — quantize_size uses order_calc_profit                  #
+# ------------------------------------------------------------------ #
+
+def _seed_forex_symbol_info(mt5, symbol="GBPJPY.sim"):
+    """Forex pair: contract_size=100,000, volume_min=0.01, FOK supported."""
+    info = SimpleNamespace(
+        name=symbol, point=0.001, trade_contract_size=100_000.0,
+        volume_min=0.01, volume_max=100.0, volume_step=0.01,
+        filling_mode=mt5.SYMBOL_FILLING_FOK,
+    )
+    mt5.symbols_get.return_value = [info]
+    mt5.symbol_info.return_value = info
+    return info
+
+
+def test_quantize_size_forex_uses_calc_profit(mock_mt5, monkeypatch):
+    """The legacy formula notional/(price*contract_size) returns 0.0002 lots
+    for forex (below 0.01 min). The new formula uses order_calc_profit to
+    derive lots via PnL-per-1%-move and gets a usable lot size for forex."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_forex_symbol_info(mock_mt5, symbol="GBPJPY.sim")
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    # GBPJPY at 215.66 → 217.82 (1% move). Per FTMO/FX engine, 1 lot of
+    # GBPJPY P&L is roughly 100,000 GBP × 2.1566 JPY/GBP ÷ 159 USD/JPY
+    # ≈ $1356. Stub that here.
+    mock_mt5.order_calc_profit.side_effect = None
+    mock_mt5.order_calc_profit.return_value = 1356.0
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+
+    # 5% size on $100K → target $50 PnL per 1% move. raw_lots = 50/1356 ≈ 0.0369.
+    # Floor to 0.01 → 0.03.
+    lots = a.quantize_size(
+        size_frac=0.05, equity=100_000.0, price=215.66, symbol="GBPJPY.sim",
+    )
+    assert lots == pytest.approx(0.03)
+
+
+def test_quantize_size_falls_back_when_calc_profit_returns_none(mock_mt5, monkeypatch):
+    """When order_calc_profit returns None (older SDK or broker glitch),
+    quantize_size falls back to the legacy notional/contract_size formula."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)  # contract_size=1, US500-style
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.order_calc_profit.side_effect = None
+    mock_mt5.order_calc_profit.return_value = None
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+
+    # Legacy: 5% × 100K / (5500 × 1) = 0.909 → floor 0.90
+    lots = a.quantize_size(size_frac=0.05, equity=100_000.0, price=5500.0)
+    assert lots == pytest.approx(0.90)
+
+
+def test_quantize_size_floor_handles_fp_boundary(mock_mt5, monkeypatch):
+    """0.30 / 0.01 = 29.999... in float; without tolerance, math.floor drops
+    one full step. With +1e-9 tolerance, the lot count rounds correctly to 30."""
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    # Configure order_calc_profit so raw_lots lands exactly on 0.30:
+    # target_pnl = 0.30 × 0.01 × 100_000 = 300; one_lot_pnl = 1000;
+    # raw_lots = 300/1000 = 0.30 exactly. Test that floor doesn't drop a step.
+    mock_mt5.order_calc_profit.side_effect = None
+    mock_mt5.order_calc_profit.return_value = 1000.0
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+    lots = a.quantize_size(size_frac=0.30, equity=100_000.0, price=5500.0)
+    assert lots == pytest.approx(0.30)
+
+
+# ------------------------------------------------------------------ #
+# Idempotency — final magic-scan after retry exhaustion                #
+# ------------------------------------------------------------------ #
+
+def test_submit_order_recovers_on_final_attempt_landed(mock_mt5, monkeypatch):
+    """If every order_send attempt raises but the order actually landed
+    broker-side at some point, adapter must eventually find it via the
+    magic+comment scan and return the filled Order rather than raising."""
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    captured_magic: list[int] = []
+    captured_comment: list[str] = []
+
+    def order_send_always_raises(req):
+        captured_magic.append(req["magic"])
+        captured_comment.append(req["comment"])
+        raise ConnectionError("flaky connection")
+
+    landed_position = SimpleNamespace(
+        ticket=4242, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5500.0, profit=0.0,
+    )
+
+    pos_call_count = {"n": 0}
+
+    def positions_get_finds_on_last_scan(symbol=None):
+        # First few scans (between retries) report empty so the loop keeps
+        # retrying. The final scan after retry exhaustion finds it.
+        pos_call_count["n"] += 1
+        if pos_call_count["n"] >= 4 and captured_magic:
+            landed_position.magic = captured_magic[0]
+            landed_position.comment = captured_comment[0]
+            return (landed_position,)
+        return ()
+
+    mock_mt5.order_send.side_effect = order_send_always_raises
+    mock_mt5.positions_get.side_effect = positions_get_finds_on_last_scan
+
+    order = a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+    assert order.id == "4242"
+    assert order.status == "filled"
+
+
+# ------------------------------------------------------------------ #
+# modify_stops / cancel_order — MARKET_CLOSED quiet path               #
+# ------------------------------------------------------------------ #
+
+def test_modify_stops_raises_market_closed_on_closed_market(mock_mt5, monkeypatch):
+    """When the broker reports MARKET_CLOSED on a modify_stops call (typical
+    on weekends), the adapter must raise MarketClosedError, not the generic
+    BrokerAPIError. This lets the live loop quiet-handle the expected case
+    instead of alerting 'naked position'."""
+    from src.broker.adapter import MarketClosedError
+    a = _make_adapter(mock_mt5, monkeypatch)
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_MARKET_CLOSED,
+        comment="market is closed",
+    )
+    with pytest.raises(MarketClosedError):
+        a.modify_stops(position_ref="12345", sl=5450.0, tp=5600.0)
+
+
+def test_cancel_order_raises_market_closed_on_closed_market(mock_mt5, monkeypatch):
+    """Same MARKET_CLOSED handling for cancel_order."""
+    from src.broker.adapter import MarketClosedError
+    a = _make_adapter(mock_mt5, monkeypatch)
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_MARKET_CLOSED,
+        comment="market is closed",
+    )
+    with pytest.raises(MarketClosedError):
+        a.cancel_order(order_id="98765")

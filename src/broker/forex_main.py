@@ -162,23 +162,43 @@ def main() -> None:
         control_bus=control_bus,
     )
 
-    # Per-pair startup reconciliation. If ANY symbol returns "halt", abort.
+    # Per-pair startup reconciliation. A halt on ONE pair must not take
+    # down the entire bot — the other pairs may legitimately hold positions
+    # that need monitoring. Disable the dirty pair (mark its position None
+    # locally, blocking entries until the operator clears it) but continue
+    # starting the runner for healthy pairs. If EVERY pair is halted there
+    # is nothing to run, so we exit.
     results = reconcile_forex_startup(runner)
     halted_pairs = []
+    healthy_pairs = []
     for sym, (status, msg) in results.items():
         if status == "clear_db":
             logger.warning("Forex startup reconcile [%s]: %s", sym, msg)
             runner._positions[sym] = None
             runner._persist_position(sym)
+            healthy_pairs.append(sym)
         elif status == "halt":
             logger.error("Forex startup reconcile [%s] HALT: %s", sym, msg)
             halted_pairs.append((sym, msg))
+            # Disable this pair locally so signal checks skip it. Healthy
+            # pairs continue to be monitored / traded.
+            runner.disable_pair(sym, reason=msg)
         else:
             logger.info("Forex startup reconcile [%s]: OK", sym)
+            healthy_pairs.append(sym)
 
     if halted_pairs:
         for sym, msg in halted_pairs:
-            notifier.send_error(msg, context=f"forex_reconcile_halt_{sym}")
+            notifier.send_error(
+                f"Pair disabled at startup: {msg}",
+                context=f"forex_reconcile_halt_{sym}",
+            )
+
+    if not healthy_pairs:
+        logger.error(
+            "Forex startup: ALL pairs halted at reconcile (%d/%d). Nothing to run.",
+            len(halted_pairs), len(results),
+        )
         sys.exit(1)
 
     # Optional MT5OrderStream wiring per symbol.  One stream instance per pair

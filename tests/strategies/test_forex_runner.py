@@ -1006,25 +1006,38 @@ class TestForexMarketHoursGate:
             now = datetime(2026, 4, 25, hour, 0, tzinfo=timezone.utc)  # Saturday
             assert not _is_forex_market_open(now), f"Sat {hour}:00 should be closed"
 
-    def test_market_closed_sunday_before_2200_utc(self):
+    def test_market_closed_sunday_before_open_dst(self):
         from src.strategies.forex_runner import _is_forex_market_open
-        # Sunday 21:59 UTC — still closed.
-        assert not _is_forex_market_open(datetime(2026, 4, 26, 21, 59, tzinfo=timezone.utc))
+        # 2026-04-26 (DST) Sunday 20:59 UTC = 16:59 ET — still closed.
+        assert not _is_forex_market_open(datetime(2026, 4, 26, 20, 59, tzinfo=timezone.utc))
 
-    def test_market_open_sunday_after_2200_utc(self):
+    def test_market_open_sunday_after_open_dst(self):
         from src.strategies.forex_runner import _is_forex_market_open
-        # Sunday 22:00 UTC — opens.
-        assert _is_forex_market_open(datetime(2026, 4, 26, 22, 0, tzinfo=timezone.utc))
+        # 2026-04-26 (DST) Sunday 21:00 UTC = 17:00 ET — opens.
+        assert _is_forex_market_open(datetime(2026, 4, 26, 21, 0, tzinfo=timezone.utc))
 
-    def test_market_closed_friday_after_2200_utc(self):
+    def test_market_closed_friday_after_close_dst(self):
         from src.strategies.forex_runner import _is_forex_market_open
-        # Friday 22:00 UTC — closes.
-        assert not _is_forex_market_open(datetime(2026, 5, 1, 22, 0, tzinfo=timezone.utc))
+        # 2026-05-01 (DST) Friday 21:00 UTC = 17:00 ET — closes.
+        assert not _is_forex_market_open(datetime(2026, 5, 1, 21, 0, tzinfo=timezone.utc))
 
-    def test_market_open_friday_before_2200_utc(self):
+    def test_market_open_friday_before_close_dst(self):
         from src.strategies.forex_runner import _is_forex_market_open
-        # Friday 21:59 UTC — still open.
-        assert _is_forex_market_open(datetime(2026, 5, 1, 21, 59, tzinfo=timezone.utc))
+        # 2026-05-01 (DST) Friday 20:59 UTC = 16:59 ET — still open.
+        assert _is_forex_market_open(datetime(2026, 5, 1, 20, 59, tzinfo=timezone.utc))
+
+    def test_market_open_friday_at_2159_utc_in_winter_standard_time(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # 2026-12-04 (US standard time) Friday 21:59 UTC = 16:59 ET — open.
+        # During DST the same UTC time would map to 17:59 ET (closed).
+        # This test pins the DST-aware boundary so a regression to
+        # hardcoded UTC values fails visibly.
+        assert _is_forex_market_open(datetime(2026, 12, 4, 21, 59, tzinfo=timezone.utc))
+
+    def test_market_closed_friday_at_2200_utc_in_winter_standard_time(self):
+        from src.strategies.forex_runner import _is_forex_market_open
+        # 2026-12-04 Friday 22:00 UTC = 17:00 ET — closes (US standard time).
+        assert not _is_forex_market_open(datetime(2026, 12, 4, 22, 0, tzinfo=timezone.utc))
 
 
 def test_check_signal_skips_when_market_closed_no_existing_position(tmp_db_path, monkeypatch):

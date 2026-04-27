@@ -61,7 +61,11 @@ def mock_mt5():
     mt5.TRADE_ACTION_DEAL = 1
     mt5.TRADE_ACTION_SLTP = 7
     mt5.TRADE_ACTION_REMOVE = 8
+    mt5.ORDER_FILLING_FOK = 0
     mt5.ORDER_FILLING_IOC = 1
+    mt5.ORDER_FILLING_RETURN = 2
+    mt5.SYMBOL_FILLING_FOK = 1
+    mt5.SYMBOL_FILLING_IOC = 2
     mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING = 0
     mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING = 2
     mt5.TRADE_RETCODE_DONE = 10009
@@ -70,6 +74,19 @@ def mock_mt5():
     mt5.TRADE_RETCODE_INVALID_VOLUME = 10014
     mt5.TRADE_RETCODE_NO_MONEY = 10019
     mt5.TRADE_RETCODE_MARKET_CLOSED = 10018
+    mt5.TRADE_RETCODE_INVALID_FILL = 10030
+    mt5.TRADE_RETCODE_INVALID_PRICE = 10015
+    mt5.TRADE_RETCODE_INVALID_STOPS = 10016
+    mt5.TRADE_RETCODE_TRADE_DISABLED = 10017
+    mt5.TRADE_RETCODE_LIMIT_ORDERS = 10027
+    mt5.TRADE_RETCODE_LIMIT_VOLUME = 10028
+    mt5.TRADE_RETCODE_REJECT = 10006
+
+    # Default order_calc_profit: assume contract_size=1 (PnL = volume * dprice).
+    # Forex/index tests can override with side_effect for symbol-specific math.
+    def _calc_profit_default(action, symbol, volume, open_price, close_price):
+        return float(volume) * (float(close_price) - float(open_price))
+    mt5.order_calc_profit.side_effect = _calc_profit_default
 
     # Sensible default account_info so test files don't all need to set it
     from types import SimpleNamespace

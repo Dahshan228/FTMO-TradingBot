@@ -179,6 +179,18 @@ class BTCTrendRunner:
 
         # BLOCKING-5: control-bus polling every 5 seconds.
         if self._control_bus is not None:
+            # Reap any commands stuck in 'executing' from a prior crash so
+            # the dashboard audit log doesn't show them frozen forever and
+            # the operator's last command isn't lost.
+            try:
+                reaped = self._control_bus.reap_stuck(target="btc")
+                if reaped:
+                    logger.warning(
+                        "BTCTrendRunner: reaped %d stuck control command(s) "
+                        "left in 'executing' from a prior crash", reaped,
+                    )
+            except Exception as exc:
+                logger.error("BTCTrendRunner: reap_stuck failed: %s", exc)
             scheduler.add_job(
                 self._poll_control,
                 "interval",
@@ -432,11 +444,19 @@ class BTCTrendRunner:
                 cap_pct=combined_cap,
             )
         except Exception as exc:
-            logger.warning(
-                "BTCTrendRunner: combined exposure check failed: %s — allowing entry", exc
+            # Fail-CLOSED: an exposure check failure leaves the cap silently
+            # disabled if we allow entry. Refusing entry on a transient DB
+            # blip costs at most a missed signal; allowing it can stack
+            # uncapped exposure across all bots and breach FTMO.
+            logger.error(
+                "BTCTrendRunner: combined exposure check raised: %s — "
+                "refusing entry (fail-CLOSED)", exc,
             )
-            allowed = True
-            combined_pct = self._position_size_pct
+            self._notifier.send_error(
+                f"BTC: combined exposure check failed: {exc}",
+                context="btc_combined_exposure",
+            )
+            return
 
         if not allowed:
             logger.warning(
@@ -462,13 +482,48 @@ class BTCTrendRunner:
         # SL attached at entry: entry_price - atr_stop_mult * ATR_price.
         sl_price = price - self._atr_stop_mult * atr_price
         if sl_price <= 0:
-            sl_price = None  # degenerate case; avoid negative price
+            # Degenerate ATR (extreme volatility, ATR > 50% of price). Without
+            # a valid client-side SL we'd have only the inner-kill (4%) as
+            # protection, and we'd also be unable to pass the SL to the
+            # broker. Refuse the entry rather than open an unprotected
+            # position that may gap past inner-kill before the next tick.
+            logger.error(
+                "BTCTrendRunner: ATR-derived SL=%.2f <= 0 (extreme "
+                "volatility) — refusing to enter unprotected position",
+                sl_price,
+            )
+            self._notifier.send_error(
+                "BTC: ATR-derived SL <= 0; refused entry to avoid naked position",
+                context="btc_atr_degenerate",
+            )
+            return
 
         logger.info(
             "BTCTrendRunner: golden cross — entering LONG symbol=%s lots=%.4f "
             "price=%.2f sl=%.2f atr_price=%.4f",
             self._symbol, lots, price, sl_price or 0.0, atr_price,
         )
+
+        # Re-check halt + position state under lock immediately before order
+        # submission. Kill_switch / shutdown commands flip self._halted with
+        # no lock-coordination, so a command that arrived during the slow
+        # equity / quantize_size path above must not turn into an executed
+        # order. Window remaining after this gate: only the broker round-trip
+        # itself; any kill_switch firing during submit_order will catch the
+        # resulting position via _close_all_open afterward.
+        with self._position_lock:
+            if self._halted:
+                logger.warning(
+                    "BTCTrendRunner: entry aborted — halt flag set "
+                    "between signal check and order submission"
+                )
+                return
+            if self._position is not None:
+                logger.warning(
+                    "BTCTrendRunner: entry aborted — position appeared "
+                    "between signal check and order submission"
+                )
+                return
 
         try:
             order = self._broker.submit_order(
@@ -491,7 +546,9 @@ class BTCTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
-        # H5: acquire lock only to write state, not during broker I/O.
+        # Hold the lock across position-write AND persist so a concurrent
+        # close_position can't race a torn write. Persistence is fast (one
+        # SQLite UPSERT) so the lock window is short.
         with self._position_lock:
             self._position = {
                 "entry_price": fill_price,
@@ -501,7 +558,7 @@ class BTCTrendRunner:
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,
             }
-        self._persist_position()
+            self._persist_position()
 
         self._notifier.send_trade({
             "bot": "BTC",
@@ -569,10 +626,11 @@ class BTCTrendRunner:
             fill_price, pnl * 100, reason,
         )
 
-        # H5: acquire lock only for state mutation.
+        # Hold the lock across mutation AND persist so a concurrent enter
+        # can't race a torn write that leaves DB and broker disagreeing.
         with self._position_lock:
             self._position = None
-        self._persist_position()
+            self._persist_position()
 
     # ------------------------------------------------------------------
     # Intent persistence (dashboard signal)

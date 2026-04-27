@@ -3,7 +3,7 @@ from __future__ import annotations
 """Tests for src/broker/live_loop.py."""
 
 import tempfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1763,10 +1763,11 @@ class TestStreamHandler:
             notifier=DiscordNotifier(webhook_url=None),
         )
 
-        # Bar timestamped during market hours on a weekday
+        # Bar timestamped during market hours on a weekday — Alpaca delivers
+        # UTC, so 14:30 UTC = 10:30 ET (DST) which is mid-session on 2026-04-16.
         bar = StreamBar(
             symbol="SPY",
-            timestamp=datetime(2026, 4, 16, 10, 30),
+            timestamp=datetime(2026, 4, 16, 14, 30, tzinfo=timezone.utc),
             open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
         )
         loop._on_stream_bar(bar)
@@ -1799,10 +1800,10 @@ class TestStreamHandler:
             notifier=DiscordNotifier(webhook_url=None),
         )
 
-        # Saturday — market closed
+        # Saturday 14:30 UTC = 10:30 ET (DST) — market closed.
         bar = StreamBar(
             symbol="SPY",
-            timestamp=datetime(2026, 4, 18, 10, 30),
+            timestamp=datetime(2026, 4, 18, 14, 30, tzinfo=timezone.utc),
             open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
         )
         loop._on_stream_bar(bar)
@@ -1862,7 +1863,7 @@ class TestNewsGateAllowsExits:
         with patch.object(loop._news_gate, "should_block", return_value=(True, "CPI")):
             bar = StreamBar(
                 symbol="SPY",
-                timestamp=datetime(2026, 4, 16, 10, 30),
+                timestamp=datetime(2026, 4, 16, 14, 30, tzinfo=timezone.utc),
                 open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
             )
             loop._on_stream_bar(bar)
@@ -1887,7 +1888,7 @@ class TestNewsGateAllowsExits:
         with patch.object(loop._news_gate, "should_block", return_value=(True, "FOMC")):
             bar = StreamBar(
                 symbol="SPY",
-                timestamp=datetime(2026, 4, 16, 10, 30),
+                timestamp=datetime(2026, 4, 16, 14, 30, tzinfo=timezone.utc),
                 open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
             )
             loop._on_stream_bar(bar)
@@ -1913,7 +1914,7 @@ class TestNewsGateAllowsExits:
         with patch.object(loop._news_gate, "should_block", return_value=(True, "NFP")):
             bar = StreamBar(
                 symbol="SPY",
-                timestamp=datetime(2026, 4, 16, 10, 30),
+                timestamp=datetime(2026, 4, 16, 14, 30, tzinfo=timezone.utc),
                 open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
             )
             loop._on_stream_bar(bar)

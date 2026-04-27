@@ -142,6 +142,31 @@ class ControlBus:
         )
         self.db.conn.commit()
 
+    def reap_stuck(self, target: str = "equity") -> int:
+        """Mark abandoned 'executing' commands as failed.
+
+        When a bot process crashes between ``claim_pending`` (status →
+        executing) and the terminal ``mark_completed`` / ``mark_failed`` call,
+        the row is left in 'executing' permanently. Subsequent restarts only
+        poll for ``status = 'pending'`` rows, so the abandoned command is
+        invisible — and the dashboard audit log shows it stuck "executing"
+        forever.
+
+        Each bot should call ``reap_stuck(target=...)`` once during startup,
+        before scheduling its control-poll job. Reaping is scoped per-target
+        so bot A doesn't clobber bot B's in-flight commands.
+
+        Returns the number of rows reaped (for logging).
+        """
+        cur = self.db.conn.execute(
+            "UPDATE control_commands "
+            "SET status = 'failed', result = 'reaped_on_restart', executed_at = ? "
+            "WHERE status = 'executing' AND target = ?",
+            (_utcnow_iso(), target),
+        )
+        self.db.conn.commit()
+        return cur.rowcount
+
     def recent(self, limit: int = 20) -> list[Command]:
         cur = self.db.conn.execute(
             "SELECT id, command, args, status, created_at, created_by, "

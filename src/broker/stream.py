@@ -47,6 +47,10 @@ class BarAggregator:
     _low: float = field(default=0.0, init=False)
     _close: float = field(default=0.0, init=False)
     _volume: int = field(default=0, init=False)
+    # Last window-start that was emitted (either via push boundary crossing
+    # or flush_if_stale). Late bars whose window falls at or before this are
+    # rejected — preserves the invariant that any window emits at most once.
+    _last_emitted_window: datetime | None = field(default=None, init=False)
 
     def _window_for(self, ts: datetime) -> datetime:
         """Return the window-start timestamp for a given bar timestamp."""
@@ -88,6 +92,13 @@ class BarAggregator:
         if self._window_start is not None and window < self._window_start:
             return None  # late bar; ignore
 
+        # Reject any bar whose window has already been emitted (via push or
+        # flush_if_stale). Without this, a late bar arriving after a stale-
+        # flush could re-anchor _window_start to the just-flushed window
+        # and cause a duplicate emission on the next legitimate bar.
+        if self._last_emitted_window is not None and window <= self._last_emitted_window:
+            return None
+
         if self._window_start is None:
             self._reset_with(bar)
             return None
@@ -102,6 +113,8 @@ class BarAggregator:
 
         # New window — emit the completed prior window, start a new one
         completed = self._emit_current()
+        if completed is not None:
+            self._last_emitted_window = self._window_start
         self._reset_with(bar)
         return completed
 
@@ -134,8 +147,14 @@ class BarAggregator:
         if now < window_end + timedelta(seconds=grace_seconds):
             return None
         completed = self._emit_current()
-        # Clear state so a subsequent late bar doesn't re-merge into a
-        # window we've already declared closed.
+        # Track the just-flushed window so push() rejects late bars whose
+        # window falls at-or-before it. Without this, a late bar could
+        # re-anchor _window_start to the just-flushed window and emit it
+        # a second time when the next legitimate bar arrives.
+        if completed is not None:
+            self._last_emitted_window = self._window_start
+        # Clear state so a subsequent in-window bar doesn't re-merge into
+        # the already-closed window.
         self._window_start = None
         self._symbol = None
         return completed
