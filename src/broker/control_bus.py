@@ -38,7 +38,7 @@ class ControlBus:
     db: Database
 
     def __post_init__(self) -> None:
-        self.db.conn.executescript(
+        self.db.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS control_commands (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,14 +50,11 @@ class ControlBus:
                 executed_at TEXT,
                 result TEXT,
                 target TEXT NOT NULL DEFAULT 'equity'
-            );
-            CREATE INDEX IF NOT EXISTS idx_control_commands_status
-                ON control_commands(status, id);
-            CREATE INDEX IF NOT EXISTS idx_control_commands_target
-                ON control_commands(target, status);
+            )
             """
         )
         # Idempotent migration for older DBs that pre-date the ``target`` column.
+        # MUST run before the target index is created, or pre-existing tables fail.
         cur = self.db.conn.execute("PRAGMA table_info(control_commands)")
         cols = {row[1] for row in cur.fetchall()}
         if "target" not in cols:
@@ -65,6 +62,14 @@ class ControlBus:
                 "ALTER TABLE control_commands ADD COLUMN target TEXT "
                 "NOT NULL DEFAULT 'equity'"
             )
+        self.db.conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_control_commands_status
+                ON control_commands(status, id);
+            CREATE INDEX IF NOT EXISTS idx_control_commands_target
+                ON control_commands(target, status);
+            """
+        )
         self.db.conn.commit()
 
     def submit(

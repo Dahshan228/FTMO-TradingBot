@@ -34,6 +34,29 @@ class TestSchema:
         ControlBus(db)
         ControlBus(db)  # second init must not raise
 
+    def test_migrates_legacy_schema_without_target_column(self, db):
+        # Simulate a DB created before the per-bot ``target`` column existed.
+        db.conn.executescript(
+            """
+            CREATE TABLE control_commands (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                command TEXT NOT NULL,
+                args TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT 'dashboard',
+                executed_at TEXT,
+                result TEXT
+            );
+            CREATE INDEX idx_control_commands_status
+                ON control_commands(status, id);
+            """
+        )
+        db.conn.commit()
+        ControlBus(db)  # must not raise — migration adds the missing column
+        cols = {row[1] for row in db.conn.execute("PRAGMA table_info(control_commands)").fetchall()}
+        assert "target" in cols
+
 
 class TestSubmit:
     def test_submit_returns_id(self, db):
