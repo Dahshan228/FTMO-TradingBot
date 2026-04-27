@@ -189,6 +189,7 @@ def train_fold(
     *,
     early_stopping_rounds: int = 50,
     val_fraction: float = 0.15,
+    val_purge_bars: int = 8,
 ) -> tuple[lgb.Booster, np.ndarray]:
     """Train LightGBM on one fold and predict on test set.
 
@@ -232,8 +233,16 @@ def train_fold(
 
     if use_early_stop:
         split = n - max(50, int(n * val_fraction))
-        train_X = X.iloc[:split]
-        train_y = y_train[:split]
+        # Purge gap: labels at row t reference forward returns through
+        # t + lookahead_bars (or t + triple_barrier_max_holding_bars for
+        # triple-barrier). The last `val_purge_bars` rows of train_X carry
+        # labels whose target windows overlap the first rows of val_X. Without
+        # this purge, early-stopping picks a tree count biased on leaked val
+        # signal, inflating the chosen booster size. Default 8 = max of fixed
+        # 4-bar lookahead and 8-bar triple-barrier max_holding.
+        purge = max(0, int(val_purge_bars))
+        train_X = X.iloc[: max(1, split - purge)]
+        train_y = y_train[: max(1, split - purge)]
         val_X = X.iloc[split:]
         val_y = y_train[split:]
         train_data = lgb.Dataset(train_X, label=train_y)

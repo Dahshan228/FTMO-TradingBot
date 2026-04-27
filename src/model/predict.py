@@ -1,16 +1,28 @@
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
 
-_model_cache: dict[str, lgb.Booster] = {}
+# Cache key includes the file's mtime so atomic-promote (which replaces the
+# file in place) is automatically picked up by callers that don't know to
+# call invalidate_model_cache(). The live loop's reload_model command DOES
+# call invalidate, but ad-hoc scripts (compute_baseline subprocess, repl
+# imports, dashboard divergence panel) historically reused stale models.
+_model_cache: dict[tuple[str, float], lgb.Booster] = {}
 
 
 def _get_model(model_path: str) -> lgb.Booster:
-    if model_path not in _model_cache:
-        _model_cache[model_path] = lgb.Booster(model_file=model_path)
-    return _model_cache[model_path]
+    try:
+        mtime = os.path.getmtime(model_path)
+    except OSError:
+        mtime = 0.0
+    key = (model_path, mtime)
+    if key not in _model_cache:
+        _model_cache[key] = lgb.Booster(model_file=model_path)
+    return _model_cache[key]
 
 
 def invalidate_model_cache(model_path: str | None = None) -> None:
@@ -18,7 +30,11 @@ def invalidate_model_cache(model_path: str | None = None) -> None:
     if model_path is None:
         _model_cache.clear()
     else:
-        _model_cache.pop(model_path, None)
+        # Drop every cache key matching this path regardless of mtime so a
+        # subsequent _get_model rereads the file.
+        for key in list(_model_cache.keys()):
+            if key[0] == model_path:
+                _model_cache.pop(key, None)
 
 
 def signal_score_from_proba(proba: np.ndarray) -> float:

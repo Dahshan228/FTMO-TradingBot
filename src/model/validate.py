@@ -51,7 +51,14 @@ def run_promotion_gate(
             details: dict of computed values for diagnostics
     """
     # 1. Folds profitable — ratio-based so the bar tracks fold count.
-    profitable_count = sum(1 for m in fold_metrics if m["net_return"] > 0)
+    # A zero-trade fold (model wisely sat out a quiet year) preserved capital
+    # perfectly and is NOT a loss — count it alongside profitable folds.
+    # Without this, a strategy that correctly sits out chop years gets
+    # penalized as if it lost money, and the gate rejects strong models.
+    profitable_count = sum(
+        1 for m in fold_metrics
+        if m["net_return"] > 0 or m.get("num_trades", 1) == 0
+    )
     n_folds = len(fold_metrics)
     required = max(
         MIN_PROFITABLE_FOLDS_ABS,

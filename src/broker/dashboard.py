@@ -280,12 +280,23 @@ def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
             f"<span class='value' style='{color_attr}'>{value}</span></span>")
 
 
-def _render_bot_intent_pill(intent: dict | None, bot_label: str) -> None:
+def _render_bot_intent_pill(
+    intent: dict | None,
+    bot_label: str,
+    *,
+    stale_after_hours: float = 2.0,
+) -> None:
     """Render a one-line intent sentence with a color-coded direction badge.
 
     Color: green for long/held_long, red for short/held_short/halted, grey
     for flat or missing intent. A yellow stale tag is appended when the
-    intent is older than 2 hours.
+    intent is older than ``stale_after_hours``.
+
+    The stale threshold defaults to 2h (right for the equity bot's 15-min
+    bar cadence). For BTC/forex which check signals at 1h intervals (or
+    daily), pass a wider threshold — otherwise the pill marks healthy
+    daily-cadence bots stale ~22 hrs/day, training the operator to ignore
+    real stale alerts on the equity bot.
     """
     from datetime import datetime, timezone, timedelta
 
@@ -313,7 +324,7 @@ def _render_bot_intent_pill(intent: dict | None, bot_label: str) -> None:
         try:
             ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
             age = datetime.now(timezone.utc) - ts
-            if age > timedelta(hours=2):
+            if age > timedelta(hours=stale_after_hours):
                 stale_tag = (
                     f" <span style='color:{COLOR_WARN};font-size:11px'>"
                     f"(stale -- {int(age.total_seconds() / 3600)}h old)</span>"
@@ -617,7 +628,20 @@ def _render_drift_card(db: Database) -> None:
         st.info("No baseline. Run **Compute Baseline** to enable drift detection.")
         return
     metrics = TradeMetrics(db)
-    div = metrics.backtest_divergence(n_days=30)
+    # Use the SAME n_days as the live drift-check job so the operator sees
+    # the same z-score the auto-pause uses. Mismatched windows (was 30 here
+    # vs 7 in live_loop) made the dashboard show |z|=1.5 OK while live was
+    # computing |z|=3.5 and approaching auto-pause.
+    config_drift_n_days = 7
+    drift_pause_z = 3.0
+    try:
+        from src.config import load_config
+        live_cfg = load_config().get("live", {})
+        config_drift_n_days = int(live_cfg.get("drift_check_n_days", 7))
+        drift_pause_z = float(live_cfg.get("drift_auto_pause_z", 3.0))
+    except Exception:
+        pass
+    div = metrics.backtest_divergence(n_days=config_drift_n_days)
     if div["live_n"] == 0:
         st.caption(f"Baseline ready (n={baseline['n']}, mean={baseline['mean']:+.3f}). "
                    "Live signal log empty — need data for drift comparison.")
@@ -625,8 +649,9 @@ def _render_drift_card(db: Database) -> None:
     c1, c2, c3 = st.columns(3)
     c1.metric("Live mean", f"{div['live_mean']:+.3f}",
               delta=f"vs {div['backtest_mean']:+.3f}")
-    z_label = "OK" if abs(div["mean_z"]) < 2 else "DRIFT"
-    c2.metric("Z-score", f"{div['mean_z']:+.2f}σ", delta=z_label,
+    z_label = "OK" if abs(div["mean_z"]) < drift_pause_z else "DRIFT"
+    c2.metric(f"Z-score (n_days={config_drift_n_days})",
+              f"{div['mean_z']:+.2f}σ", delta=z_label,
               delta_color="inverse")
     c3.metric("Std ratio", f"{div['std_ratio']:.2f}×")
     st.caption(f"n={baseline['n']} · {baseline.get('computed_at', '?')[:10]} · "
@@ -672,9 +697,18 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
                 f"Submitted {confirming} to {len(targets)} bots "
                 f"(#{', #'.join(str(i) for i in ids)})"
             )
+            # Clear BOTH the action flag AND the text-input session-state so
+            # the next click of KILL SWITCH/Shutdown can't re-fire instantly
+            # off the cached "YES" value. Without this, Streamlit's widget
+            # cache replays "YES" on the next render of confirm_input_*,
+            # bypassing the operator's typed confirmation entirely.
             st.session_state.confirm_action = None
+            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown"):
+                st.session_state.pop(_k, None)
         elif cancelled:
             st.session_state.confirm_action = None
+            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown"):
+                st.session_state.pop(_k, None)
 
 
 def _render_all_bots_card(jm: JobManager, *, is_live_mode: bool) -> None:
@@ -760,18 +794,34 @@ def _render_bot_process_card(jm: JobManager, *, is_live_mode: bool) -> None:
     _render_all_bots_card(jm, is_live_mode=is_live_mode)
 
 
+_BROADCAST_TARGETS = ("equity", "btc", "forex")
+
+
+def _broadcast(bus: ControlBus, command: str) -> list[int]:
+    """Submit ``command`` once per bot. Returns the list of command ids."""
+    return [bus.submit(command, target=t) for t in _BROADCAST_TARGETS]
+
+
 def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:
-    """Trading-side controls — Pause / Resume / Close Position."""
+    """Trading-side controls — Pause / Resume / Close Position.
+
+    Broadcasts to all three bots (equity/btc/forex) — earlier behaviour
+    only targeted equity, leaving the operator with no way to pause BTC
+    or forex from this panel even though both have control-bus handlers.
+    """
     st.markdown("<p class='styled-subheader'>Trading</p>",
                 unsafe_allow_html=True)
-    st.caption("Pause/resume the loop's entry decisions, or flatten now.")
+    st.caption("Pause/resume entry decisions, or flatten now (all bots).")
     if st.button("Pause", use_container_width=True, key="trade_pause"):
-        cid = bus.submit("pause"); st.success(f"Pause submitted (#{cid})")
+        ids = _broadcast(bus, "pause")
+        st.success(f"Pause submitted to {len(ids)} bots (#{', #'.join(str(i) for i in ids)})")
     if st.button("Resume", use_container_width=True, key="trade_resume"):
-        cid = bus.submit("resume"); st.success(f"Resume submitted (#{cid})")
+        ids = _broadcast(bus, "resume")
+        st.success(f"Resume submitted to {len(ids)} bots (#{', #'.join(str(i) for i in ids)})")
     if st.button("Close Position", use_container_width=True,
                  disabled=not has_position, key="trade_close"):
-        cid = bus.submit("close_position"); st.success(f"Close submitted (#{cid})")
+        ids = _broadcast(bus, "close_position")
+        st.success(f"Close submitted to {len(ids)} bots (#{', #'.join(str(i) for i in ids)})")
 
 
 def _render_danger_card() -> None:
@@ -1103,9 +1153,16 @@ def _render_forex_bot_section(db: Database, config: dict) -> None:
         return
     fx_cfg = config.get("broker", {}).get("forex", {})
     pairs = fx_cfg.get("pairs", [])
-    symbols: list[str] = [str(p.get("symbol", "")).replace(".sim", "")
-                          for p in pairs if p.get("symbol")]
-    if not symbols:
+    # Two views of each symbol: the raw broker symbol (e.g. "GBPJPY.sim")
+    # which is what runners use as state-key suffixes, and the stripped
+    # version used to build yfinance chart tickers. Mixing them broke
+    # forex intent + position-marker lookups on the demo .sim suffix —
+    # the dashboard would query ``mt5_forex:last_intent:GBPJPY`` while
+    # the runner persisted ``mt5_forex:last_intent:GBPJPY.sim``.
+    raw_symbols: list[str] = [
+        str(p["symbol"]) for p in pairs if p.get("symbol")
+    ]
+    if not raw_symbols:
         # No pairs configured -- nothing to render.
         return
 
@@ -1114,17 +1171,21 @@ def _render_forex_bot_section(db: Database, config: dict) -> None:
             from src.broker.dashboard_data import (
                 load_bot_intent, load_forex_state, load_open_position_marker,
             )
-            cols = st.columns(len(symbols))
-            for col, sym in zip(cols, symbols):
+            cols = st.columns(len(raw_symbols))
+            for col, raw_sym in zip(cols, raw_symbols):
+                chart_sym = raw_sym.replace(".sim", "")  # for yfinance only
                 with col:
-                    intent = load_bot_intent(db, f"mt5_forex:last_intent:{sym}")
-                    _render_bot_intent_pill(intent, sym)
-                    chart_df = _cached_forex_chart(sym, 120)
-                    marker_dict = load_open_position_marker(db, f"mt5_forex:position:{sym}")
+                    intent = load_bot_intent(db, f"mt5_forex:last_intent:{raw_sym}")
+                    # Forex runner checks daily; intent only refreshes
+                    # after the daily cron. 26h threshold gives a normal
+                    # 24h cadence + grace.
+                    _render_bot_intent_pill(intent, chart_sym, stale_after_hours=26)
+                    chart_df = _cached_forex_chart(chart_sym, 120)
+                    marker_dict = load_open_position_marker(db, f"mt5_forex:position:{raw_sym}")
                     markers = pd.DataFrame([marker_dict]) if marker_dict else None
                     _make_price_chart(
                         chart_df,
-                        title=f"{sym} -- daily",
+                        title=f"{chart_sym} -- daily",
                         overlays=[("fast_ma", "fast"), ("slow_ma", "slow")],
                         markers=markers,
                         height=220,
@@ -1168,7 +1229,9 @@ def _render_btc_bot_section(db: Database, config: dict) -> None:
                 load_bot_intent, load_btc_state, load_open_position_marker,
             )
             intent = load_bot_intent(db, "mt5_btc:last_intent")
-            _render_bot_intent_pill(intent, "BTC")
+            # BTC runner checks signals at the daily cron; 26h threshold
+            # accommodates that cadence + a small grace.
+            _render_bot_intent_pill(intent, "BTC", stale_after_hours=26)
 
             chart_df = _cached_btc_chart(120)
             marker_dict = load_open_position_marker(db, "mt5_btc:btc_position")
@@ -1237,14 +1300,18 @@ def _render_basic_intent_strip(db: Database, config: dict) -> None:
 
     _render_bot_intent_pill(load_bot_intent(db, "last_intent"), "Equity")
     if is_mt5:
-        _render_bot_intent_pill(load_bot_intent(db, "mt5_btc:last_intent"), "BTC")
+        _render_bot_intent_pill(
+            load_bot_intent(db, "mt5_btc:last_intent"),
+            "BTC", stale_after_hours=26,
+        )
         pairs = config.get("broker", {}).get("forex", {}).get("pairs", [])
         for p in pairs:
-            sym = str(p.get("symbol", "")).replace(".sim", "")
-            if sym:
+            raw_sym = str(p.get("symbol", ""))
+            chart_sym = raw_sym.replace(".sim", "")
+            if raw_sym:
                 _render_bot_intent_pill(
-                    load_bot_intent(db, f"mt5_forex:last_intent:{sym}"),
-                    sym,
+                    load_bot_intent(db, f"mt5_forex:last_intent:{raw_sym}"),
+                    chart_sym, stale_after_hours=26,
                 )
 
 

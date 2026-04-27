@@ -602,12 +602,16 @@ class MT5Adapter(BrokerAdapter):
             notional = size_frac * equity
             raw_lots = notional / (price * si.trade_contract_size)
 
-        # Round-to-nearest-step. The previous behavior (floor) chronically
-        # under-sized when raw_lots fell mid-step — e.g. GBPJPY 0.0369 lots
-        # floored to 0.03 (19% under target). Round-to-nearest matches the
-        # backtest's continuous-lot semantics and overshoots by at most
-        # 0.5 step in either direction. The volume_min gate still catches
-        # genuinely-too-small targets (raw_lots < 0.5 step rounds to 0).
+        # Round-to-nearest-step. Closest to backtest's continuous-lot
+        # semantics; overshoots by at most 0.5 step. Callers that pass a
+        # PRE-CAPPED size_frac (live_loop._execute_action respects
+        # max_notional_pct and buying_power) accept that round-up may
+        # exceed the cap by at most 0.5 step worth of notional — small
+        # enough to be tolerable given the bot's 22% combined exposure
+        # vs 60% combined cap. BTC/forex runners use size_pct directly
+        # (no pre-cap) so round-to-nearest matches backtest behaviour.
+        # The volume_min gate still catches genuinely-too-small targets
+        # (raw_lots < 0.5 step rounds to 0).
         step = float(si.volume_step)
         lots = round(raw_lots / step) * step
         lots = round(lots, 8)  # FP cleanup

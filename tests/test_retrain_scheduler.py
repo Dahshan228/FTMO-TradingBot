@@ -68,15 +68,18 @@ class TestAtomicPromote:
         staging.mkdir()
         production.mkdir()
 
-        # Write the set of files — some in PROMOTE_FILES, some not.
-        (staging / "fold_7.lgb").write_bytes(b"binary model")
+        # Files written by run_training._atomic_promote use the production_*
+        # prefix; the previous PROMOTE_FILES list referenced fold_7.lgb /
+        # sizing_stats.json which never matched, leaving every retrain a
+        # silent no-op. This test pins the corrected names.
+        (staging / "production.lgb").write_bytes(b"binary model")
         (staging / "promotion.json").write_text("{}")
         (staging / "random_debug.log").write_text("should not move")
 
         moved = rs._atomic_promote(str(staging), str(production))
-        assert "fold_7.lgb" in moved
+        assert "production.lgb" in moved
         assert "promotion.json" in moved
-        assert (production / "fold_7.lgb").exists()
+        assert (production / "production.lgb").exists()
         # Unrelated file is untouched
         assert (staging / "random_debug.log").exists()
         assert not (production / "random_debug.log").exists()
@@ -85,19 +88,19 @@ class TestAtomicPromote:
         staging = tmp_path / "staging"
         production = tmp_path / "production"
         staging.mkdir()
-        (staging / "sizing_stats.json").write_text("{}")
+        (staging / "production_sizing_stats.json").write_text("{}")
         moved = rs._atomic_promote(str(staging), str(production))
-        assert moved == ["sizing_stats.json"]
+        assert moved == ["production_sizing_stats.json"]
 
     def test_overwrite_existing(self, tmp_path):
         staging = tmp_path / "staging"
         production = tmp_path / "production"
         staging.mkdir()
         production.mkdir()
-        (staging / "fold_7.lgb").write_bytes(b"new")
-        (production / "fold_7.lgb").write_bytes(b"old")
+        (staging / "production.lgb").write_bytes(b"new")
+        (production / "production.lgb").write_bytes(b"old")
         rs._atomic_promote(str(staging), str(production))
-        assert (production / "fold_7.lgb").read_bytes() == b"new"
+        assert (production / "production.lgb").read_bytes() == b"new"
 
 
 class TestLock:

@@ -747,6 +747,11 @@ class JobManager:
                 started = datetime.fromisoformat(started_at)
             except ValueError:
                 return None, "lost"
+            # Legacy rows may have written naive ISO timestamps. Subtracting
+            # naive from tz-aware now() raises TypeError and crashes the
+            # whole reconcile loop. Normalize to tz-aware UTC defensively.
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
             age = (datetime.now(timezone.utc) - started).total_seconds()
             if age < 2.0:
                 return None, None

@@ -19,6 +19,7 @@ when orders fail.
 """
 
 import copy
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
@@ -254,7 +255,7 @@ class ExecutionEngine:
 
         if hypothetical_pos is not None:
             exit_prop = self._decide_exit(
-                bar_idx, timestamp, open_, high, low, close, signal,
+                bar_idx, timestamp, open_, high, low, close, signal, atr,
             )
             if exit_prop is not None:
                 proposals.append(exit_prop)
@@ -304,6 +305,7 @@ class ExecutionEngine:
         low: float,
         close: float,
         signal: float,
+        atr: float,
     ) -> Optional[TradeProposal]:
         pos = self.position
         assert pos is not None
@@ -334,9 +336,13 @@ class ExecutionEngine:
         pos.stop_state = trial_state
 
         # 2. Signal reversal — threshold flip (not sign flip) to avoid noise churn.
-        if pos.side == "long" and signal < -self._signal_threshold:
+        # Use the same vol-scaled threshold as entry so the asymmetry doesn't
+        # whipsaw: in a vol spike entry needs |signal|>2× base but reversal
+        # used to fire at -1× base, flipping us out within a bar of entering.
+        reversal_threshold = self._effective_signal_threshold(close, atr)
+        if pos.side == "long" and signal < -reversal_threshold:
             return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
-        if pos.side == "short" and signal > self._signal_threshold:
+        if pos.side == "short" and signal > reversal_threshold:
             return self._make_full_close_proposal(bar_idx, timestamp, close, "signal_reversal")
 
         return None
@@ -364,7 +370,12 @@ class ExecutionEngine:
         # loop's fail-closed branch when no cached daily ATR exists) would
         # set SL/TP at the entry price, causing instant stop-out / churn.
         # Also required for the ATR-scaled threshold below.
-        if atr <= 0:
+        # ``nan <= 0`` returns False, so a NaN ATR (insufficient history,
+        # corrupt fetch row) would slip past a plain ``<= 0`` check; the
+        # entry would proceed with NaN-derived stops, leaving a naked
+        # position that can't be tripped by ``check_stops`` (NaN comparisons
+        # all return False). Reject any non-finite ATR explicitly.
+        if not math.isfinite(atr) or atr <= 0:
             return None
 
         # 1. Signal threshold — ATR-scaled to mirror the training flat zone.

@@ -262,6 +262,17 @@ class BTCTrendRunner:
 
     def _check_signal(self, *, log_bars: bool = False, _from_yfinance: bool = False) -> None:
         """Fetch daily bars, compute crossover, and enter or exit as needed."""
+        # Stamp last_signal_check immediately so the dashboard can prove
+        # the runner is actually polling. Dashboard reads this key; the
+        # runner historically never wrote it, leaving the operator with
+        # no observable confirmation that hourly/daily checks were firing.
+        try:
+            self._state.set_state(
+                "mt5_btc:last_signal_check",
+                datetime.now(timezone.utc).isoformat(),
+            )
+        except Exception:
+            pass
         # H5: read snapshot under lock; do all broker I/O outside lock.
         with self._position_lock:
             halted = self._halted
@@ -549,6 +560,19 @@ class BTCTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
+        # Use broker's actual filled qty when available — adapter now
+        # returns status="partially_filled" with order.filled_qty when the
+        # magic-scan recovers a partial fill. Persisting requested `lots`
+        # would have us track more than the broker actually holds, over-
+        # reporting combined exposure and over-sizing the close.
+        actual_lots = (
+            float(order.filled_qty) if order.filled_qty else lots
+        )
+        if actual_lots != lots:
+            logger.warning(
+                "BTCTrendRunner: partial fill — requested=%.4f filled=%.4f",
+                lots, actual_lots,
+            )
         # Hold the lock across position-write AND persist so a concurrent
         # close_position can't race a torn write. Persistence is fast (one
         # SQLite UPSERT) so the lock window is short.
@@ -556,7 +580,7 @@ class BTCTrendRunner:
             self._position = {
                 "entry_price": fill_price,
                 "entry_atr_price": atr_price,
-                "lots": lots,
+                "lots": actual_lots,
                 "broker_ref": order.id,
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,

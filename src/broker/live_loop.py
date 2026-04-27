@@ -202,6 +202,11 @@ class LiveTradingLoop:
         self._fetch_failure_count: int = 0
         self._fetch_circuit_threshold: int = int(live_cfg.get("fetch_circuit_threshold", 3))
         self._fetch_circuit_tripped: bool = initial_fetch_circuit_tripped
+        # Explicit reason for the most recent pause. _ftmo_daily_baseline_reset
+        # auto-clears _paused only when reason == "ftmo_daily" — prevents the
+        # baseline-reset from silently un-pausing drift / bar-circuit / MTM
+        # daily-loss pauses, which share _paused but are NOT FTMO-trip events.
+        self._pause_reason: str | None = None
         # Dedup at tick granularity, not day. Two callers (signal + ATR) on the
         # same tick share _bar_count and must increment once. A previous
         # date-based key meant intraday outages never accumulated past 1.
@@ -750,9 +755,15 @@ class LiveTradingLoop:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
 
-                self._persist_last_intent(signal_score, regime)
+                # Persist durable trade state FIRST (position + risk).
+                # _persist_last_intent has no try/except by design, so a
+                # programmer error in intent construction (typo, None field)
+                # raises out of this block — but durable state is already
+                # saved, so the broker's just-executed trade survives any
+                # subsequent restart.
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
+                self._persist_last_intent(signal_score, regime)
 
             # Flatten OUTSIDE the decision lock — submit + wait_for_fill can
             # take seconds and must not starve other bar handlers (especially
@@ -965,6 +976,7 @@ class LiveTradingLoop:
                     )
                 except Exception:
                     logger.exception("notifier failed on bar_handler_circuit")
+                self._pause_reason = "bar_circuit"
                 self._set_paused(True)
 
     # ------------------------------------------------------------------
@@ -1047,6 +1059,7 @@ class LiveTradingLoop:
                     "FTMO daily limit: flatten-on-halt raised — "
                     "position may remain open"
                 )
+            self._pause_reason = "ftmo_daily"
             self._set_paused(True)
 
     def _track_ftmo_daily_pnl(
@@ -1169,9 +1182,12 @@ class LiveTradingLoop:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
 
-                self._persist_last_intent(signal_score, regime)
+                # Durable trade state first; intent (dashboard-only) last
+                # so a programmer error in intent construction can't
+                # corrupt position/risk persistence.
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
+                self._persist_last_intent(signal_score, regime)
 
             # Flatten OUTSIDE the decision lock — see _on_stream_bar comment.
             if pending_flatten is not None:
@@ -1254,10 +1270,25 @@ class LiveTradingLoop:
         self._bars_buffer = self._trim_buffer(combined)
 
     def _trim_buffer(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Dedupe on timestamp, sort ascending, keep the last N rows."""
+        """Dedupe on timestamp, sort ascending, keep the last N rows.
+
+        Normalises timestamps to tz-naive UTC. MT5Adapter.get_bars returns
+        tz-aware UTC; AlpacaAdapter and yfinance return tz-naive. Without
+        this normalization, concat-ing a tz-aware warm buffer with a
+        tz-naive stream bar produces an object-dtype column that fails on
+        sort_values("timestamp") with "Cannot compare tz-naive and tz-aware
+        timestamps", which the bar handler catches, increments
+        _consecutive_bar_exceptions, and after 3 strikes auto-pauses the
+        loop. Strip the tz here so every downstream consumer sees a single
+        canonical dtype.
+        """
         if df is None or df.empty:
             return df
-        out = df.drop_duplicates(subset=["timestamp"], keep="last")
+        out = df.copy()
+        ts = out["timestamp"]
+        if hasattr(ts, "dt") and ts.dt.tz is not None:
+            out["timestamp"] = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+        out = out.drop_duplicates(subset=["timestamp"], keep="last")
         out = out.sort_values("timestamp", kind="stable").reset_index(drop=True)
         return out.tail(self._bars_buffer_max_rows).reset_index(drop=True)
 
@@ -1441,6 +1472,7 @@ class LiveTradingLoop:
         """
         self._fetch_circuit_tripped = True
         self._paused = True
+        self._pause_reason = "fetch_circuit"
         self._save_halt_flags()
         logger.error(
             f"Fetch circuit breaker tripped after "
@@ -2111,16 +2143,32 @@ class LiveTradingLoop:
             p.raw_pnl = raw_pnl
             p.action.price = fill_price
 
-            # Broker partially filled a close → demote full_close to partial_close
-            # so engine retains the residual shares that are still on the book.
+            # Broker partially filled a close → reconcile the proposal with
+            # the actual filled fraction. Applies to BOTH full_close (demote
+            # to partial_close) and an already-partial_close where the
+            # broker filled even less than requested. Without this the
+            # engine decrements pos.size by the REQUESTED fraction even
+            # though the broker only cleared `pending` of it, leaving the
+            # engine convinced it holds less than the broker still does.
             pending = self._pending_close_fill_fraction
             self._pending_close_fill_fraction = None
-            if pending is not None and pending < 1.0 and p.kind == "full_close":
-                p.kind = "partial_close"
-                p.partial_fraction = pending
-                p.close_equity_frac = pending * pos.size
-                p.exit_reason = p.exit_reason or "partial_fill_residual"
-                p.new_stop_state = pos.stop_state
+            if pending is not None and pending < 1.0:
+                if p.kind == "full_close":
+                    p.kind = "partial_close"
+                    p.partial_fraction = pending
+                    p.close_equity_frac = pending * pos.size
+                    p.exit_reason = p.exit_reason or "partial_fill_residual"
+                    p.new_stop_state = pos.stop_state
+                elif p.kind == "partial_close":
+                    # Engine intended to close `partial_fraction` of pos; broker
+                    # only cleared `pending` of THAT amount. Effective close
+                    # fraction is partial_fraction × pending.
+                    orig_frac = float(p.partial_fraction or 0)
+                    eff_frac = orig_frac * pending
+                    orig_close_eq = float(p.close_equity_frac or 0)
+                    p.partial_fraction = eff_frac
+                    p.close_equity_frac = orig_close_eq * pending
+                    p.exit_reason = p.exit_reason or "partial_fill_partial_close"
 
             # Thread actual cleared share count into the proposal so the
             # engine decrements Position.qty by exactly what the broker
@@ -2189,6 +2237,7 @@ class LiveTradingLoop:
                 f"{rm._daily_pnl + rm._unrealized_pnl:+.4f}"
             )
             self._paused = True
+            self._pause_reason = "mtm_daily_loss"
             self._save_halt_flags()
             if self._flatten_on_halt and self._engine.position is not None:
                 pending_flatten = "mtm_daily_loss"
@@ -2560,6 +2609,12 @@ class LiveTradingLoop:
         filled_fraction_of_position = total_filled_qty / pos_qty_before
         filled_fraction_of_position = max(0.0, min(1.0, filled_fraction_of_position))
         self._pending_close_fill_fraction = filled_fraction_of_position
+        # Also stash the AUTHORITATIVE filled qty so the engine decrements
+        # Position.qty by exactly what the broker cleared, instead of a
+        # fraction × pos.qty approximation. The clean-fill path (line ~2042)
+        # always set this; the retry path used to leave it None, leading to
+        # engine state that disagreed with the broker after partial fills.
+        self._last_close_qty = float(total_filled_qty)
         if filled_fraction_of_position < 1.0:
             action.size = filled_fraction_of_position
 
@@ -2945,8 +3000,14 @@ class LiveTradingLoop:
         # 5% daily envelope; if no other halt source is active and both FTMO
         # gates pass against the new baseline, the bot can resume trading at
         # the next signal without operator intervention.
+        #
+        # Critical: only auto-clear when the pause's recorded REASON is
+        # "ftmo_daily". Drift / 3-strike-bar-circuit / MTM-daily-loss also
+        # set _paused=True (without _manual_pause) — those must NOT be
+        # silently cleared overnight; operator must investigate first.
         if (
             self._paused
+            and self._pause_reason == "ftmo_daily"
             and not self._killed
             and not self._manual_pause
             and not self._fetch_circuit_tripped
@@ -2954,10 +3015,11 @@ class LiveTradingLoop:
             and self._ftmo_compliance.check_daily_limit(equity)
         ):
             self._paused = False
+            self._pause_reason = None
             self._save_halt_flags()
             logger.info(
-                "FTMO baseline reset: auto-cleared _paused (no other halt "
-                "source active, equity above both FTMO floors)"
+                "FTMO baseline reset: auto-cleared FTMO-daily-trip pause "
+                "(equity above both FTMO floors)"
             )
 
     def _refresh_calendar(self) -> None:
@@ -3064,6 +3126,7 @@ class LiveTradingLoop:
             return
 
         self._paused = True
+        self._pause_reason = "drift"
         self._save_halt_flags()
         msg = (
             f"Signal drift auto-pause: |mean_z|={z:.2f} > "
@@ -3397,59 +3460,64 @@ class LiveTradingLoop:
         if self._killed:
             raise RuntimeError("kill switch is active — restart the loop to resume trading")
         force = bool((cmd.args or {}).get("force"))
-        # If the data-outage circuit was tripped, probe the fetcher before
-        # clearing it. Operators in a hurry used to clear the flag implicitly
-        # on resume — but if upstream is still broken the loop quietly resumes
-        # trading on whatever the fetcher serves next tick. Force-flag exists
-        # for cases where the operator has out-of-band evidence of health.
-        if self._fetch_circuit_tripped and not force:
-            if self._fetcher is None:
+        # Run the FTMO probe + flag-clear under the decision lock (matches
+        # _cmd_pause). Without this, a concurrent bar handler can be
+        # holding the lock booking a fresh loss while we read stale equity,
+        # pass both gates, clear _paused, and resume — the loss completes
+        # under the lock and the bot is now trading on equity that's
+        # actually below the FTMO daily floor.
+        with self._decision_lock:
+            # If the data-outage circuit was tripped, probe the fetcher
+            # before clearing it. Operators in a hurry used to clear the
+            # flag implicitly on resume — but if upstream is still broken
+            # the loop quietly resumes trading on whatever the fetcher
+            # serves next tick. Force-flag exists for cases where the
+            # operator has out-of-band evidence of health.
+            if self._fetch_circuit_tripped and not force:
+                if self._fetcher is None:
+                    self._fetch_circuit_tripped = False
+                else:
+                    try:
+                        probe = self._fetcher.fetch()
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"resume probe failed: fetcher raised {type(exc).__name__}: {exc}. "
+                            "Investigate upstream or resume with args={'force': true}."
+                        ) from exc
+                    if not probe:
+                        raise RuntimeError(
+                            "resume probe failed: fetcher returned empty. "
+                            "Upstream is still degraded. Investigate or resume with "
+                            "args={'force': true}."
+                        )
+                    self._fetch_circuit_tripped = False
+            elif self._fetch_circuit_tripped and force:
                 self._fetch_circuit_tripped = False
-            else:
+            # Re-check FTMO compliance before clearing pause. Force bypasses.
+            if not force and self._ftmo_compliance is not None:
                 try:
-                    probe = self._fetcher.fetch()
+                    equity = self._broker.get_account().equity
                 except Exception as exc:
                     raise RuntimeError(
-                        f"resume probe failed: fetcher raised {type(exc).__name__}: {exc}. "
-                        "Investigate upstream or resume with args={'force': true}."
+                        f"resume FTMO probe failed: get_account raised "
+                        f"{type(exc).__name__}: {exc}. Resume with args={{'force': true}} "
+                        "to bypass."
                     ) from exc
-                if not probe:
+                if not self._ftmo_compliance.check_overall_limit(equity):
                     raise RuntimeError(
-                        "resume probe failed: fetcher returned empty. "
-                        "Upstream is still degraded. Investigate or resume with "
+                        f"resume blocked: equity {equity:.2f} below FTMO overall floor. "
+                        "Resume with args={'force': true} to bypass."
+                    )
+                if not self._ftmo_compliance.check_daily_limit(equity):
+                    raise RuntimeError(
+                        f"resume blocked: equity {equity:.2f} below FTMO daily floor. "
+                        "Wait for 17:00 Prague baseline reset or resume with "
                         "args={'force': true}."
                     )
-                self._fetch_circuit_tripped = False
-        elif self._fetch_circuit_tripped and force:
-            self._fetch_circuit_tripped = False
-        # Re-check FTMO compliance before clearing pause. An FTMO daily-loss
-        # trip set _paused=True; if the operator force-resumes before the
-        # 17:00 Prague baseline reset, equity is still below yesterday's
-        # FTMO floor and the next entry signal would re-trip the limit.
-        # Force-flag bypasses (operator may have out-of-band evidence).
-        if not force and self._ftmo_compliance is not None:
-            try:
-                equity = self._broker.get_account().equity
-            except Exception as exc:
-                raise RuntimeError(
-                    f"resume FTMO probe failed: get_account raised "
-                    f"{type(exc).__name__}: {exc}. Resume with args={{'force': true}} "
-                    "to bypass."
-                ) from exc
-            if not self._ftmo_compliance.check_overall_limit(equity):
-                raise RuntimeError(
-                    f"resume blocked: equity {equity:.2f} below FTMO overall floor. "
-                    "Resume with args={'force': true} to bypass."
-                )
-            if not self._ftmo_compliance.check_daily_limit(equity):
-                raise RuntimeError(
-                    f"resume blocked: equity {equity:.2f} below FTMO daily floor. "
-                    "Wait for 17:00 Prague baseline reset or resume with "
-                    "args={'force': true}."
-                )
-        self._paused = False
-        self._manual_pause = False
-        self._save_halt_flags()
+            self._paused = False
+            self._manual_pause = False
+            self._pause_reason = None
+            self._save_halt_flags()
         return "resumed"
 
     def _cmd_kill_switch(self, cmd: Command) -> str:

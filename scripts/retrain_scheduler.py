@@ -48,16 +48,26 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 STAGING_DIR = "models/staging"
-PRODUCTION_DIR = "models"
+# Default production dir; can be overridden via --production-dir or auto-
+# detected from settings.yaml's model.path.parent at runtime. The previous
+# hardcoded "models" value mismatched the actual deploy path
+# (`models_gspc_full_kelly/`), so the live loop's reload-sentinel was
+# created in the wrong directory and the entire promotion was a no-op.
+PRODUCTION_DIR_DEFAULT = "models"
 LOCK_PATH = "data/.retrain.lock"
 LOCK_STALE_SECONDS = 6 * 3600  # a run longer than 6h is wedged
 DEGRADATION_CAP = 0.10  # new Sharpe must not be >10% worse than current
 
+# Files written by ``run_training._atomic_promote`` — we must promote the
+# actual file names. Previous list ("fold_7.lgb", "sizing_stats.json", ...)
+# never matched what training writes, so every scheduled retrain silently
+# moved at most "promotion.json" and the new model never reached production.
 PROMOTE_FILES = (
-    "fold_7.lgb",
-    "sizing_stats.json",
-    "signal_threshold.json",
-    "best_params.json",
+    "production.lgb",
+    "production_sizing_stats.json",
+    "production_signal_threshold.json",
+    "production_best_params.json",
+    "production_execution.json",
     "promotion.json",
     "shap_report.json",
 )
@@ -250,12 +260,36 @@ def _notify(message: str, context: str) -> None:
         logger.warning(f"Discord notify failed: {e}")
 
 
+def _detect_production_dir() -> str:
+    """Read settings.yaml model.path and return its parent directory.
+
+    The live loop's reload-sentinel lives at ``Path(model.path).parent /
+    .promotion_in_progress``; the scheduler must write the sentinel to the
+    SAME directory or the live reload races with multi-file promotion.
+    Falls back to PRODUCTION_DIR_DEFAULT if config is unavailable.
+    """
+    try:
+        from src.config import load_config
+        cfg = load_config()
+        path = cfg.get("model", {}).get("path", "")
+        parent = str(Path(path).parent) if path else ""
+        return parent or PRODUCTION_DIR_DEFAULT
+    except Exception:
+        return PRODUCTION_DIR_DEFAULT
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scheduled retrain with safe promotion")
     parser.add_argument("--n-trials", type=int, default=100)
     parser.add_argument("--staging-dir", default=STAGING_DIR)
-    parser.add_argument("--production-dir", default=PRODUCTION_DIR)
+    parser.add_argument(
+        "--production-dir",
+        default=None,
+        help="Where to copy promoted files (defaults to settings.yaml model.path.parent)",
+    )
     args = parser.parse_args()
+    if args.production_dir is None:
+        args.production_dir = _detect_production_dir()
 
     logging.basicConfig(
         level=logging.INFO,

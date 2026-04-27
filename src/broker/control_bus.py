@@ -1,8 +1,19 @@
 from __future__ import annotations
 
-"""Control bus — dashboard ↔ live loop command queue backed by SQLite."""
+"""Control bus — dashboard ↔ live loop command queue backed by SQLite.
+
+Uses its OWN sqlite3 connection (not the shared Database.conn) so the
+``BEGIN IMMEDIATE`` in ``claim_pending`` doesn't fight an in-flight
+implicit transaction from a sibling thread (heartbeat, state writers).
+With the shared connection, our defensive ``conn.commit()`` could split
+a heartbeat batch in half, durably committing the first part even on a
+rollback path. A separate connection has its own per-connection tx
+state, so multiple connections to the same SQLite file coordinate via
+the file-level writer lock instead.
+"""
 
 import json
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -36,9 +47,31 @@ def _parse_dt(s: str | None) -> datetime | None:
 @dataclass
 class ControlBus:
     db: Database
+    _conn: sqlite3.Connection | None = field(default=None, init=False, repr=False)
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Return ControlBus's dedicated SQLite connection.
+
+        Lazy-opens on first access. In-memory DBs (``:memory:``) can't be
+        shared across connections, so we fall back to the Database's
+        connection in that case — tests use in-memory DBs and don't have
+        the cross-thread races that motivated the separate-connection fix.
+        """
+        if self._conn is not None:
+            return self._conn
+        path = getattr(self.db, "db_path", None)
+        if not path or path == ":memory:":
+            # Tests / single-thread paths: share connection.
+            return self.db.conn
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        return self._conn
 
     def __post_init__(self) -> None:
-        self.db.conn.execute(
+        self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS control_commands (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,14 +88,14 @@ class ControlBus:
         )
         # Idempotent migration for older DBs that pre-date the ``target`` column.
         # MUST run before the target index is created, or pre-existing tables fail.
-        cur = self.db.conn.execute("PRAGMA table_info(control_commands)")
+        cur = self.conn.execute("PRAGMA table_info(control_commands)")
         cols = {row[1] for row in cur.fetchall()}
         if "target" not in cols:
-            self.db.conn.execute(
+            self.conn.execute(
                 "ALTER TABLE control_commands ADD COLUMN target TEXT "
                 "NOT NULL DEFAULT 'equity'"
             )
-        self.db.conn.executescript(
+        self.conn.executescript(
             """
             CREATE INDEX IF NOT EXISTS idx_control_commands_status
                 ON control_commands(status, id);
@@ -70,7 +103,7 @@ class ControlBus:
                 ON control_commands(target, status);
             """
         )
-        self.db.conn.commit()
+        self.conn.commit()
 
     def submit(
         self,
@@ -86,12 +119,12 @@ class ControlBus:
         broadcasting one row, because ``claim_pending`` atomically transitions
         rows pending -> executing — only one bot would ever see a broadcast row.
         """
-        cur = self.db.conn.execute(
+        cur = self.conn.execute(
             "INSERT INTO control_commands (command, args, created_at, created_by, target) "
             "VALUES (?, ?, ?, ?, ?)",
             (command, json.dumps(args or {}), _utcnow_iso(), created_by, target),
         )
-        self.db.conn.commit()
+        self.conn.commit()
         return int(cur.lastrowid)
 
     def claim_pending(self, target: str = "equity") -> list[Command]:
@@ -109,11 +142,11 @@ class ControlBus:
         # first to clear any leftover implicit tx; this is safe because the
         # other thread's later commit() is a no-op when no tx is open, and
         # any intended writes already executed are persisted by our commit.
-        if self.db.conn.in_transaction:
-            self.db.conn.commit()
-        self.db.conn.execute("BEGIN IMMEDIATE")
+        if self.conn.in_transaction:
+            self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            cur = self.db.conn.execute(
+            cur = self.conn.execute(
                 "SELECT id, command, args, status, created_at, created_by, "
                 "executed_at, result, target "
                 "FROM control_commands WHERE status = 'pending' AND target = ? "
@@ -122,35 +155,35 @@ class ControlBus:
             )
             rows = cur.fetchall()
             if not rows:
-                self.db.conn.execute("COMMIT")
+                self.conn.execute("COMMIT")
                 return []
             ids = [r[0] for r in rows]
             placeholders = ",".join("?" for _ in ids)
-            self.db.conn.execute(
+            self.conn.execute(
                 f"UPDATE control_commands SET status = 'executing' WHERE id IN ({placeholders})",
                 ids,
             )
-            self.db.conn.execute("COMMIT")
+            self.conn.execute("COMMIT")
         except Exception:
-            self.db.conn.execute("ROLLBACK")
+            self.conn.execute("ROLLBACK")
             raise
         return [self._row_to_command(r, status_override="executing") for r in rows]
 
     def mark_completed(self, command_id: int, result: str) -> None:
-        self.db.conn.execute(
+        self.conn.execute(
             "UPDATE control_commands SET status = 'completed', result = ?, executed_at = ? "
             "WHERE id = ?",
             (result, _utcnow_iso(), command_id),
         )
-        self.db.conn.commit()
+        self.conn.commit()
 
     def mark_failed(self, command_id: int, error: str) -> None:
-        self.db.conn.execute(
+        self.conn.execute(
             "UPDATE control_commands SET status = 'failed', result = ?, executed_at = ? "
             "WHERE id = ?",
             (error, _utcnow_iso(), command_id),
         )
-        self.db.conn.commit()
+        self.conn.commit()
 
     def reap_stuck(self, target: str = "equity") -> int:
         """Mark abandoned 'executing' commands as failed.
@@ -168,17 +201,17 @@ class ControlBus:
 
         Returns the number of rows reaped (for logging).
         """
-        cur = self.db.conn.execute(
+        cur = self.conn.execute(
             "UPDATE control_commands "
             "SET status = 'failed', result = 'reaped_on_restart', executed_at = ? "
             "WHERE status = 'executing' AND target = ?",
             (_utcnow_iso(), target),
         )
-        self.db.conn.commit()
+        self.conn.commit()
         return cur.rowcount
 
     def recent(self, limit: int = 20) -> list[Command]:
-        cur = self.db.conn.execute(
+        cur = self.conn.execute(
             "SELECT id, command, args, status, created_at, created_by, "
             "executed_at, result, target "
             "FROM control_commands ORDER BY id DESC LIMIT ?",
@@ -187,7 +220,7 @@ class ControlBus:
         return [self._row_to_command(r) for r in cur.fetchall()]
 
     def get(self, command_id: int) -> Command | None:
-        row = self.db.conn.execute(
+        row = self.conn.execute(
             "SELECT id, command, args, status, created_at, created_by, "
             "executed_at, result, target "
             "FROM control_commands WHERE id = ?",

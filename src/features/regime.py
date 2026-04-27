@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 """Market regime classifier.
 
 Input: current VIX close + SPY close + SPY SMA-200 ratio.
@@ -20,6 +22,8 @@ regime-stratify the walk-forward CV.
 """
 
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 CRISIS_VIX = 35.0
@@ -60,6 +64,16 @@ def classify(
     that tick. Log-and-continue is the established fallback pattern.
     """
     if vix <= 0 or sma200 <= 0 or close <= 0:
+        # Live runtime can hit this when VIX feed has not yet reported (cold
+        # start, websocket reconnect, etc.). The previous behaviour silently
+        # returned ``chop`` — which then bypassed the ``crisis`` block in
+        # the engine, letting the bot trade through a feed outage thinking
+        # it was simply uncertain. Surface the degraded state in logs so
+        # operators can see WHY entries are being permitted.
+        logger.warning(
+            "regime.classify: invalid input (vix=%r close=%r sma200=%r) "
+            "— defaulting to chop", vix, close, sma200,
+        )
         return RegimeSnapshot(regime="chop", vix=vix, sma_ratio=0.0)
 
     sma_ratio = close / sma200

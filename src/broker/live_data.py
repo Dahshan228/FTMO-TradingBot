@@ -119,19 +119,28 @@ class MultiTickerFetcher:
         last_error: str | None = None
         for attempt in range(1, max_attempts + 1):
             df: pd.DataFrame | None = None
+            # Don't use `with ThreadPoolExecutor(...)`: __exit__ calls
+            # shutdown(wait=True) which BLOCKS for the still-hung
+            # fetch_historical thread to complete, defeating the timeout.
+            # Use shutdown(wait=False, cancel_futures=True) so a timed-out
+            # fetch leaks a daemon thread (acceptable — the supervisor can
+            # always restart) but does NOT hold the bar handler's
+            # decision lock for as long as yfinance hangs.
+            executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"yf-fetch-{ticker}"
+            )
             try:
-                with ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix=f"yf-fetch-{ticker}"
-                ) as executor:
-                    future = executor.submit(fetch_historical, ticker, start)
-                    try:
-                        df = future.result(timeout=_FETCH_TIMEOUT_S)
-                    except FuturesTimeoutError:
-                        last_error = f"timeout after {_FETCH_TIMEOUT_S}s"
-                        df = None
+                future = executor.submit(fetch_historical, ticker, start)
+                try:
+                    df = future.result(timeout=_FETCH_TIMEOUT_S)
+                except FuturesTimeoutError:
+                    last_error = f"timeout after {_FETCH_TIMEOUT_S}s"
+                    df = None
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 df = None
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
             if df is not None and not getattr(df, "empty", True):
                 if attempt > 1:
                     logger.info(f"Fetch succeeded for {ticker} on attempt {attempt}")

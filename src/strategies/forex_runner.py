@@ -222,6 +222,17 @@ class ForexTrendRunner:
     # ------------------------------------------------------------------
 
     def _check_all_signals(self, *, log_bars: bool = False) -> None:
+        # Stamp last_signal_check before iterating so the dashboard can prove
+        # the runner is actually polling. Without this the dashboard's
+        # "Last signal check" caption is always None, leaving the operator
+        # without observable confirmation that hourly/daily checks fire.
+        try:
+            self._state.set_state(
+                "mt5_forex:last_signal_check",
+                datetime.now(timezone.utc).isoformat(),
+            )
+        except Exception:
+            pass
         for sym in self._symbols:
             self._check_signal(sym, log_bars=log_bars)
 
@@ -547,6 +558,19 @@ class ForexTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
+        # Use broker's actual filled qty when available — adapter now
+        # returns status="partially_filled" with order.filled_qty set when
+        # the magic-scan recovers a partial fill. Persisting requested
+        # `lots` would have us track more than the broker actually holds,
+        # over-reporting combined exposure and over-sizing the close.
+        actual_lots = (
+            float(order.filled_qty) if order.filled_qty else lots
+        )
+        if actual_lots != lots:
+            logger.warning(
+                "ForexTrendRunner: %s partial fill — requested=%.4f filled=%.4f",
+                symbol, lots, actual_lots,
+            )
         # Hold the lock across position-write AND persist so a concurrent
         # close_position can't race a torn write that leaves DB and broker
         # disagreeing.
@@ -555,7 +579,7 @@ class ForexTrendRunner:
                 "entry_price": fill_price,
                 "entry_atr_price": atr_price,
                 "atr_stop_mult": atr_stop_mult,
-                "lots": lots,
+                "lots": actual_lots,
                 # ``size_pct`` is the authoritative exposure fraction for the
                 # cross-bot combined-exposure cap check.  Forex contract_size
                 # (100,000) makes lots*entry_price unreliable as a proxy.
@@ -588,6 +612,32 @@ class ForexTrendRunner:
             entry_price = pos["entry_price"]
 
         size_pct = float(self._pair_params[symbol].get("position_size_pct", 0.05))
+
+        # Reconcile lots against the broker. After a partial fill, manual
+        # MT5 GUI adjustment, or a previously-failed close (MarketClosedError
+        # leaving _positions stale), the in-memory ``lots`` can disagree
+        # with what the broker actually holds. Closing the wrong qty either
+        # leaves a residual position or rejects with INVALID_VOLUME. Mirror
+        # the BTC runner's reconcile pattern.
+        try:
+            broker_pos = self._broker.get_position(symbol)
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: %s get_position failed during close: %s "
+                "— using in-memory lots", symbol, exc,
+            )
+            broker_pos = None
+        if (
+            broker_pos is not None
+            and broker_pos.qty > 0
+            and abs(broker_pos.qty - lots) > 1e-9
+        ):
+            logger.warning(
+                "ForexTrendRunner: %s lot drift on close — memory=%.4f "
+                "broker=%.4f. Using broker qty as authoritative.",
+                symbol, lots, broker_pos.qty,
+            )
+            lots = float(broker_pos.qty)
 
         logger.info(
             "ForexTrendRunner: %s closing LONG reason=%s lots=%.4f entry=%.5f current=%.5f",

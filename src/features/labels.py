@@ -191,6 +191,15 @@ def triple_barrier_labels(
         lower = entry * (1.0 - sl_atr_mult * atr_pct)
 
         end_j = min(i + max_holding_bars, n - 1)
+        # Reject rows whose forward window is shorter than max_holding_bars.
+        # Without this, the last `max_holding_bars - 1` rows (which can only
+        # see 1..max_holding-1 forward bars) default to FLAT when no barrier
+        # is hit — biasing recent training labels toward FLAT exactly where
+        # the live model is about to operate. Mirror generate_labels which
+        # leaves the last `lookahead` rows as NaN.
+        forward_bars = end_j - i
+        if forward_bars < max_holding_bars:
+            continue
         label = None
         for j in range(i + 1, end_j + 1):
             hit_upper = high[j] >= upper

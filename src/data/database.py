@@ -92,11 +92,37 @@ class Database:
 
     def insert_bars(self, df: pd.DataFrame):
         records = df.to_records(index=False)
+
+        def _norm_ts(ts) -> str:
+            """Coerce timestamp to canonical naive-UTC ISO string.
+
+            yfinance returns naive timestamps; MT5 returns tz-aware UTC.
+            ``str(tz_aware) == "2026-04-25 00:00:00+00:00"`` while
+            ``str(naive) == "2026-04-25 00:00:00"`` — different SQLite
+            primary keys for the SAME trading day, defeating
+            INSERT OR IGNORE dedup and producing object-dtype indexes
+            downstream that crash sort_values/reindex.
+            """
+            t = pd.Timestamp(ts)
+            if t.tzinfo is not None:
+                t = t.tz_convert("UTC").tz_localize(None)
+            return t.strftime("%Y-%m-%d %H:%M:%S")
+
+        def _norm_volume(v) -> int:
+            """Drop NaN volume to 0 to avoid `int(NaN)` ValueError or the
+            silent int64-min trap of `astype(int)` upstream."""
+            try:
+                if pd.isna(v):
+                    return 0
+                return int(v)
+            except (TypeError, ValueError):
+                return 0
+
         self.conn.executemany(
             "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(str(r.timestamp), r.ticker, float(r.open), float(r.high),
-              float(r.low), float(r.close), int(r.volume),
+            [(_norm_ts(r.timestamp), r.ticker, float(r.open), float(r.high),
+              float(r.low), float(r.close), _norm_volume(r.volume),
               float(r.vwap) if pd.notna(r.vwap) else None)
              for r in records],
         )

@@ -98,28 +98,43 @@ def backtest_btc_trend(
                 # Pay entry cost
                 equity[-1] *= (1 - cost_one_way * position_size_pct)
         else:  # pos == 1 (long)
-            # Stop loss check on intra-bar low
+            # IMPORTANT: equity[-1] already reflects all daily MTM accrued
+            # since entry. The exit bar must book only the MARGINAL return
+            # from prev_close to the actual fill price — not the full
+            # trade pnl_pct relative to entry. Booking the full pnl on
+            # exit double-counts every prior day's MTM, biasing CAGR/Sharpe
+            # up on winning trades and down on losing ones.
             stop_price = entry_price * (1 - atr_stop_mult * atr[entry_idx])
             if low[i] < stop_price:
-                # Close at stop
-                pnl_pct = (stop_price - entry_price) / entry_price
-                equity_change = pnl_pct * position_size_pct - cost_one_way * position_size_pct
+                # Close at stop. Marginal return = stop_price vs yesterday's
+                # close (last MTM reference point).
+                marginal_ret = (stop_price - prev_close) / prev_close
+                equity_change = (
+                    marginal_ret * position_size_pct
+                    - cost_one_way * position_size_pct
+                )
                 equity.append(equity[-1] * (1 + equity_change))
                 trades.append({
                     "entry_idx": entry_idx, "exit_idx": i,
                     "entry_price": entry_price, "exit_price": stop_price,
-                    "pnl_pct": pnl_pct, "exit_reason": "stop",
+                    "pnl_pct": (stop_price - entry_price) / entry_price,
+                    "exit_reason": "stop",
                 })
                 pos = 0
             elif new_sig == 0:
-                # Exit on death cross
-                pnl_pct = (cur_close - entry_price) / entry_price
-                equity_change = pnl_pct * position_size_pct - cost_one_way * position_size_pct
+                # Exit on death cross at today's close. Marginal return is
+                # one-day MTM — same as the hold branch — minus exit cost.
+                marginal_ret = (cur_close - prev_close) / prev_close
+                equity_change = (
+                    marginal_ret * position_size_pct
+                    - cost_one_way * position_size_pct
+                )
                 equity.append(equity[-1] * (1 + equity_change))
                 trades.append({
                     "entry_idx": entry_idx, "exit_idx": i,
                     "entry_price": entry_price, "exit_price": cur_close,
-                    "pnl_pct": pnl_pct, "exit_reason": "death_cross",
+                    "pnl_pct": (cur_close - entry_price) / entry_price,
+                    "exit_reason": "death_cross",
                 })
                 pos = 0
             else:
