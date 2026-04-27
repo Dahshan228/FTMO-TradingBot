@@ -309,6 +309,12 @@ class LiveTradingLoop:
         # zero decisions are being made.
         self._last_bar_received_ts: datetime | None = None
         self._stream_stall_alerted: bool = False
+        # Wall-clock at start() so the watchdog can distinguish "the loop has
+        # been alive long enough to expect a bar" from "the loop just booted
+        # mid-session and hasn't seen the next bar boundary yet". Without
+        # this, a mid-session restart pages "no bars in N min since market
+        # open" immediately even though the loop has been alive for seconds.
+        self._loop_started_ts: datetime | None = None
 
         # Adaptive threshold calibrator. Pairs with RollingKelly — when live
         # rolling Sharpe drops well below baseline, widen the gate until edge
@@ -537,6 +543,9 @@ class LiveTradingLoop:
 
         from src.broker.mode import get_trading_mode
         display_mode, _ = get_trading_mode(self._config)
+        # Stamp loop-start so the stall watchdog has a "we've been alive
+        # since X" reference, distinguishing a fresh boot from a real stall.
+        self._loop_started_ts = self._now()
         # Match BTC/Forex startup format ("<Bot Name> | <mode> | <symbol>")
         # so the Discord notifications identify which bot just came up.
         self._notifier.send_startup(
@@ -2729,19 +2738,32 @@ class LiveTradingLoop:
             stall_threshold_s = bar_interval * 60 * 2
             last = self._last_bar_received_ts
             if last is None:
-                # No bars yet this session. If we've been "open" for more than
-                # the stall threshold without a single bar, alert.
-                # Use scheduler start time approx via _bar_count==0 + market open
-                # — simplest: only alert if market has been open > stall threshold.
+                # No bars received yet. Two ways to fire here:
+                #   (a) Bot has been alive long enough to expect a bar but
+                #       none arrived — real stall.
+                #   (b) Bot just booted mid-session — bars haven't arrived
+                #       yet because we haven't been alive long enough.
+                # Compare wall-clock alive time AND time since market open;
+                # only alert when BOTH exceed the threshold. Without the
+                # alive-time gate, a fresh restart at 14:30 ET always pages
+                # "no bars in 5 hours" within the first watchdog tick.
                 open_h, open_m = map(int, self._market_open.split(":"))
                 open_minutes = open_h * 60 + open_m
                 cur_minutes = now.hour * 60 + now.minute
-                if (cur_minutes - open_minutes) * 60 > stall_threshold_s:
+                since_open_s = (cur_minutes - open_minutes) * 60
+                if self._loop_started_ts is not None:
+                    alive_s = (now - self._loop_started_ts).total_seconds()
+                else:
+                    alive_s = since_open_s  # legacy: no start stamp
+                if (
+                    since_open_s > stall_threshold_s
+                    and alive_s > stall_threshold_s
+                ):
                     if not self._stream_stall_alerted:
                         self._stream_stall_alerted = True
                         msg = (
-                            f"Stream stall: no bars received since market open "
-                            f"({cur_minutes - open_minutes} min ago). Bot is "
+                            f"Stream stall: no bars received in "
+                            f"{int(alive_s / 60)} min (alive). Bot is "
                             f"effectively offline; investigate websocket."
                         )
                         logger.error(msg)
