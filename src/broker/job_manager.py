@@ -458,17 +458,57 @@ class JobManager:
     def stop_supervisor(
         self, grace_s: float = 15.0, kind: str = "equity"
     ) -> dict[str, Any]:
-        """Idempotent: stops the supervisor and waits for exit."""
+        """Stop the supervisor AND its descendants AND any orphan bot.
+
+        Three cleanup passes:
+          1. Graceful CTRL_BREAK to the recorded supervisor PID, then
+             tree-kill any descendants so the child bot can't outlive it.
+          2. Scan for any bot process matching this kind's bot module —
+             catches the case where the supervisor died earlier and left
+             the bot orphaned (state DB no longer has that bot's PID).
+          3. For each killed bot, walk UP to find the nearest cmd.exe /
+             powershell / wt.exe ancestor and terminate it so the user's
+             terminal window closes. No-op for dashboard-spawned bots
+             (DETACHED_PROCESS — no console in the chain).
+        """
         cfg = self._kind_cfg(kind)
         status = self.supervisor_status(kind=kind)
-        if not status["running"] or status["pid"] is None:
-            return status
-        ok = _terminate(status["pid"], grace_s=grace_s)
-        if not ok:
-            logger.warning(
-                f"{cfg['label']} supervisor pid={status['pid']} did not exit "
-                f"within {grace_s}s"
+        bot_module = cfg.get("bot_module")
+
+        # 1. Graceful + tree-kill the recorded supervisor.
+        if status["running"] and status["pid"] is not None:
+            sup_pid = int(status["pid"])
+            ok = _terminate(sup_pid, grace_s=grace_s)
+            if not ok:
+                logger.warning(
+                    f"{cfg['label']} supervisor pid={sup_pid} did not exit "
+                    f"within {grace_s}s"
+                )
+            # Even if _terminate succeeded, tree-kill any straggler
+            # descendants (bot subprocess) that didn't honor the signal.
+            _kill_tree(sup_pid, grace_s=3.0)
+
+        # 2. Catch orphans: scan for the bot module directly. Necessary
+        # when the supervisor exited unexpectedly (e.g. crashed during
+        # startup) but its child bot kept running. Also covers manual
+        # launches that bypassed the dashboard's start_supervisor.
+        orphan_pids: list[int] = []
+        if bot_module:
+            try:
+                orphan_pids = _find_bot_processes(bot_module)
+            except Exception as exc:
+                logger.warning(
+                    f"{cfg['label']} stop: orphan scan failed: {exc}"
+                )
+        for pid in orphan_pids:
+            logger.info(
+                f"{cfg['label']} stop: cleaning up orphan bot pid={pid}"
             )
+            # Close the user's terminal first so they see the cleanup
+            # rather than a blank window after the bot has died.
+            _close_console_ancestor(pid)
+            _kill_tree(pid, grace_s=3.0)
+
         # Clear the state record regardless; a stuck process will get GC'd
         # by the next start_supervisor's _pid_alive check.
         self.db.set_state(cfg["pid_key"], "")
