@@ -280,6 +280,58 @@ def _pill(label: str, value: str, *, value_color: str | None = None) -> str:
             f"<span class='value' style='{color_attr}'>{value}</span></span>")
 
 
+def _render_bot_intent_pill(intent: dict | None, bot_label: str) -> None:
+    """Render a one-line intent sentence with a color-coded direction badge.
+
+    Color: green for long/held_long, red for short/held_short/halted, grey
+    for flat or missing intent. A yellow stale tag is appended when the
+    intent is older than 2 hours.
+    """
+    from datetime import datetime, timezone, timedelta
+
+    if intent is None:
+        st.markdown(
+            f"<div style='padding:6px 0'><b>{bot_label}:</b> "
+            f"<span style='color:{COLOR_MUTED}'>no intent recorded yet</span></div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    direction = intent.get("direction", "flat")
+    reason = intent.get("reason", "")
+    next_check = intent.get("next_check_utc")
+    color_map = {
+        "long": COLOR_PROFIT, "held_long": COLOR_PROFIT,
+        "short": COLOR_DANGER, "held_short": COLOR_DANGER,
+        "halted": COLOR_DANGER, "flat": COLOR_MUTED,
+    }
+    color = color_map.get(direction, COLOR_MUTED)
+
+    stale_tag = ""
+    ts_str = intent.get("ts")
+    if ts_str:
+        try:
+            ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+            age = datetime.now(timezone.utc) - ts
+            if age > timedelta(hours=2):
+                stale_tag = (
+                    f" <span style='color:{COLOR_WARN};font-size:11px'>"
+                    f"(stale -- {int(age.total_seconds() / 3600)}h old)</span>"
+                )
+        except Exception:
+            pass
+
+    next_str = f" -- next check: {next_check}" if next_check else ""
+    st.markdown(
+        f"<div style='padding:6px 0'><b>{bot_label}:</b> "
+        f"<span style='color:{color};font-weight:600;text-transform:uppercase'>"
+        f"{direction.replace('_', ' ')}</span> -- {reason}"
+        f"<span style='color:{COLOR_MUTED};font-size:11px'>{next_str}</span>"
+        f"{stale_tag}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def _render_header(config: dict, status: dict) -> None:
     from src.broker.mode import get_trading_mode
     display_mode, is_real_money = get_trading_mode(config)
@@ -436,109 +488,6 @@ def _render_health_strip(status: dict, autonomy: dict, env: dict) -> None:
         f"<div class='health-strip'>{''.join(pills)}</div>",
         unsafe_allow_html=True,
     )
-
-
-def _render_btc_panel(db: Database, config: dict) -> None:
-    """BTC Bot status panel — only rendered when provider == 'mt5'.
-
-    Shows halt status, open position details, and last signal check time.
-    Wrapped in a try/except so a data error does not crash the main dashboard.
-    """
-    provider = config.get("broker", {}).get("provider", "alpaca")
-    if provider != "mt5":
-        return
-
-    with st.expander("BTC Bot", expanded=False):
-        try:
-            btc = load_btc_state(db)
-
-            # Halt badge.
-            if btc["halted"]:
-                st.markdown(
-                    f"<span style='color:{COLOR_DANGER};font-weight:600'>"
-                    "HALTED</span>",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    f"<span style='color:{COLOR_PROFIT};font-weight:600'>"
-                    "RUNNING</span>",
-                    unsafe_allow_html=True,
-                )
-
-            pos = btc.get("position")
-            if pos:
-                entry = pos.get("entry_price", 0.0)
-                lots = pos.get("lots", 0.0)
-                sl = pos.get("sl_price")
-                entry_time = pos.get("entry_time", "?")
-
-                col1, col2, col3 = st.columns(3)
-                col1.metric("Side", "LONG")
-                col2.metric("Lots", f"{lots:.4f}")
-                col3.metric("Entry", f"${entry:,.2f}")
-
-                if sl:
-                    st.caption(f"Stop-loss: ${sl:,.2f}   Entry time: {str(entry_time)[:19]}")
-                else:
-                    st.caption(f"Entry time: {str(entry_time)[:19]}")
-            else:
-                st.caption("No open BTC position.")
-
-            last_check = btc.get("last_check")
-            if last_check:
-                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
-
-        except Exception as exc:
-            st.error(f"BTC panel error: {exc}")
-
-    with st.expander("Forex Bot", expanded=False):
-        try:
-            from src.broker.dashboard_data import load_forex_state
-            fx = load_forex_state(db)
-
-            if fx["halted"]:
-                st.markdown(
-                    f"<span style='color:{COLOR_DANGER};font-weight:600'>"
-                    "HALTED</span>",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    f"<span style='color:{COLOR_PROFIT};font-weight:600'>"
-                    "RUNNING</span>",
-                    unsafe_allow_html=True,
-                )
-
-            positions = fx.get("positions", {})
-            if positions:
-                st.caption(f"{len(positions)} open pair(s)")
-                rows = []
-                for sym, pos in positions.items():
-                    rows.append({
-                        "Symbol": sym,
-                        "Lots": f"{pos.get('lots', 0.0):.4f}",
-                        "Entry": f"{pos.get('entry_price', 0.0):.5f}",
-                        "Stop": (
-                            f"{pos.get('sl_price', 0.0):.5f}"
-                            if pos.get("sl_price") else "—"
-                        ),
-                        "Entry time": str(pos.get("entry_time", "?"))[:19],
-                    })
-                st.dataframe(
-                    pd.DataFrame(rows),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-            else:
-                st.caption("No open forex positions.")
-
-            last_check = fx.get("last_check")
-            if last_check:
-                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
-
-        except Exception as exc:
-            st.error(f"Forex panel error: {exc}")
 
 
 def _render_ftmo_panel(db: Database, config: dict) -> None:
@@ -975,6 +924,59 @@ def _render_slippage_chart(db: Database) -> None:
     st.line_chart(trend_df, height=200)
 
 
+def _make_price_chart(
+    bars: pd.DataFrame,
+    *,
+    title: str,
+    overlays: list[tuple[str, str]] | None = None,
+    markers: pd.DataFrame | None = None,
+    height: int = 280,
+) -> None:
+    """Render a price chart with optional overlay lines and entry/exit markers.
+
+    ``bars`` columns: ``timestamp``, ``close``.
+    ``overlays``: list of ``(column_name, legend_label)`` to plot as additional lines.
+    ``markers``: frame with ``timestamp``, ``price``, ``side`` ('entry'/'exit').
+    Empty ``bars`` -> renders an info box; never raises.
+    """
+    import plotly.graph_objects as go
+
+    if bars is None or bars.empty:
+        st.info(f"{title}: no chart data available")
+        return
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=bars["timestamp"], y=bars["close"], name="close",
+        mode="lines", line={"color": "#1f77b4", "width": 1.5},
+    ))
+    if overlays:
+        for col, label in overlays:
+            if col in bars.columns:
+                fig.add_trace(go.Scatter(
+                    x=bars["timestamp"], y=bars[col], name=label,
+                    mode="lines", line={"width": 1, "dash": "dot"},
+                ))
+    if markers is not None and not markers.empty:
+        entries = markers[markers["side"] == "entry"]
+        exits = markers[markers["side"] == "exit"]
+        if not entries.empty:
+            fig.add_trace(go.Scatter(
+                x=entries["timestamp"], y=entries["price"], name="entry",
+                mode="markers", marker={"symbol": "triangle-up", "size": 10, "color": "#2ca02c"},
+            ))
+        if not exits.empty:
+            fig.add_trace(go.Scatter(
+                x=exits["timestamp"], y=exits["price"], name="exit",
+                mode="markers", marker={"symbol": "triangle-down", "size": 10, "color": "#d62728"},
+            ))
+    fig.update_layout(
+        title=title, height=height, margin={"l": 20, "r": 20, "t": 30, "b": 20},
+        showlegend=True, legend={"orientation": "h"},
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def _render_recent_trades_table(db: Database) -> None:
     st.markdown("<p class='styled-subheader'>Recent Trades</p>",
                 unsafe_allow_html=True)
@@ -1063,6 +1065,187 @@ def _cached_spy_intraday(period: str = "5d", interval: str = "15m") -> pd.DataFr
     to live moves without exceeding yfinance's rate limit on a 30s refresh.
     """
     return spy_intraday_bars(period=period, interval=interval)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_equity_chart(n_days: int, db_path: str) -> pd.DataFrame:
+    """60s cache to match _cached_spy_intraday's pattern. ``db_path`` is
+    included in the cache key so different DB paths cache independently
+    (test isolation)."""
+    from src.broker.dashboard_data import load_equity_chart
+    db = Database(db_path)
+    try:
+        return load_equity_chart(db, n_days=n_days)
+    finally:
+        db.close()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_btc_chart(n_days: int) -> pd.DataFrame:
+    from src.broker.dashboard_data import load_btc_chart
+    return load_btc_chart(n_days=n_days)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_forex_chart(symbol: str, n_days: int) -> pd.DataFrame:
+    from src.broker.dashboard_data import load_forex_chart
+    return load_forex_chart(symbol, n_days=n_days)
+
+
+def _render_forex_bot_section(db: Database, config: dict) -> None:
+    """Forex bot section -- only when provider == 'mt5'.
+
+    Three small-multiple charts (one per pair from broker.forex.pairs), each
+    with its own intent pill above. Replaces the forex half of the legacy
+    `_render_btc_panel`.
+    """
+    if config.get("broker", {}).get("provider", "alpaca") != "mt5":
+        return
+    fx_cfg = config.get("broker", {}).get("forex", {})
+    pairs = fx_cfg.get("pairs", [])
+    symbols: list[str] = [str(p.get("symbol", "")).replace(".sim", "")
+                          for p in pairs if p.get("symbol")]
+    if not symbols:
+        # No pairs configured -- nothing to render.
+        return
+
+    with st.expander("Forex Bot", expanded=False):
+        try:
+            from src.broker.dashboard_data import (
+                load_bot_intent, load_forex_state, load_open_position_marker,
+            )
+            cols = st.columns(len(symbols))
+            for col, sym in zip(cols, symbols):
+                with col:
+                    intent = load_bot_intent(db, f"mt5_forex:last_intent:{sym}")
+                    _render_bot_intent_pill(intent, sym)
+                    chart_df = _cached_forex_chart(sym, 120)
+                    marker_dict = load_open_position_marker(db, f"mt5_forex:position:{sym}")
+                    markers = pd.DataFrame([marker_dict]) if marker_dict else None
+                    _make_price_chart(
+                        chart_df,
+                        title=f"{sym} -- daily",
+                        overlays=[("fast_ma", "fast"), ("slow_ma", "slow")],
+                        markers=markers,
+                        height=220,
+                    )
+
+            # Positions table preserved from old _render_btc_panel.
+            fx = load_forex_state(db)
+            positions = fx.get("positions", {})
+            if positions:
+                rows = []
+                for sym, pos in positions.items():
+                    rows.append({
+                        "Symbol": sym,
+                        "Lots": f"{pos.get('lots', 0.0):.4f}",
+                        "Entry": f"{pos.get('entry_price', 0.0):.5f}",
+                        "Stop": f"{pos.get('sl_price', 0.0):.5f}" if pos.get("sl_price") else "--",
+                        "Entry time": str(pos.get("entry_time", "?"))[:19],
+                    })
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            else:
+                st.caption("No open forex positions.")
+            last_check = fx.get("last_check")
+            if last_check:
+                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
+        except Exception as exc:
+            st.error(f"Forex bot section error: {exc}")
+
+
+def _render_btc_bot_section(db: Database, config: dict) -> None:
+    """BTC bot section -- only when provider == 'mt5'.
+
+    Intent pill + BTC daily chart with fast/slow MA overlay + currently-open
+    position marker + position fields. Replaces the BTC half of the legacy
+    `_render_btc_panel`.
+    """
+    if config.get("broker", {}).get("provider", "alpaca") != "mt5":
+        return
+    with st.expander("BTC Bot", expanded=False):
+        try:
+            from src.broker.dashboard_data import (
+                load_bot_intent, load_btc_state, load_open_position_marker,
+            )
+            intent = load_bot_intent(db, "mt5_btc:last_intent")
+            _render_bot_intent_pill(intent, "BTC")
+
+            chart_df = _cached_btc_chart(120)
+            marker_dict = load_open_position_marker(db, "mt5_btc:btc_position")
+            markers = pd.DataFrame([marker_dict]) if marker_dict else None
+            _make_price_chart(
+                chart_df,
+                title="BTCUSD -- daily",
+                overlays=[("fast_ma", "fast MA"), ("slow_ma", "slow MA")],
+                markers=markers,
+            )
+
+            # Existing position fields (preserved from old _render_btc_panel).
+            btc = load_btc_state(db)
+            pos = btc.get("position")
+            if pos:
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Side", "LONG")
+                col2.metric("Lots", f"{pos.get('lots', 0.0):.4f}")
+                col3.metric("Entry", f"${pos.get('entry_price', 0.0):,.2f}")
+                if pos.get("sl_price"):
+                    st.caption(
+                        f"Stop-loss: ${pos['sl_price']:,.2f}   "
+                        f"Entry time: {str(pos.get('entry_time', '?'))[:19]}"
+                    )
+            else:
+                st.caption("No open BTC position.")
+
+            last_check = btc.get("last_check")
+            if last_check:
+                st.caption(f"Last signal check: {str(last_check)[:19]} UTC")
+        except Exception as exc:
+            st.error(f"BTC bot section error: {exc}")
+
+
+def _render_equity_bot_section(db: Database, config: dict) -> None:
+    """Equity bot section -- intent pill + SPY chart with signal-score band
+    and entry/exit markers from the trades table. Wrapped in try/except so
+    a render failure cannot take down the rest of the dashboard."""
+    from src.broker.dashboard_data import (
+        load_bot_intent, load_equity_trade_markers,
+    )
+    with st.expander("Equity Bot (SPY)", expanded=False):
+        try:
+            intent = load_bot_intent(db, "last_intent")
+            _render_bot_intent_pill(intent, "Equity")
+            db_path = config.get("data", {}).get("db_path", "data/trading.db")
+            chart_df = _cached_equity_chart(60, db_path)
+            markers = load_equity_trade_markers(db)
+            overlays = [("signal_score", "signal score")] if "signal_score" in chart_df.columns else None
+            _make_price_chart(
+                chart_df,
+                title="SPY -- daily",
+                overlays=overlays,
+                markers=markers,
+            )
+        except Exception as exc:
+            st.error(f"Equity bot section error: {exc}")
+
+
+def _render_basic_intent_strip(db: Database, config: dict) -> None:
+    """Compact strip of intent pills for the basic view -- equity always; BTC
+    and per-pair forex only when provider == 'mt5'. No charts in basic view.
+    """
+    from src.broker.dashboard_data import load_bot_intent
+    is_mt5 = config.get("broker", {}).get("provider", "alpaca") == "mt5"
+
+    _render_bot_intent_pill(load_bot_intent(db, "last_intent"), "Equity")
+    if is_mt5:
+        _render_bot_intent_pill(load_bot_intent(db, "mt5_btc:last_intent"), "BTC")
+        pairs = config.get("broker", {}).get("forex", {}).get("pairs", [])
+        for p in pairs:
+            sym = str(p.get("symbol", "")).replace(".sim", "")
+            if sym:
+                _render_bot_intent_pill(
+                    load_bot_intent(db, f"mt5_forex:last_intent:{sym}"),
+                    sym,
+                )
 
 
 def _render_spy_chart(db: Database) -> None:
@@ -1429,7 +1612,8 @@ def _render_basic_view(
                        starting_equity=starting_equity)
 
     _render_ftmo_panel(db, config)
-    _render_btc_panel(db, config)
+
+    _render_basic_intent_strip(db, config)
 
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
@@ -1509,7 +1693,9 @@ def _render_advanced_view(
             _render_drift_card(db)
 
     _render_ftmo_panel(db, config)
-    _render_btc_panel(db, config)
+    _render_equity_bot_section(db, config)
+    _render_btc_bot_section(db, config)
+    _render_forex_bot_section(db, config)
 
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     _render_action_panel(db, bus, jm, has_position=pos is not None,

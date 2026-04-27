@@ -7,6 +7,7 @@ SQLite database.  APScheduler is never started -- scheduled methods are
 called directly to keep tests fast and deterministic.
 """
 
+import json
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -96,6 +97,8 @@ def _make_runner(
     broker=None,
     notifier=None,
     ftmo=None,
+    bars=None,
+    position=None,
 ):
     from src.broker.mock_mt5_adapter import MockMT5Adapter
     from src.broker.state import StateManager
@@ -126,6 +129,11 @@ def _make_runner(
         notifier=notifier,
         ftmo_compliance=ftmo,
     )
+    if bars is not None:
+        runner._fetch_daily_bars = lambda: bars
+        runner._fetch_daily_bars_with_source = lambda: (bars, False)
+    if position is not None:
+        runner._position = position
     return runner
 
 
@@ -1253,3 +1261,65 @@ def test_concurrent_position_reads_under_lock_no_corruption(tmp_db_path):
     t2.join(timeout=5)
 
     assert errors == [], f"Torn reads detected: {errors}"
+
+
+# ---------------------------------------------------------------------------
+# Task 9: BTC bot persists last_intent on every check
+# ---------------------------------------------------------------------------
+
+
+class TestBTCIntentWrite:
+    """`_check_signal` persists last_intent at the end of every check."""
+
+    def test_writes_flat_intent_when_below_cross(self, tmp_db_path):
+        # Bars trending DOWN: fast MA below slow MA, no golden cross.
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="down"))
+        runner._check_signal()
+        raw = runner._state.get_state("mt5_btc:last_intent")
+        assert raw is not None, "intent was not persisted"
+        intent = json.loads(raw)
+        assert intent["direction"] == "flat"
+        assert intent["key_metric"]["name"] == "fast_ma"
+        assert intent["threshold"]["name"] == "slow_ma"
+        # Reason mentions waiting for crossover
+        assert "cross" in intent["reason"].lower() or "MA" in intent["reason"]
+
+    def test_writes_held_long_when_position_open(self, tmp_db_path):
+        runner = _make_runner(
+            tmp_db_path,
+            bars=_make_daily_bars(n=250, trend="up"),
+            position={"side": "long", "entry_price": 50000.0, "lots": 0.05},
+        )
+        runner._check_signal()
+        intent = json.loads(runner._state.get_state("mt5_btc:last_intent"))
+        assert intent["direction"] == "held_long"
+
+    def test_writes_halted_intent_when_halted(self, tmp_db_path):
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="down"))
+        runner._halted = True
+        runner._check_signal()
+        intent = json.loads(runner._state.get_state("mt5_btc:last_intent"))
+        assert intent["direction"] == "halted"
+
+    def test_intent_write_failure_does_not_abort_check(self, tmp_db_path, monkeypatch):
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="down"))
+        # Patch the underlying state.set_state — write_intent's own try/except
+        # is the safety net.
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(runner._state, "set_state", boom)
+        # Must NOT raise.
+        runner._check_signal()
+
+    def test_writes_degraded_intent_on_bar_fetch_failure(self, tmp_db_path, monkeypatch):
+        runner = _make_runner(tmp_db_path)
+        # Force the fetch to raise.
+        def boom(*a, **k):
+            raise RuntimeError("MT5 disconnected")
+        monkeypatch.setattr(runner, "_fetch_daily_bars_with_source", boom)
+        runner._check_signal()
+        raw = runner._state.get_state("mt5_btc:last_intent")
+        intent = json.loads(raw)
+        assert intent["direction"] == "flat"
+        assert "degraded" in intent["reason"].lower()
+        assert "fetch" in intent["reason"].lower()

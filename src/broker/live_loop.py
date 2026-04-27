@@ -638,6 +638,7 @@ class LiveTradingLoop:
                 else:
                     now = raw_ts.astimezone(self._tz)
                 if not is_market_open(now, self._market_open, self._market_close):
+                    self._persist_last_intent_degraded(reason="Equity bot: market closed")
                     return
 
                 # Half-days close at 13:00 ET; using self._market_close here would
@@ -653,6 +654,10 @@ class LiveTradingLoop:
                 # Re-check halt flags inside the lock — a kill_switch command
                 # may have arrived between bar receipt and acquiring the lock.
                 if self._killed or self._paused:
+                    # _persist_last_intent's halted branch fires automatically
+                    # when self._paused or self._killed is set. Signal of 0.0
+                    # is appropriate -- none was computed on this aborted tick.
+                    self._persist_last_intent(signal_score=0.0, regime="")
                     return
 
                 # Extend the rolling buffer in-place with this bar — no REST call.
@@ -661,6 +666,7 @@ class LiveTradingLoop:
                 bars = self._bars_buffer if self._bars_buffer is not None else pd.DataFrame()
                 if bars.empty or len(bars) < 20:
                     logger.warning("Insufficient bar data, skipping stream tick")
+                    self._persist_last_intent_degraded(reason="Equity bot: insufficient bar data")
                     return
 
                 signal_score = self._compute_signal(bars)
@@ -710,6 +716,7 @@ class LiveTradingLoop:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
 
+                self._persist_last_intent(signal_score, regime)
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
 
@@ -1032,6 +1039,7 @@ class LiveTradingLoop:
                 now = self._now()
 
                 if not is_market_open(now, self._market_open, self._market_close):
+                    self._persist_last_intent_degraded(reason="Equity bot: market closed")
                     return
 
                 close_str = effective_close(now.date(), self._market_close)
@@ -1043,11 +1051,16 @@ class LiveTradingLoop:
                     return
 
                 if self._killed or self._paused:
+                    # _persist_last_intent's halted branch fires automatically
+                    # when self._paused or self._killed is set. Signal of 0.0
+                    # is appropriate -- none was computed on this aborted tick.
+                    self._persist_last_intent(signal_score=0.0, regime="")
                     return
 
                 bars = self._fetch_bars()
                 if bars.empty or len(bars) < 20:
                     logger.warning("Insufficient bar data, skipping tick")
+                    self._persist_last_intent_degraded(reason="Equity bot: insufficient bar data")
                     return
 
                 close_price = float(bars.iloc[-1]["close"])
@@ -1097,6 +1110,7 @@ class LiveTradingLoop:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
 
+                self._persist_last_intent(signal_score, regime)
                 self._state.save_position(self._engine.position)
                 self._persist_risk_state()
 
@@ -3068,6 +3082,80 @@ class LiveTradingLoop:
                 self._notifier.send_error(msg, context="calendar_expiring_soon")
             except Exception:
                 logger.exception("notifier failed on calendar warning alert")
+
+    def _persist_last_intent(self, signal_score: float, regime: str) -> None:
+        """Build and persist a last_intent JSON snapshot for the dashboard.
+
+        Reflects the bot's current direction, the metric it's watching, and
+        the threshold it's being compared against. ``intent_mod.write_intent``
+        owns the safety net for state-write failures (logs + swallows), so
+        an intent persistence failure can never abort the bar handler. This
+        helper deliberately does NOT add an outer try/except so programmer
+        errors in intent construction surface loudly in tests.
+        """
+        from src.broker import intent as intent_mod
+
+        if self._paused or self._killed:
+            intent = intent_mod.build_intent(
+                direction="halted",
+                reason="Bot is halted (kill switch or operator pause)",
+            )
+        elif self._engine.position is not None:
+            side = "held_long" if self._engine.position.side == "long" else "held_short"
+            intent = intent_mod.build_intent(
+                direction=side,
+                reason=(
+                    f"Holding {self._engine.position.side} from "
+                    f"${self._engine.position.entry_price:.2f}; "
+                    f"signal {signal_score:+.3f}"
+                ),
+                key_metric={"name": "signal_score", "value": float(signal_score), "fmt": "score"},
+                threshold={"name": "exit_signal", "value": 0.0, "fmt": "score"},
+                next_check_utc="on-bar",
+            )
+        else:
+            threshold = float(self._config.get("model", {}).get("signal_threshold", 0.30))
+            # Engine owns the regime block-list; reading it here avoids
+            # duplicating the config in two places. Fall back to no blocking
+            # if the engine doesn't expose it (defensive — current engine
+            # always sets _regime_blocks).
+            blocked_regimes = getattr(self._engine, "_regime_blocks", ()) or ()
+            blocked_regime = bool(regime) and regime in blocked_regimes
+            if abs(signal_score) >= threshold and not blocked_regime:
+                direction = "long" if signal_score > 0 else "short"
+                reason = f"Signal {signal_score:+.3f} crossed threshold {threshold:+.3f}"
+            elif blocked_regime:
+                direction = "flat"
+                reason = f"Regime '{regime}' is blocked; signal {signal_score:+.3f}"
+            else:
+                direction = "flat"
+                reason = f"Signal {signal_score:+.3f} below threshold {threshold:+.3f}"
+            intent = intent_mod.build_intent(
+                direction=direction,
+                reason=reason,
+                key_metric={"name": "signal_score", "value": float(signal_score), "fmt": "score"},
+                threshold={"name": "signal_threshold", "value": threshold, "fmt": "score"},
+                next_check_utc="on-bar",
+            )
+        intent_mod.write_intent(self._state, "last_intent", intent)
+
+    def _persist_last_intent_degraded(self, reason: str) -> None:
+        """Persist a 'degraded' intent (direction='flat' with a descriptive reason)
+        when an early-return path prevents a normal signal evaluation.
+
+        Mirrors the BTC/forex bots' ``degraded_reason`` kwarg pattern. Without
+        this, the dashboard would keep showing the previous (non-halted) intent
+        until the 2h staleness tag kicks in -- masking the fact that the bot is
+        no longer evaluating signals.
+        """
+        from src.broker import intent as intent_mod
+
+        intent = intent_mod.build_intent(
+            direction="flat",
+            reason=reason,
+            next_check_utc="on-bar",
+        )
+        intent_mod.write_intent(self._state, "last_intent", intent)
 
     def _heartbeat(self) -> None:
         """Write a heartbeat timestamp to state for dashboard liveness check.

@@ -96,7 +96,8 @@ def _all_text(at) -> str:
     ("the SPY chart section is visible") work regardless of which render
     primitive the dashboard chose to use for it. Includes button labels
     because the streamlined Basic view renders most controls as buttons
-    rather than subheadered cards.
+    rather than subheadered cards. Also includes expander labels so tests
+    can assert collapsible section headers (Equity Bot, BTC Bot, etc.).
     """
     parts: list[str] = []
     for m in at.markdown:
@@ -113,6 +114,10 @@ def _all_text(at) -> str:
             parts.append(str(v))
     for b in getattr(at, "button", []):
         v = getattr(b, "label", None)
+        if v:
+            parts.append(str(v))
+    for ex in getattr(at, "expander", []):
+        v = getattr(ex, "label", None)
         if v:
             parts.append(str(v))
     return " | ".join(parts)
@@ -181,3 +186,167 @@ def test_dashboard_creates_db_when_missing(tmp_path, monkeypatch):
     # so the operator can launch without any CLI command.
     text = _all_text(at)
     assert "Start Bot" in text
+
+
+def test_equity_bot_section_renders(tmp_path, monkeypatch):
+    """Advanced view shows the equity bot intent pill in the new bot section."""
+    import json as _json
+    # _make_app creates the DB at tmp_path / "smoke.db" via the seed=True
+    # path. Build the harness first, then write the intent into that same
+    # DB before running the app so the dashboard's read picks it up.
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+    db_path = tmp_path / "smoke.db"
+    db = Database(str(db_path))
+    db.set_state("last_intent", _json.dumps({
+        "direction": "flat",
+        "reason": "Signal +0.10 below threshold +0.30",
+        "key_metric": {"name": "signal_score", "value": 0.10, "fmt": "score"},
+        "threshold": {"name": "signal_threshold", "value": 0.30, "fmt": "score"},
+        "next_check_utc": "on-bar",
+        "ts": "2026-04-26T14:00:00+00:00",
+    }))
+    db.close()
+
+    at.run()
+    at.radio(key="dashboard_view").set_value("Advanced").run()
+
+    assert not at.exception, f"Advanced view raised: {at.exception}"
+    text = _all_text(at)
+    # Equity Bot section header should appear
+    assert "Equity Bot" in text
+    # Intent reason (from the stored JSON) should render verbatim
+    assert "below threshold" in text
+
+
+def test_btc_bot_section_renders(tmp_path, monkeypatch):
+    """BTC bot section shows intent + chart in advanced view (mt5 provider)."""
+    import json as _json
+    # _make_app writes an alpaca config to tmp_path/settings.yaml. SPY_BOT_*
+    # is not a config-override env var (load_config just reads YAML), so we
+    # overwrite the config file in place with broker.provider: mt5 before
+    # the AppTest runs the dashboard script.
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+    db_path = tmp_path / "smoke.db"
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "broker": {
+            "provider": "mt5",
+            "base_url": "https://paper-api.alpaca.markets",
+            "symbol": "SPY",
+            "timeframe": "15Min",
+            "mt5": {
+                "challenge_initial_balance": 100_000.0,
+                "profit_target_pct": 0.10,
+            },
+        },
+        "data": {"db_path": str(db_path)},
+    }))
+
+    # Pre-seed BTC intent into the DB the dashboard already created.
+    db = Database(str(db_path))
+    db.set_state("mt5_btc:last_intent", _json.dumps({
+        "direction": "flat",
+        "reason": "Fast MA $98,420 below slow MA $99,180 -- waiting for golden cross",
+        "key_metric": {"name": "fast_ma", "value": 98420.0, "fmt": "price"},
+        "threshold": {"name": "slow_ma", "value": 99180.0, "fmt": "price"},
+        "next_check_utc": "00:15", "ts": "2026-04-26T14:00:00+00:00",
+    }))
+    db.close()
+
+    at.run()
+    at.radio(key="dashboard_view").set_value("Advanced").run()
+    assert not at.exception, f"Advanced view raised: {at.exception}"
+    text = _all_text(at)
+    assert "BTC Bot" in text
+    assert "waiting for golden cross" in text
+
+
+def test_forex_bot_section_renders(tmp_path, monkeypatch):
+    """Forex bot section shows three intent pills (one per pair) in advanced view."""
+    import json as _json
+
+    # Reuse the same provider-override pattern as test_btc_bot_section_renders:
+    # overwrite the settings.yaml that _make_app wrote, swapping in mt5 provider
+    # plus a forex.pairs list.
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+
+    import yaml as _yaml
+    settings_path = tmp_path / "settings.yaml"
+    cfg = _yaml.safe_load(settings_path.read_text())
+    cfg["broker"]["provider"] = "mt5"
+    cfg["broker"]["mt5"] = {"challenge_initial_balance": 100000.0, "profit_target_pct": 0.10}
+    cfg["broker"]["forex"] = {
+        "pairs": [
+            {"symbol": "GBPJPY", "fast_ma_window": 5, "slow_ma_window": 20},
+            {"symbol": "USDJPY", "fast_ma_window": 5, "slow_ma_window": 20},
+            {"symbol": "GBPUSD", "fast_ma_window": 20, "slow_ma_window": 75},
+        ],
+    }
+    settings_path.write_text(_yaml.safe_dump(cfg))
+
+    db = Database(str(tmp_path / "smoke.db"))
+    for sym, reason in [
+        ("GBPJPY", "Trend down -- fast MA 188.4 below slow MA 190.1"),
+        ("USDJPY", "Trend up -- fast MA 154.2 above slow MA 153.0"),
+        ("GBPUSD", "No crossover -- fast MA 1.2645, slow MA 1.2640"),
+    ]:
+        db.set_state(f"mt5_forex:last_intent:{sym}", _json.dumps({
+            "direction": "flat", "reason": reason,
+            "key_metric": None, "threshold": None,
+            "next_check_utc": "00:20", "ts": "2026-04-26T14:00:00+00:00",
+        }))
+    db.close()
+
+    at.run()
+    at.radio(key="dashboard_view").set_value("Advanced").run()
+    assert not at.exception, f"Advanced view raised: {at.exception}"
+    text = _all_text(at)
+    assert "Forex Bot" in text
+    assert "GBPJPY" in text and "USDJPY" in text and "GBPUSD" in text
+    assert "Trend down" in text
+
+
+def test_basic_view_shows_intent_strip(tmp_path, monkeypatch):
+    """Basic view shows the three intent pills above the SPY chart."""
+    import json as _json
+    import yaml as _yaml
+
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+
+    # Override config to mt5 + add a forex pair so all three pills appear.
+    settings_path = tmp_path / "settings.yaml"
+    cfg = _yaml.safe_load(settings_path.read_text())
+    cfg["broker"]["provider"] = "mt5"
+    cfg["broker"]["mt5"] = {"challenge_initial_balance": 100000.0, "profit_target_pct": 0.10}
+    cfg["broker"]["forex"] = {
+        "pairs": [{"symbol": "GBPJPY", "fast_ma_window": 5, "slow_ma_window": 20}],
+    }
+    settings_path.write_text(_yaml.safe_dump(cfg))
+
+    # Pre-seed three intents.
+    db = Database(str(tmp_path / "smoke.db"))
+    db.set_state("last_intent", _json.dumps({
+        "direction": "flat", "reason": "Signal below threshold",
+        "key_metric": None, "threshold": None,
+        "next_check_utc": "on-bar", "ts": "2026-04-26T14:00:00+00:00",
+    }))
+    db.set_state("mt5_btc:last_intent", _json.dumps({
+        "direction": "flat", "reason": "Waiting for golden cross",
+        "key_metric": None, "threshold": None,
+        "next_check_utc": "00:15", "ts": "2026-04-26T14:00:00+00:00",
+    }))
+    db.set_state("mt5_forex:last_intent:GBPJPY", _json.dumps({
+        "direction": "flat", "reason": "No crossover",
+        "key_metric": None, "threshold": None,
+        "next_check_utc": "00:20", "ts": "2026-04-26T14:00:00+00:00",
+    }))
+    db.close()
+
+    at.run()
+    # Basic view is the default; don't switch radios.
+    assert not at.exception, f"Basic view raised: {at.exception}"
+    text = _all_text(at)
+    assert "Equity:" in text
+    assert "BTC:" in text
+    assert "GBPJPY:" in text
+    assert "Signal below threshold" in text

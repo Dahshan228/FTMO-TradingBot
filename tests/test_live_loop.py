@@ -2850,3 +2850,114 @@ class TestDriftAutoPause:
         loop._drift_check()
         loop._drift_check()
         assert loop._paused is True
+
+
+class TestEquityIntentWrite:
+    """`_persist_last_intent` reflects the bot's current decision state.
+    Exercised directly (no full bar handler) so the test stays fast and
+    isolated from the full bar-processing machinery."""
+
+    def _make_loop(self, db: Database, adapter: MockAdapter | None = None) -> LiveTradingLoop:
+        """Construct a minimal LiveTradingLoop instance suitable for calling
+        `_persist_last_intent` directly. Most loop machinery doesn't need to
+        be exercised — only the engine.position / _paused / _killed state
+        and the StateManager need to be real enough to inspect."""
+        adapter = adapter or MockAdapter()
+        config = _make_config()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_writes_flat_intent_when_signal_below_threshold(self, tmp_path):
+        import json
+        db_path = tmp_path / "test.db"
+        db = Database(str(db_path))
+        db.create_tables()
+        loop = self._make_loop(db)
+        # Flat: no position, modest signal
+        loop._persist_last_intent(signal_score=0.10, regime="trend_up")
+        raw = loop._state.get_state("last_intent")
+        assert raw is not None, "intent was not persisted"
+        intent = json.loads(raw)
+        assert intent["direction"] == "flat"
+        assert intent["key_metric"]["name"] == "signal_score"
+        assert intent["key_metric"]["value"] == pytest.approx(0.10)
+
+    def test_writes_long_intent_when_signal_above_threshold_and_regime_ok(self, tmp_path):
+        import json
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = self._make_loop(db)
+        loop._persist_last_intent(signal_score=0.50, regime="trend_up")
+        intent = json.loads(loop._state.get_state("last_intent"))
+        # Default config has signal_threshold=0.3 and no regime_blocks set,
+        # so a +0.50 signal under regime "trend_up" must produce "long".
+        assert intent["direction"] == "long"
+        assert intent["key_metric"]["value"] == pytest.approx(0.50)
+        assert intent["threshold"]["value"] == pytest.approx(0.30)
+
+    def test_writes_held_long_when_position_open(self, tmp_path):
+        import json
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = self._make_loop(db)
+        # Inject an open long position into the engine.
+        loop._engine.position = Position(
+            side="long", entry_price=500.0, entry_bar=1,
+            entry_time=datetime.now(), size=0.05,
+            stop_state=StopState(
+                side="long", entry_price=500.0, entry_bar=1,
+                stop_loss_price=495.0, take_profit_price=515.0,
+                trailing_stop_pct=0.015, trailing_active=False,
+                trailing_stop_price=0.0, highest_price=500.0,
+                lowest_price=500.0, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, partial_taken=False,
+                time_stop_bars=999999,
+            ),
+        )
+        loop._persist_last_intent(signal_score=0.20, regime="trend_up")
+        intent = json.loads(loop._state.get_state("last_intent"))
+        assert intent["direction"] == "held_long"
+
+    def test_writes_halted_when_paused(self, tmp_path):
+        import json
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = self._make_loop(db)
+        loop._paused = True
+        loop._persist_last_intent(signal_score=0.50, regime="trend_up")
+        intent = json.loads(loop._state.get_state("last_intent"))
+        assert intent["direction"] == "halted"
+
+    def test_intent_write_failure_does_not_raise(self, tmp_path, monkeypatch):
+        """Plan safety rail: write_intent must swallow errors so a state
+        write failure cannot abort the bar handler."""
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = self._make_loop(db)
+        # Patch the underlying state.set_state — this is the actual failure mode
+        # write_intent catches per its design. If write_intent's own try/except
+        # is wired correctly, the helper continues silently.
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(loop._state, "set_state", boom)
+        # Must NOT raise.
+        loop._persist_last_intent(signal_score=0.10, regime="trend_up")
+
+    def test_writes_degraded_intent_method(self, tmp_path):
+        """Direct unit test of the degraded helper."""
+        import json
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = self._make_loop(db)
+        loop._persist_last_intent_degraded(reason="Equity bot: insufficient bar data")
+        intent = json.loads(loop._state.get_state("last_intent"))
+        assert intent["direction"] == "flat"
+        assert "insufficient" in intent["reason"].lower()

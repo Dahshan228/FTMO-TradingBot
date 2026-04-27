@@ -702,6 +702,51 @@ def load_forex_state(db: Database) -> dict:
     }
 
 
+def load_bot_intent(db: Database, key: str) -> dict | None:
+    """Load and parse the last intent JSON for a bot.
+
+    Returns ``None`` if the key is absent or the stored value isn't valid JSON.
+    Never raises — the dashboard call site uses the ``None`` return as the
+    "no intent yet" signal.
+    """
+    import json as _json
+    raw = db.get_state(key)
+    if not raw:
+        return None
+    try:
+        parsed = _json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed
+
+
+def load_equity_trade_markers(db: Database) -> pd.DataFrame:
+    """Pull entry/exit markers from the equity ``trades`` table.
+
+    The table has no symbol column because the equity bot is SPY-only.
+    Returns a tidy frame with columns ``[timestamp, price, side]`` where
+    ``side`` is ``'entry'`` or ``'exit'``. Open trades emit only the entry
+    row (exit_price/exit_time are NULL).
+    """
+    cur = db.conn.execute(
+        "SELECT entry_time, exit_time, entry_price, exit_price FROM trades "
+        "ORDER BY id ASC"
+    )
+    rows: list[dict] = []
+    for et, xt, ep, xp in cur.fetchall():
+        if et is not None and ep is not None:
+            rows.append({"timestamp": et, "price": float(ep), "side": "entry"})
+        if xt is not None and xp is not None:
+            rows.append({"timestamp": xt, "price": float(xp), "side": "exit"})
+    if not rows:
+        return pd.DataFrame(columns=["timestamp", "price", "side"])
+    df = pd.DataFrame(rows)
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
 def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
     """Fetch recent SPY intraday bars for the dashboard chart.
 
@@ -736,3 +781,181 @@ def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame
     if not all(c in out.columns for c in needed):
         return pd.DataFrame()
     return out[needed + (["volume"] if "volume" in out.columns else [])].copy()
+
+
+def _fetch_yf_history(ticker: str, period: str) -> pd.DataFrame:
+    """Thin wrapper around yfinance — separate so tests can monkeypatch it."""
+    import yfinance as yf
+    return yf.Ticker(ticker).history(period=period, interval="1d")
+
+
+def _read_btc_windows(fast_default: int = 50, slow_default: int = 200) -> tuple[int, int]:
+    """Pull fast/slow MA windows for the BTC bot from settings.yaml.
+
+    Layout: ``broker.btc.fast_ma_window`` / ``broker.btc.slow_ma_window``.
+    Defaults match ``src/strategies/btc_runner.py`` (50/200) so the chart
+    overlay is sensible when the keys are absent. Falls back to defaults on
+    any failure so the dashboard never breaks on a fresh install.
+    """
+    try:
+        from src.config import load_config
+        cfg = load_config()
+        btc = cfg.get("broker", {}).get("btc", {})
+        return (
+            int(btc.get("fast_ma_window", fast_default)),
+            int(btc.get("slow_ma_window", slow_default)),
+        )
+    except Exception:
+        return fast_default, slow_default
+
+
+def load_btc_chart(n_days: int = 120, fast: int | None = None, slow: int | None = None) -> pd.DataFrame:
+    """BTC daily bars + fast/slow simple moving averages.
+
+    Columns: ``[timestamp, close, fast_ma, slow_ma]``. Returns an empty frame
+    on any fetch failure — caller handles the empty case. Default MA windows
+    come from ``settings.yaml`` (``broker.btc.fast_ma_window`` /
+    ``slow_ma_window``) so this overlay always matches the live strategy;
+    fallback is ``(50, 200)`` to match ``src/strategies/btc_runner.py``.
+    """
+    if fast is None or slow is None:
+        cfg_fast, cfg_slow = _read_btc_windows()
+        fast = fast or cfg_fast
+        slow = slow or cfg_slow
+    period = f"{max(n_days, slow) + 5}d"
+    try:
+        df = _fetch_yf_history("BTC-USD", period)
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    out = df.reset_index().rename(
+        columns={"Close": "close", "Date": "timestamp", "Datetime": "timestamp"}
+    )
+    if "timestamp" not in out.columns:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    out["fast_ma"] = out["close"].rolling(fast).mean()
+    out["slow_ma"] = out["close"].rolling(slow).mean()
+    return out[["timestamp", "close", "fast_ma", "slow_ma"]].tail(n_days).reset_index(drop=True)
+
+
+def _read_forex_windows(symbol: str, fast_default: int = 50, slow_default: int = 200) -> tuple[int, int]:
+    """Pull fast/slow MA windows for a forex symbol from settings.yaml.
+
+    Layout: ``broker.forex.pairs`` is a list of dicts each with a ``symbol``
+    key and ``fast_ma_window`` / ``slow_ma_window``. Strips the ``.sim``
+    suffix when matching so demo and funded keys both resolve. Defaults
+    match ``src/strategies/forex_runner.py`` (50/200) so the chart is sensible
+    when the symbol isn't in the config.
+    """
+    bare = symbol.replace(".sim", "")
+    try:
+        from src.config import load_config
+        cfg = load_config()
+        pairs = cfg.get("broker", {}).get("forex", {}).get("pairs", [])
+        for p in pairs:
+            psym = str(p.get("symbol", "")).replace(".sim", "")
+            if psym == bare:
+                return (
+                    int(p.get("fast_ma_window", fast_default)),
+                    int(p.get("slow_ma_window", slow_default)),
+                )
+    except Exception:
+        pass
+    return fast_default, slow_default
+
+
+def load_forex_chart(symbol: str, n_days: int = 120, fast: int | None = None, slow: int | None = None) -> pd.DataFrame:
+    """Per-pair daily bars + fast/slow MAs.
+
+    ``symbol`` is the bare pair like ``'GBPJPY'`` or the demo-suffixed
+    ``'GBPJPY.sim'`` — both map to yfinance ticker ``'GBPJPY=X'``. Default
+    MA windows come from ``settings.yaml -> broker.forex.pairs[]`` matched
+    by symbol; falls back to (50, 200) if not found.
+    """
+    if fast is None or slow is None:
+        cfg_fast, cfg_slow = _read_forex_windows(symbol)
+        if fast is None:
+            fast = cfg_fast
+        if slow is None:
+            slow = cfg_slow
+    bare = symbol.replace(".sim", "")
+    yf_ticker = f"{bare}=X"
+    period = f"{max(n_days, slow) + 5}d"
+    try:
+        df = _fetch_yf_history(yf_ticker, period)
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    out = df.reset_index().rename(columns={"Close": "close", "Date": "timestamp", "Datetime": "timestamp"})
+    if "timestamp" not in out.columns:
+        return pd.DataFrame(columns=["timestamp", "close", "fast_ma", "slow_ma"])
+    out["fast_ma"] = out["close"].rolling(fast).mean()
+    out["slow_ma"] = out["close"].rolling(slow).mean()
+    return out[["timestamp", "close", "fast_ma", "slow_ma"]].tail(n_days).reset_index(drop=True)
+
+
+def load_equity_chart(db: Database, n_days: int = 60) -> pd.DataFrame:
+    """SPY daily bars merged with the bot's recorded signal scores.
+
+    Columns: ``[timestamp, close, signal_score]``. The ``signal_score`` column
+    is NaN on days with no recorded score (which is most of them — the bot
+    only logs scores when it actually evaluates). Returns an empty frame on
+    yfinance failure.
+    """
+    period = f"{n_days + 5}d"
+    try:
+        df = _fetch_yf_history("SPY", period)
+    except Exception:
+        return pd.DataFrame(columns=["timestamp", "close", "signal_score"])
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "close", "signal_score"])
+    bars = df.reset_index().rename(columns={"Close": "close", "Date": "timestamp", "Datetime": "timestamp"})
+    if "timestamp" not in bars.columns:
+        return pd.DataFrame(columns=["timestamp", "close", "signal_score"])
+    bars = bars[["timestamp", "close"]].tail(n_days).reset_index(drop=True)
+    bars["timestamp"] = pd.to_datetime(bars["timestamp"]).dt.tz_localize(None).dt.normalize()
+    # Pull recorded signal scores and align to the day.
+    cur = db.conn.execute("SELECT timestamp, score FROM signal_log ORDER BY timestamp ASC")
+    sig_rows = cur.fetchall()
+    if not sig_rows:
+        bars["signal_score"] = float("nan")
+        return bars
+    sig = pd.DataFrame(sig_rows, columns=["timestamp", "signal_score"])
+    sig["timestamp"] = pd.to_datetime(sig["timestamp"]).dt.tz_localize(None).dt.normalize()
+    # Average multiple scores on the same day so the merge stays 1:1.
+    sig = sig.groupby("timestamp", as_index=False)["signal_score"].mean()
+    return bars.merge(sig, on="timestamp", how="left")
+
+
+def load_open_position_marker(db: Database, state_key: str) -> dict | None:
+    """Read a persisted MT5 position blob and project it into a chart marker.
+
+    Returns ``{'timestamp': pd.Timestamp, 'price': float, 'side': 'entry'}``
+    when the blob is present and well-formed; ``None`` otherwise. BTC and
+    forex bots don't persist closed trades to a table, so the dashboard can
+    only mark the currently-open position.
+    """
+    import json as _json
+    raw = db.get_state(state_key)
+    if not raw:
+        return None
+    try:
+        blob = _json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(blob, dict):
+        return None
+    entry_price = blob.get("entry_price")
+    entry_time = blob.get("entry_time")
+    if entry_price is None or entry_time is None:
+        return None
+    try:
+        return {
+            "timestamp": pd.to_datetime(entry_time),
+            "price": float(entry_price),
+            "side": "entry",
+        }
+    except Exception:
+        return None

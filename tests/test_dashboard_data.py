@@ -627,3 +627,279 @@ class TestSendTradeForexFormatting:
             "reason": "golden_cross",
         })
         assert "$55321.45" in captured[0]["desc"]
+
+
+@pytest.fixture
+def db():
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    d = Database(tmp.name)
+    d.create_tables()
+    yield d
+    d.close()
+
+
+class TestLoadBotIntent:
+    def test_returns_none_for_missing_key(self, db):
+        from src.broker.dashboard_data import load_bot_intent
+        assert load_bot_intent(db, "nope:last_intent") is None
+
+    def test_returns_dict_for_valid_blob(self, db):
+        import json as _json
+        from src.broker.dashboard_data import load_bot_intent
+        db.set_state("x:last_intent", _json.dumps({"direction": "flat", "reason": "cooldown"}))
+        out = load_bot_intent(db, "x:last_intent")
+        assert out == {"direction": "flat", "reason": "cooldown"}
+
+    def test_returns_none_for_malformed_json(self, db):
+        from src.broker.dashboard_data import load_bot_intent
+        db.set_state("x:last_intent", "not-json{{{")
+        assert load_bot_intent(db, "x:last_intent") is None
+
+    def test_returns_none_for_non_dict_blob(self, db):
+        from src.broker.dashboard_data import load_bot_intent
+        db.set_state("x:last_intent", "[1, 2, 3]")
+        assert load_bot_intent(db, "x:last_intent") is None
+
+
+class TestLoadEquityTradeMarkers:
+    def test_returns_empty_for_no_trades(self, db):
+        from src.broker.dashboard_data import load_equity_trade_markers
+        out = load_equity_trade_markers(db)
+        assert out.empty
+        assert list(out.columns) == ["timestamp", "price", "side"]
+
+    def test_returns_entry_and_exit_rows_for_closed_trade(self, db):
+        from datetime import datetime
+        from src.broker.dashboard_data import load_equity_trade_markers
+        db.insert_trade({
+            "entry_time": datetime(2026, 4, 15, 10).isoformat(),
+            "exit_time": datetime(2026, 4, 15, 15).isoformat(),
+            "side": "long",
+            "entry_price": 500.0,
+            "exit_price": 510.0,
+            "size": 10,
+            "pnl": 0.02,
+        })
+        out = load_equity_trade_markers(db)
+        sides = sorted(out["side"].tolist())
+        assert sides == ["entry", "exit"]
+        assert 500.0 in out["price"].tolist()
+        assert 510.0 in out["price"].tolist()
+
+    def test_open_trade_only_emits_entry(self, db):
+        from datetime import datetime
+        from src.broker.dashboard_data import load_equity_trade_markers
+        db.insert_trade({
+            "entry_time": datetime(2026, 4, 20, 10).isoformat(),
+            "exit_time": None,
+            "side": "long",
+            "entry_price": 505.0,
+            "exit_price": None,
+            "size": 5,
+            "pnl": None,
+        })
+        out = load_equity_trade_markers(db)
+        assert out["side"].tolist() == ["entry"]
+        assert out["price"].tolist() == [505.0]
+
+
+class TestLoadOpenPositionMarker:
+    def test_returns_none_when_flat(self, db):
+        from src.broker.dashboard_data import load_open_position_marker
+        assert load_open_position_marker(db, "mt5_btc:btc_position") is None
+
+    def test_returns_marker_dict_when_open(self, db):
+        import json as _json
+        from src.broker.dashboard_data import load_open_position_marker
+        db.set_state(
+            "mt5_btc:btc_position",
+            _json.dumps({
+                "entry_price": 98_500.0,
+                "entry_time": "2026-04-20T00:15:00+00:00",
+                "lots": 0.05,
+            }),
+        )
+        out = load_open_position_marker(db, "mt5_btc:btc_position")
+        assert out["price"] == 98_500.0
+        assert out["side"] == "entry"
+        assert "2026-04-20" in str(out["timestamp"])
+
+    def test_returns_none_for_malformed_blob(self, db):
+        from src.broker.dashboard_data import load_open_position_marker
+        db.set_state("mt5_btc:btc_position", "not-json{{")
+        assert load_open_position_marker(db, "mt5_btc:btc_position") is None
+
+    def test_returns_none_when_blob_missing_required_fields(self, db):
+        import json as _json
+        from src.broker.dashboard_data import load_open_position_marker
+        db.set_state("mt5_btc:btc_position", _json.dumps({"lots": 0.05}))
+        assert load_open_position_marker(db, "mt5_btc:btc_position") is None
+
+    def test_returns_none_for_non_dict_blob(self, db):
+        from src.broker.dashboard_data import load_open_position_marker
+        db.set_state("mt5_btc:btc_position", "[1, 2, 3]")
+        assert load_open_position_marker(db, "mt5_btc:btc_position") is None
+
+
+def _empty_yf_frame():
+    import pandas as pd
+    return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+
+
+class TestLoadBtcChart:
+    def test_returns_empty_on_yfinance_failure(self, monkeypatch):
+        import src.broker.dashboard_data as dd
+        def boom(*a, **k):
+            raise RuntimeError("network down")
+        monkeypatch.setattr(dd, "_fetch_yf_history", boom)
+        out = dd.load_btc_chart(n_days=60)
+        assert out.empty
+        assert list(out.columns) == ["timestamp", "close", "fast_ma", "slow_ma"]
+
+    def test_computes_fast_and_slow_mas(self, monkeypatch):
+        import pandas as pd
+        import src.broker.dashboard_data as dd
+        # Fake bars: 100 days of monotonically increasing closes.
+        idx = pd.date_range("2026-01-01", periods=100, freq="D", name="Date")
+        fake = pd.DataFrame({
+            "Close": list(range(100, 200)),
+            "Open": list(range(100, 200)),
+            "High": list(range(100, 200)),
+            "Low": list(range(100, 200)),
+            "Volume": [1] * 100,
+        }, index=idx)
+        monkeypatch.setattr(dd, "_fetch_yf_history", lambda *a, **k: fake)
+        out = dd.load_btc_chart(n_days=60, fast=10, slow=30)
+        assert "fast_ma" in out.columns
+        assert "slow_ma" in out.columns
+        # On a monotonically increasing series, fast MA > slow MA after warmup.
+        last = out.dropna().iloc[-1]
+        assert last["fast_ma"] > last["slow_ma"]
+
+    def test_uses_btc_usd_ticker(self, monkeypatch):
+        # Ensures we don't accidentally hardcode a different ticker.
+        import src.broker.dashboard_data as dd
+        captured = {}
+        def fake_fetch(ticker, period):
+            captured["ticker"] = ticker
+            return _empty_yf_frame()
+        monkeypatch.setattr(dd, "_fetch_yf_history", fake_fetch)
+        dd.load_btc_chart(n_days=60)
+        assert captured["ticker"] == "BTC-USD"
+
+    def test_reads_btc_windows_from_settings_yaml(self, monkeypatch):
+        """Regression: dashboard overlay must match the live BTC strategy
+        windows, not silently fall back to defaults."""
+        import src.broker.dashboard_data as dd
+        # Stub load_config so we test the reader path independent of the
+        # real settings.yaml.
+        def fake_load_config():
+            return {"broker": {"btc": {"fast_ma_window": 7, "slow_ma_window": 42}}}
+        # `_read_btc_windows` does the import lazily; patch on the module
+        # the function imports from.
+        import src.config as cfgmod
+        monkeypatch.setattr(cfgmod, "load_config", fake_load_config)
+        captured = {}
+        def fake_fetch(ticker, period):
+            captured["period"] = period
+            return _empty_yf_frame()
+        monkeypatch.setattr(dd, "_fetch_yf_history", fake_fetch)
+        dd.load_btc_chart(n_days=60)
+        # period should be max(60, slow=42) + 5 = 65 days
+        assert captured["period"] == "65d"
+
+
+class TestLoadForexChart:
+    def test_returns_empty_on_yfinance_failure(self, monkeypatch):
+        import src.broker.dashboard_data as dd
+        monkeypatch.setattr(dd, "_fetch_yf_history",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("net")))
+        out = dd.load_forex_chart("GBPJPY", n_days=60)
+        assert out.empty
+
+    def test_translates_symbol_to_yfinance_ticker(self, monkeypatch):
+        import src.broker.dashboard_data as dd
+        seen = {}
+        def fake(ticker, period):
+            seen["t"] = ticker
+            return _empty_yf_frame()
+        monkeypatch.setattr(dd, "_fetch_yf_history", fake)
+        dd.load_forex_chart("GBPJPY", n_days=60)
+        assert seen["t"] == "GBPJPY=X"
+
+    def test_strips_sim_suffix_before_yf_lookup(self, monkeypatch):
+        import src.broker.dashboard_data as dd
+        seen = {}
+        def fake(ticker, period):
+            seen["t"] = ticker
+            return _empty_yf_frame()
+        monkeypatch.setattr(dd, "_fetch_yf_history", fake)
+        dd.load_forex_chart("GBPJPY.sim", n_days=60)
+        assert seen["t"] == "GBPJPY=X"
+
+    def test_computes_mas(self, monkeypatch):
+        import pandas as pd
+        import src.broker.dashboard_data as dd
+        # name="Date" so reset_index produces the column the rename map expects
+        idx = pd.date_range("2026-01-01", periods=80, freq="D", name="Date")
+        fake = pd.DataFrame({
+            "Close": [1.5 + i * 0.001 for i in range(80)],
+            "Open": [1.5] * 80, "High": [1.5] * 80, "Low": [1.5] * 80, "Volume": [1] * 80,
+        }, index=idx)
+        monkeypatch.setattr(dd, "_fetch_yf_history", lambda *a, **k: fake)
+        out = dd.load_forex_chart("GBPJPY", n_days=60, fast=5, slow=20)
+        last = out.dropna().iloc[-1]
+        assert last["fast_ma"] > last["slow_ma"]
+
+    def test_reads_forex_windows_from_settings_yaml(self, monkeypatch):
+        """Regression: dashboard overlay must match the live forex pair's windows."""
+        import src.broker.dashboard_data as dd
+        import src.config as cfgmod
+        def fake_load_config():
+            return {"broker": {"forex": {"pairs": [
+                {"symbol": "GBPJPY", "fast_ma_window": 8, "slow_ma_window": 21},
+            ]}}}
+        monkeypatch.setattr(cfgmod, "load_config", fake_load_config)
+        captured = {}
+        def fake_fetch(ticker, period):
+            captured["period"] = period
+            return _empty_yf_frame()
+        monkeypatch.setattr(dd, "_fetch_yf_history", fake_fetch)
+        dd.load_forex_chart("GBPJPY", n_days=60)
+        # period should be max(60, slow=21) + 5 = 65 days
+        assert captured["period"] == "65d"
+
+
+class TestLoadEquityChart:
+    def test_returns_empty_when_yfinance_fails(self, db, monkeypatch):
+        import src.broker.dashboard_data as dd
+        monkeypatch.setattr(dd, "_fetch_yf_history",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        out = dd.load_equity_chart(db, n_days=30)
+        assert out.empty
+        assert list(out.columns) == ["timestamp", "close", "signal_score"]
+
+    def test_merges_signal_scores(self, db, monkeypatch):
+        import pandas as pd
+        from datetime import datetime, timedelta
+        import src.broker.dashboard_data as dd
+        from src.broker.metrics import TradeMetrics
+        # Fake price frame for 5 days. name="Date" so the rename map matches.
+        base = datetime(2026, 4, 21)
+        idx = pd.date_range(base, periods=5, freq="D", name="Date")
+        fake = pd.DataFrame({
+            "Close": [500.0, 501, 502, 503, 504],
+            "Open": [500] * 5, "High": [505] * 5, "Low": [495] * 5, "Volume": [1] * 5,
+        }, index=idx)
+        monkeypatch.setattr(dd, "_fetch_yf_history", lambda *a, **k: fake)
+        # Two recorded scores on day 2 and day 4.
+        m = TradeMetrics(db)
+        m.record_signal(base + timedelta(days=1), 0.42)
+        m.record_signal(base + timedelta(days=3), -0.10)
+        out = dd.load_equity_chart(db, n_days=10)
+        assert len(out) == 5
+        # Days with signals get the score; other days get NaN.
+        scores = out["signal_score"].tolist()
+        non_nan = [s for s in scores if pd.notna(s)]
+        assert len(non_nan) == 2

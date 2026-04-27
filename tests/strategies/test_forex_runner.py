@@ -234,6 +234,9 @@ def _make_runner(
     notifier=None,
     ftmo=None,
     pairs=None,
+    bars=None,
+    position=None,
+    position_symbol=None,
 ):
     from src.broker.state import StateManager
     from src.data.database import Database
@@ -261,6 +264,11 @@ def _make_runner(
         notifier=notifier,
         ftmo_compliance=ftmo,
     )
+    if bars is not None:
+        runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+    if position is not None:
+        target_sym = position_symbol if position_symbol is not None else runner._symbols[0]
+        runner._positions[target_sym] = dict(position)
     return runner
 
 
@@ -1121,3 +1129,70 @@ def test_close_position_quiet_on_market_closed_error(tmp_db_path):
     # Position stays open.
     assert runner._positions["EURUSD.sim"] is not None
     notifier.send_error.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Task 10: Forex bot persists per-symbol last_intent
+# ---------------------------------------------------------------------------
+
+
+class TestForexIntentWrite:
+    """Per-symbol intent writes for the dashboard."""
+
+    def test_writes_intent_per_symbol(self, tmp_db_path):
+        # Three default pairs from _make_config.
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="up"))
+        runner._check_all_signals()
+        for sym in runner._symbols:
+            raw = runner._state.get_state(f"mt5_forex:last_intent:{sym}")
+            assert raw is not None, f"missing intent for {sym}"
+            intent = json.loads(raw)
+            assert intent["direction"] in {"flat", "long", "short", "held_long", "held_short", "halted"}
+
+    def test_writes_held_for_open_pair(self, tmp_db_path):
+        runner = _make_runner(
+            tmp_db_path,
+            bars=_make_daily_bars(n=250, trend="up"),
+            position={"side": "long", "entry_price": 1.10, "lots": 0.05},
+            position_symbol=None,  # apply to first symbol
+        )
+        first_sym = runner._symbols[0]
+        runner._check_signal(first_sym)
+        intent = json.loads(runner._state.get_state(f"mt5_forex:last_intent:{first_sym}"))
+        assert intent["direction"] == "held_long"
+
+    def test_writes_halted_intent_for_all_symbols_when_halted(self, tmp_db_path):
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="up"))
+        runner._halted = True
+        runner._daily_signal_check()
+        for sym in runner._symbols:
+            raw = runner._state.get_state(f"mt5_forex:last_intent:{sym}")
+            assert raw is not None, f"missing halted intent for {sym}"
+            intent = json.loads(raw)
+            assert intent["direction"] == "halted"
+
+    def test_writes_degraded_intent_on_bar_fetch_failure(self, tmp_db_path, monkeypatch):
+        runner = _make_runner(tmp_db_path)
+        first_sym = runner._symbols[0]
+        def boom(*a, **k):
+            raise RuntimeError("MT5 disconnected")
+        monkeypatch.setattr(runner, "_fetch_daily_bars_with_source", boom)
+        runner._check_signal(first_sym)
+        raw = runner._state.get_state(f"mt5_forex:last_intent:{first_sym}")
+        intent = json.loads(raw)
+        assert intent["direction"] == "flat"
+        assert "degraded" in intent["reason"].lower()
+
+    def test_intent_write_failure_does_not_abort_check(self, tmp_db_path, monkeypatch):
+        # Use "flat" trend so no golden cross fires -- the only set_state call
+        # in scope is the intent write itself, whose write_intent helper has
+        # its own try/except. _persist_position must remain load-bearing
+        # (errors propagate) so a real broker-fill-without-DB-persist never
+        # silently happens.
+        runner = _make_runner(tmp_db_path, bars=_make_daily_bars(n=250, trend="flat"))
+        first_sym = runner._symbols[0]
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(runner._state, "set_state", boom)
+        # Must NOT raise.
+        runner._check_signal(first_sym)

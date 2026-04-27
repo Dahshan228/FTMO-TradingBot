@@ -191,7 +191,11 @@ class ForexTrendRunner:
 
     def _daily_signal_check(self) -> None:
         if self._halted:
-            logger.info("ForexTrendRunner: halted — skipping daily signal check")
+            logger.info("ForexTrendRunner: halted -- skipping daily signal check")
+            for sym in self._symbols:
+                self._persist_last_intent(
+                    sym, bars=None, current_signal=0, position_snapshot=None,
+                )
             return
         logger.info(
             "ForexTrendRunner: daily signal check at %s UTC",
@@ -273,6 +277,10 @@ class ForexTrendRunner:
             )
 
         if halted:
+            self._persist_last_intent(
+                symbol, bars=None, current_signal=0,
+                position_snapshot=position_snapshot,
+            )
             return
 
         # Skip entirely when forex markets are closed.  Avoids MARKET_CLOSED
@@ -281,8 +289,12 @@ class ForexTrendRunner:
         # protected by server-side ATR SLs (broker-side, fires regardless).
         if position_snapshot is None and not _is_forex_market_open():
             logger.debug(
-                "ForexTrendRunner: %s market closed (UTC weekend) — "
+                "ForexTrendRunner: %s market closed (UTC weekend) -- "
                 "skipping signal check", symbol,
+            )
+            self._persist_last_intent(
+                symbol, bars=None, current_signal=0, position_snapshot=None,
+                degraded_reason=f"Forex {symbol} degraded: market closed (UTC weekend)",
             )
             return
 
@@ -291,13 +303,23 @@ class ForexTrendRunner:
         except Exception as exc:
             logger.error("ForexTrendRunner: bar fetch failed for %s: %s", symbol, exc)
             self._notifier.send_error(str(exc), context=f"forex_bar_fetch_{symbol}")
+            self._persist_last_intent(
+                symbol, bars=None, current_signal=0,
+                position_snapshot=position_snapshot,
+                degraded_reason=f"Forex {symbol} degraded: bar fetch failed",
+            )
             return
 
         if bars is None or len(bars) < _MIN_BARS_FOR_SIGNAL:
             bar_count = len(bars) if bars is not None else 0
             logger.warning(
-                "ForexTrendRunner: %s insufficient bars (%d < %d) — skipping",
+                "ForexTrendRunner: %s insufficient bars (%d < %d) -- skipping",
                 symbol, bar_count, _MIN_BARS_FOR_SIGNAL,
+            )
+            self._persist_last_intent(
+                symbol, bars=None, current_signal=0,
+                position_snapshot=position_snapshot,
+                degraded_reason=f"Forex {symbol} degraded: insufficient bar history",
             )
             return
 
@@ -308,9 +330,13 @@ class ForexTrendRunner:
 
         if from_yfinance and position_snapshot is None:
             logger.warning(
-                "ForexTrendRunner: %s degraded — yfinance fallback (got %d bars). "
+                "ForexTrendRunner: %s degraded -- yfinance fallback (got %d bars). "
                 "Skipping entry until MT5 catches up.",
                 symbol, len(bars),
+            )
+            self._persist_last_intent(
+                symbol, bars=None, current_signal=0, position_snapshot=None,
+                degraded_reason=f"Forex {symbol} degraded: yfinance fallback only",
             )
             return
 
@@ -336,11 +362,14 @@ class ForexTrendRunner:
         else:
             if current_signal == 0:
                 logger.info(
-                    "ForexTrendRunner: %s death cross — closing "
+                    "ForexTrendRunner: %s death cross -- closing "
                     "(entry=%.5f current=%.5f)",
                     symbol, position_snapshot["entry_price"], current_price,
                 )
                 self._close_position(symbol, current_price, reason="death_cross")
+
+        # Persist the bot's current per-symbol intent for the dashboard.
+        self._persist_last_intent(symbol, bars, current_signal, position_snapshot)
 
     def _enter_long(
         self, symbol: str, price: float, atr_price: float, atr_stop_mult: float
@@ -519,6 +548,105 @@ class ForexTrendRunner:
         with self._position_lock:
             self._positions[symbol] = None
         self._persist_position(symbol)
+
+    # ------------------------------------------------------------------
+    # Intent persistence (per-symbol dashboard signal)
+    # ------------------------------------------------------------------
+
+    def _persist_last_intent(
+        self,
+        symbol: str,
+        bars,
+        current_signal: int,
+        position_snapshot: dict | None,
+        *,
+        degraded_reason: str | None = None,
+    ) -> None:
+        """Persist a per-symbol last_intent JSON for the dashboard.
+
+        State key: ``mt5_forex:last_intent:{symbol}``. Failures inside
+        ``write_intent`` are swallowed by that helper, so intent persistence
+        cannot abort a signal check.
+
+        When ``degraded_reason`` is supplied, writes a ``flat`` intent with that
+        reason verbatim regardless of position/halt state. Used by the early
+        returns in ``_check_signal`` so the dashboard does not show a stale
+        intent during outages (bar-fetch failure, insufficient history,
+        yfinance fallback while flat, market closed).
+        """
+        from src.broker.intent import build_intent, write_intent
+
+        params = self._pair_params.get(symbol, {})
+        fast_window = int(params.get("fast_ma_window", 50))
+        slow_window = int(params.get("slow_ma_window", 200))
+        next_check = f"{self._signal_hour:02d}:{self._signal_minute:02d}"
+        state_key = f"mt5_forex:last_intent:{symbol}"
+
+        if degraded_reason is not None:
+            intent = build_intent(
+                direction="flat",
+                reason=degraded_reason,
+                next_check_utc=next_check,
+            )
+            write_intent(self._state, state_key, intent)
+            return
+
+        # Default MA values when bars are missing (halted path) or rolling
+        # computation fails.  build_intent is still called so the dashboard
+        # always has a fresh snapshot.
+        fast_ma_now = 0.0
+        slow_ma_now = 0.0
+        if bars is not None:
+            try:
+                fast_ma_now = float(
+                    bars["close"].rolling(fast_window).mean().iloc[-1]
+                )
+                slow_ma_now = float(
+                    bars["close"].rolling(slow_window).mean().iloc[-1]
+                )
+            except Exception:
+                fast_ma_now = 0.0
+                slow_ma_now = 0.0
+
+        if self._halted:
+            intent = build_intent(
+                direction="halted",
+                reason="Forex bot halted (kill switch or MT5 disconnect)",
+                next_check_utc=next_check,
+            )
+        elif position_snapshot is not None:
+            entry = position_snapshot.get("entry_price", 0.0)
+            intent = build_intent(
+                direction="held_long",
+                reason=(
+                    f"Holding long {symbol} from {entry:.5f}; "
+                    f"fast MA {fast_ma_now:.5f} vs slow MA {slow_ma_now:.5f}"
+                ),
+                key_metric={"name": "fast_ma", "value": fast_ma_now, "fmt": "price"},
+                threshold={"name": "slow_ma", "value": slow_ma_now, "fmt": "price"},
+                next_check_utc=next_check,
+            )
+        else:
+            if current_signal == 1:
+                direction = "long"
+                reason = (
+                    f"Golden cross {symbol} -- fast MA {fast_ma_now:.5f} above "
+                    f"slow MA {slow_ma_now:.5f}"
+                )
+            else:
+                direction = "flat"
+                reason = (
+                    f"{symbol}: fast MA {fast_ma_now:.5f} vs slow MA "
+                    f"{slow_ma_now:.5f} -- no crossover"
+                )
+            intent = build_intent(
+                direction=direction,
+                reason=reason,
+                key_metric={"name": "fast_ma", "value": fast_ma_now, "fmt": "price"},
+                threshold={"name": "slow_ma", "value": slow_ma_now, "fmt": "price"},
+                next_check_utc=next_check,
+            )
+        write_intent(self._state, state_key, intent)
 
     def _check_atr_stop(self, symbol: str, current_price: float) -> None:
         pos = self._positions.get(symbol)

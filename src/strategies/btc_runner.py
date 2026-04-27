@@ -255,6 +255,11 @@ class BTCTrendRunner:
         # BLOCKING-1: skip if halted.
         if halted:
             logger.info("BTCTrendRunner: halted — skipping signal check")
+            # Persist halted intent even though the actual signal check is skipped
+            # so the dashboard reflects the halt state.
+            self._persist_last_intent(
+                bars=None, current_signal=0, position_snapshot=position_snapshot
+            )
             return
 
         try:
@@ -262,6 +267,12 @@ class BTCTrendRunner:
         except Exception as exc:
             logger.error("BTCTrendRunner: bar fetch failed: %s", exc)
             self._notifier.send_error(str(exc), context="btc_bar_fetch")
+            self._persist_last_intent(
+                bars=None,
+                current_signal=0,
+                position_snapshot=position_snapshot,
+                degraded_reason="BTC bot degraded: bar fetch failed",
+            )
             return
 
         if bars is None or len(bars) < _MIN_BARS_FOR_SIGNAL:
@@ -269,6 +280,12 @@ class BTCTrendRunner:
             logger.warning(
                 "BTCTrendRunner: insufficient bars (%d < %d) — skipping signal",
                 bar_count, _MIN_BARS_FOR_SIGNAL,
+            )
+            self._persist_last_intent(
+                bars=None,
+                current_signal=0,
+                position_snapshot=position_snapshot,
+                degraded_reason="BTC bot degraded: insufficient bar history",
             )
             return
 
@@ -283,6 +300,15 @@ class BTCTrendRunner:
                 "(got %d bars via yfinance fallback, need %d from broker). "
                 "Skipping entry decisions until MT5 catches up.",
                 len(bars), self._slow_window,
+            )
+            self._persist_last_intent(
+                bars=None,
+                current_signal=0,
+                position_snapshot=position_snapshot,
+                degraded_reason=(
+                    "BTC bot degraded: MT5 history insufficient, "
+                    "yfinance fallback only"
+                ),
             )
             return
 
@@ -314,6 +340,9 @@ class BTCTrendRunner:
                     "(entry=%.2f current=%.2f)", position_snapshot["entry_price"], current_price
                 )
                 self._close_position(current_price, reason="death_cross")
+
+        # Persist the bot's current intent for the dashboard.
+        self._persist_last_intent(bars, current_signal, position_snapshot)
 
     def _check_stops_and_ftmo(self) -> None:
         """Check ATR stop, inner-ring kill switch, and FTMO gates."""
@@ -544,6 +573,101 @@ class BTCTrendRunner:
         with self._position_lock:
             self._position = None
         self._persist_position()
+
+    # ------------------------------------------------------------------
+    # Intent persistence (dashboard signal)
+    # ------------------------------------------------------------------
+
+    def _persist_last_intent(
+        self,
+        bars,
+        current_signal: int,
+        position_snapshot: dict | None,
+        *,
+        degraded_reason: str | None = None,
+    ) -> None:
+        """Persist a last_intent JSON snapshot for the dashboard.
+
+        Reflects the BTC bot's current direction (flat/held_long/halted) and
+        the fast/slow MA values it's watching for the next crossover.
+        Failures inside ``write_intent`` are swallowed by that helper, so
+        intent persistence cannot abort a signal check.
+
+        When ``degraded_reason`` is supplied, writes a ``flat`` intent with that
+        reason verbatim regardless of position/halt state. Used by the early
+        returns in ``_check_signal`` so the dashboard does not show a stale
+        intent during outages (bar-fetch failure, insufficient history,
+        yfinance fallback while flat).
+        """
+        from src.broker.intent import build_intent, write_intent
+
+        next_check = f"{self._signal_hour:02d}:{self._signal_minute:02d}"
+
+        if degraded_reason is not None:
+            intent = build_intent(
+                direction="flat",
+                reason=degraded_reason,
+                next_check_utc=next_check,
+            )
+            write_intent(self._state, "mt5_btc:last_intent", intent)
+            return
+
+        # Default MA values used when bars are missing (halted path) or the
+        # rolling computation fails.  build_intent still gets called so the
+        # dashboard always has a fresh snapshot.
+        fast_ma_now = 0.0
+        slow_ma_now = 0.0
+        if bars is not None:
+            try:
+                fast_ma_now = float(
+                    bars["close"].rolling(self._fast_window).mean().iloc[-1]
+                )
+                slow_ma_now = float(
+                    bars["close"].rolling(self._slow_window).mean().iloc[-1]
+                )
+            except Exception:
+                fast_ma_now = 0.0
+                slow_ma_now = 0.0
+
+        if self._halted:
+            intent = build_intent(
+                direction="halted",
+                reason="BTC bot halted (kill switch or MT5 disconnect)",
+                next_check_utc=next_check,
+            )
+        elif position_snapshot is not None:
+            entry = position_snapshot.get("entry_price", 0.0)
+            intent = build_intent(
+                direction="held_long",
+                reason=(
+                    f"Holding long from ${entry:,.2f}; "
+                    f"fast MA ${fast_ma_now:,.2f} vs slow MA ${slow_ma_now:,.2f}"
+                ),
+                key_metric={"name": "fast_ma", "value": fast_ma_now, "fmt": "price"},
+                threshold={"name": "slow_ma", "value": slow_ma_now, "fmt": "price"},
+                next_check_utc=next_check,
+            )
+        else:
+            if current_signal == 1:
+                direction = "long"
+                reason = (
+                    f"Golden cross active -- fast MA ${fast_ma_now:,.2f} above "
+                    f"slow MA ${slow_ma_now:,.2f}"
+                )
+            else:
+                direction = "flat"
+                reason = (
+                    f"Fast MA ${fast_ma_now:,.2f} below slow MA "
+                    f"${slow_ma_now:,.2f} - waiting for golden cross"
+                )
+            intent = build_intent(
+                direction=direction,
+                reason=reason,
+                key_metric={"name": "fast_ma", "value": fast_ma_now, "fmt": "price"},
+                threshold={"name": "slow_ma", "value": slow_ma_now, "fmt": "price"},
+                next_check_utc=next_check,
+            )
+        write_intent(self._state, "mt5_btc:last_intent", intent)
 
     # ------------------------------------------------------------------
     # Stop checks
