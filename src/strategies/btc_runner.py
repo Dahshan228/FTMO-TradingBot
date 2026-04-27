@@ -157,13 +157,16 @@ class BTCTrendRunner:
             id="btc_hourly_signal",
         )
 
-        # Fresh daily-bar signal at configured UTC time.
+        # Fresh daily-bar signal at configured UTC time. Grace = 1h: a brief
+        # supervisor restart around the signal moment must not silently skip
+        # that day's audit log of the fresh daily bar.
         scheduler.add_job(
             self._daily_signal_check,
             "cron",
             hour=self._signal_hour,
             minute=self._signal_minute,
             id="btc_daily_signal",
+            misfire_grace_time=3600,
         )
 
         # HIGH-bonus-1: FTMO daily baseline reset at 17:00 Europe/Prague.
@@ -577,12 +580,38 @@ class BTCTrendRunner:
 
         H5: reads a snapshot under lock, submits order outside lock, then
         clears _position under lock.
+
+        Lot reconciliation: prefer the broker's reported volume over the
+        in-memory dict. After a partial fill or a previously-failed close
+        (e.g., MarketClosedError), the dict's ``lots`` can drift from
+        what the broker actually holds. Using the broker's qty as
+        authoritative prevents over- or under-closing.
         """
         with self._position_lock:
             if self._position is None:
                 return
             lots = self._position["lots"]
             entry_price = self._position["entry_price"]
+
+        # Reconcile lots against the broker. If the broker reports a
+        # different volume (partial fill, manual adjustment), trust the
+        # broker — closing the wrong qty either leaves a residual position
+        # or rejects with INVALID_VOLUME.
+        try:
+            broker_pos = self._broker.get_position(self._symbol)
+        except Exception as exc:
+            logger.warning(
+                "BTCTrendRunner: get_position failed during close: %s "
+                "— using in-memory lots", exc,
+            )
+            broker_pos = None
+        if broker_pos is not None and broker_pos.qty > 0 and abs(broker_pos.qty - lots) > 1e-9:
+            logger.warning(
+                "BTCTrendRunner: lot drift on close — memory=%.4f broker=%.4f. "
+                "Using broker qty as authoritative.",
+                lots, broker_pos.qty,
+            )
+            lots = float(broker_pos.qty)
 
         logger.info(
             "BTCTrendRunner: closing LONG reason=%s lots=%.4f entry=%.2f current=%.2f",

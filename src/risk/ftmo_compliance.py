@@ -50,9 +50,15 @@ class FTMOCompliance:
         return equity > floor + 0.01
 
     def check_overall_limit(self, equity: float) -> bool:
-        """True = OK; False = overall-loss limit hit."""
+        """True = OK; False = overall-loss limit hit (or within 1 cent of it).
+
+        Mirrors check_daily_limit's 1-cent buffer. Equity exactly AT the
+        floor counts as a FTMO violation, and float-comparison noise can
+        leave a real-floor case looking equal-to-floor; biasing the gate
+        defensively is strictly safer than letting a borderline tick pass.
+        """
         floor = self.initial_balance * (1.0 - self.overall_loss_pct)
-        return equity > floor
+        return equity > floor + 0.01
 
     def check_consistency(self, today_pnl: float, total_profit: float) -> bool:
         """True = no violation; False = today's profit exceeds 50% of total.

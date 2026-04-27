@@ -181,6 +181,7 @@ class ForexTrendRunner:
             self._daily_signal_check, "cron",
             hour=self._signal_hour, minute=self._signal_minute,
             id="forex_daily_signal",
+            misfire_grace_time=3600,
         )
         scheduler.add_job(
             self._ftmo_daily_baseline_reset, "cron",
@@ -263,6 +264,15 @@ class ForexTrendRunner:
             return
 
         if not self._enforce_ftmo():
+            return
+
+        # Skip per-symbol ATR / inner-kill checks when forex is closed.
+        # Friday close → Sunday open the broker reports stale "current_price"
+        # (last Friday tick), so an ATR comparison would fire spurious
+        # inner-kill events all weekend with no executed close (broker would
+        # reject with MARKET_CLOSED, but the bot still spams the log/Discord).
+        # Broker-side SL still protects positions across the weekend.
+        if not _is_forex_market_open():
             return
 
         for sym in self._symbols:

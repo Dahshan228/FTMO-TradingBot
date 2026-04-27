@@ -116,6 +116,11 @@ class NewsGate:
 
         events = []
         skipped: list[str] = []
+        # If too many rows fail to parse the calendar is silently degraded
+        # (e.g., FMP schema drift, file corruption). Tolerating up to a few
+        # bad rows keeps a single typo from blocking all trading; beyond
+        # that we treat the calendar as untrusted and fail-closed.
+        SKIP_TOLERANCE = 5
         for entry in raw:
             if entry.get("impact") != "high":
                 continue
@@ -124,12 +129,21 @@ class NewsGate:
                 # Honor explicit timezone field when present (FMP-fetched entries
                 # are written with timezone="America/New_York"); otherwise fall
                 # back to the gate's configured tz so legacy entries stay valid.
+                # If the explicit tz is malformed (typo etc.) we now SKIP the
+                # entry rather than silently reinterpret as gate-tz, since the
+                # latter shifts the event by 4-5 hours and blocks the wrong
+                # window.
                 entry_tz_name = entry.get("timezone")
                 if entry_tz_name:
                     try:
                         dt = dt.replace(tzinfo=ZoneInfo(entry_tz_name)).astimezone(self._tz)
-                    except Exception:
-                        dt = dt.replace(tzinfo=self._tz)
+                    except Exception as tz_exc:
+                        logger.warning(
+                            f"Skipping calendar entry with bad timezone "
+                            f"{entry_tz_name!r}: {entry} — {tz_exc}"
+                        )
+                        skipped.append(f"{entry}: bad timezone {entry_tz_name!r}")
+                        continue
                 else:
                     dt = dt.replace(tzinfo=self._tz)
                 events.append((dt, entry["event"]))
@@ -140,6 +154,21 @@ class NewsGate:
                 logger.warning(f"Skipping malformed calendar entry: {entry} — {e}")
                 skipped.append(f"{entry}: {e}")
                 continue
+        if len(skipped) > SKIP_TOLERANCE:
+            # Calendar is too degraded to trust. Fail-closed: should_block
+            # treats _is_loaded=False as "block all trading" via the existing
+            # gate logic.
+            logger.error(
+                f"News gate: {len(skipped)} entries failed to parse "
+                f"(tolerance {SKIP_TOLERANCE}). Calendar marked unloaded "
+                f"so should_block fails closed."
+            )
+            self._is_loaded = False
+            self._load_error = (
+                f"{len(skipped)} entries skipped (>{SKIP_TOLERANCE} tolerance): "
+                f"{'; '.join(skipped[:5])}"
+            )
+            return []
         self._is_loaded = True
         self._load_error = (
             f"{len(skipped)} entries skipped: {'; '.join(skipped[:3])}"

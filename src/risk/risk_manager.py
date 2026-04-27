@@ -110,6 +110,26 @@ class RiskManager:
         """
         return (self._cumulative_pnl + self._unrealized_pnl) - self._peak_cumulative_pnl
 
+    def reset_peak_to_current(self) -> None:
+        """Ratchet the peak DOWN to current cumulative P&L.
+
+        Standard high-water-mark behavior only ratchets peak UP. After a
+        kill-switch trip, cumulative may sit deep below peak — and the
+        peak-relative drawdown stays at-or-near the kill threshold. The
+        very first realized or unrealized loss after a manual resume
+        re-trips the kill, which surprises the operator who expected the
+        manual resume to "reset" the kill-switch baseline.
+
+        This method explicitly accepts the current loss as the new
+        baseline. It does NOT clear ``_cumulative_pnl`` itself — the
+        realized P&L history is preserved. It only resets the peak so
+        the kill-switch headroom is fresh.
+
+        Intended to be called from an operator-initiated control command
+        AFTER a kill-switch trip, never automatically.
+        """
+        self._peak_cumulative_pnl = self._cumulative_pnl
+
     def update_unrealized(self, pnl_fraction: float) -> None:
         """Set current unrealized P&L as account-weighted fraction.
 

@@ -2368,6 +2368,19 @@ class LiveTradingLoop:
                 equity=equity,
                 reason="orphan_flatten",
             )
+            # Orphan flatten can take equity past the FTMO floor (the close
+            # books realized loss). Without an immediate FTMO recheck the
+            # bot may attempt a fresh Kelly entry on the very next tick
+            # before the periodic _enforce_ftmo_gates job notices the new
+            # equity. Force the gate now so a breach pauses entries
+            # synchronously with the orphan close.
+            try:
+                self._enforce_ftmo_gates()
+            except Exception:
+                logger.exception(
+                    "auto_flatten_orphan: _enforce_ftmo_gates raised — "
+                    "next tick's periodic check will retry"
+                )
         return True
 
     def _wait_for_fill(self, order: Order) -> Order:
@@ -2736,46 +2749,43 @@ class LiveTradingLoop:
                 return
             bar_interval = int(self._config["live"].get("bar_interval_minutes", 15))
             stall_threshold_s = bar_interval * 60 * 2
+
+            # Three time windows gate the alert. We fire ONLY when ALL three
+            # exceed the threshold:
+            #   - alive_s: how long the loop has been running (wall clock)
+            #   - since_open_s: minutes since today's NYSE open
+            #   - elapsed_s (when last_bar exists): time since last bar
+            #
+            # Without alive_s the watchdog screams on every fresh boot.
+            # Without since_open_s it screams every morning because last_bar
+            # is from yesterday's close (a 17-hour gap by 09:30 today).
+            # Without elapsed_s the steady-state stall detection breaks.
+            open_h, open_m = map(int, self._market_open.split(":"))
+            open_minutes = open_h * 60 + open_m
+            cur_minutes = now.hour * 60 + now.minute
+            since_open_s = (cur_minutes - open_minutes) * 60
+            if self._loop_started_ts is not None:
+                alive_s = (now - self._loop_started_ts).total_seconds()
+            else:
+                alive_s = since_open_s  # legacy: no start stamp
+
             last = self._last_bar_received_ts
-            if last is None:
-                # No bars received yet. Two ways to fire here:
-                #   (a) Bot has been alive long enough to expect a bar but
-                #       none arrived — real stall.
-                #   (b) Bot just booted mid-session — bars haven't arrived
-                #       yet because we haven't been alive long enough.
-                # Compare wall-clock alive time AND time since market open;
-                # only alert when BOTH exceed the threshold. Without the
-                # alive-time gate, a fresh restart at 14:30 ET always pages
-                # "no bars in 5 hours" within the first watchdog tick.
-                open_h, open_m = map(int, self._market_open.split(":"))
-                open_minutes = open_h * 60 + open_m
-                cur_minutes = now.hour * 60 + now.minute
-                since_open_s = (cur_minutes - open_minutes) * 60
-                if self._loop_started_ts is not None:
-                    alive_s = (now - self._loop_started_ts).total_seconds()
-                else:
-                    alive_s = since_open_s  # legacy: no start stamp
-                if (
-                    since_open_s > stall_threshold_s
-                    and alive_s > stall_threshold_s
-                ):
-                    if not self._stream_stall_alerted:
-                        self._stream_stall_alerted = True
-                        msg = (
-                            f"Stream stall: no bars received in "
-                            f"{int(alive_s / 60)} min (alive). Bot is "
-                            f"effectively offline; investigate websocket."
-                        )
-                        logger.error(msg)
-                        self._notifier.send_error(msg, context="stream_stall")
-                return
-            elapsed_s = (now - last).total_seconds()
-            if elapsed_s > stall_threshold_s and not self._stream_stall_alerted:
+            elapsed_s = (now - last).total_seconds() if last is not None else float("inf")
+
+            if (
+                alive_s > stall_threshold_s
+                and since_open_s > stall_threshold_s
+                and elapsed_s > stall_threshold_s
+                and not self._stream_stall_alerted
+            ):
                 self._stream_stall_alerted = True
+                if last is None:
+                    detail = f"no bars received since boot ({int(alive_s / 60)} min)"
+                else:
+                    detail = f"last bar {int(elapsed_s / 60)} min ago"
                 msg = (
-                    f"Stream stall: last bar received {int(elapsed_s)}s ago "
-                    f"(threshold {stall_threshold_s}s). Websocket may be dead; "
-                    f"bot is making no decisions. Investigate."
+                    f"Stream stall: {detail}. Bot is effectively offline; "
+                    f"investigate websocket."
                 )
                 logger.error(msg)
                 self._notifier.send_error(msg, context="stream_stall")
