@@ -272,10 +272,11 @@ def test_submit_order_raises_on_no_money(mock_mt5, monkeypatch):
 
 def test_quantize_size_lot_floor(mock_mt5, monkeypatch):
     a = _make_adapter(mock_mt5, monkeypatch)
-    # 5% x $100k @ 5500 = $5000 notional / (5500 x 1.0 contract_size) = 0.909 lots
-    # Floor to volume_step 0.01 -> 0.90
+    # 5% x $100k @ 5500 = $5000 notional / (5500 x 1.0 contract_size) = 0.909 lots.
+    # Round-to-nearest 0.01 step -> 0.91 (was 0.90 with floor; round is closer
+    # to backtest's continuous-lot semantics).
     lots = a.quantize_size(size_frac=0.05, equity=100_000.0, price=5500.0)
-    assert lots == pytest.approx(0.90)
+    assert lots == pytest.approx(0.91)
 
 
 def test_quantize_size_below_min_returns_zero(mock_mt5, monkeypatch):
@@ -623,11 +624,11 @@ def test_quantize_size_forex_uses_calc_profit(mock_mt5, monkeypatch):
     a = MT5Adapter(_config())
 
     # 5% size on $100K → target $50 PnL per 1% move. raw_lots = 50/1356 ≈ 0.0369.
-    # Floor to 0.01 → 0.03.
+    # Round-to-nearest 0.01 → 0.04 (was 0.03 with floor; round closer to target).
     lots = a.quantize_size(
         size_frac=0.05, equity=100_000.0, price=215.66, symbol="GBPJPY.sim",
     )
-    assert lots == pytest.approx(0.03)
+    assert lots == pytest.approx(0.04)
 
 
 def test_quantize_size_falls_back_when_calc_profit_returns_none(mock_mt5, monkeypatch):
@@ -646,9 +647,9 @@ def test_quantize_size_falls_back_when_calc_profit_returns_none(mock_mt5, monkey
     from src.broker.mt5_adapter import MT5Adapter
     a = MT5Adapter(_config())
 
-    # Legacy: 5% × 100K / (5500 × 1) = 0.909 → floor 0.90
+    # Legacy: 5% × 100K / (5500 × 1) = 0.909 → round to nearest 0.01 step → 0.91
     lots = a.quantize_size(size_frac=0.05, equity=100_000.0, price=5500.0)
-    assert lots == pytest.approx(0.90)
+    assert lots == pytest.approx(0.91)
 
 
 def test_quantize_size_floor_handles_fp_boundary(mock_mt5, monkeypatch):

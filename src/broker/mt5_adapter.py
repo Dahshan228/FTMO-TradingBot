@@ -602,10 +602,15 @@ class MT5Adapter(BrokerAdapter):
             notional = size_frac * equity
             raw_lots = notional / (price * si.trade_contract_size)
 
-        # Tolerance on the floor so 0.3 / 0.01 = 29.999... rounds up to 30
+        # Round-to-nearest-step. The previous behavior (floor) chronically
+        # under-sized when raw_lots fell mid-step — e.g. GBPJPY 0.0369 lots
+        # floored to 0.03 (19% under target). Round-to-nearest matches the
+        # backtest's continuous-lot semantics and overshoots by at most
+        # 0.5 step in either direction. The volume_min gate still catches
+        # genuinely-too-small targets (raw_lots < 0.5 step rounds to 0).
         step = float(si.volume_step)
-        lots = math.floor(raw_lots / step + 1e-9) * step
-        lots = round(lots, 8)
+        lots = round(raw_lots / step) * step
+        lots = round(lots, 8)  # FP cleanup
         return lots if lots >= float(si.volume_min) else 0.0
 
     def min_order_qty(self, symbol: str | None = None) -> float:
