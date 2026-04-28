@@ -57,6 +57,144 @@ def equity_curve(db: Database, starting_equity: float) -> pd.DataFrame:
     return df[["exit_time", "pnl", "equity"]]
 
 
+def ftmo_drawdown_state(db: Database, initial_balance: float = 100_000.0) -> dict:
+    """Track equity drawdown vs FTMO bands and 30-day stagnation timer.
+
+    Clause 12.2.3(b) of FTMO US T&C terminates the account if equity stays
+    between -8% and -10% (inclusive) for >30 calendar days. This function
+    looks at the ``daily_snapshots`` table, computes:
+      - current DD vs initial_balance
+      - consecutive days the equity has been at or below -8%
+
+    Returns ``{drawdown_pct, days_in_danger, status, latest_equity}`` where
+    status is:
+      - 'green'    DD < 5%
+      - 'yellow'   5% <= DD < 8%
+      - 'orange'   DD >= 8% and timer < 20 days (still recoverable)
+      - 'red'      DD >= 8% and timer >= 20 days (FTMO termination near)
+      - 'unknown'  no snapshot data yet
+
+    Auto-flattening at -8% would LOCK realized losses and halt trading,
+    which accelerates the stagnation timer rather than preventing it.
+    The right play is to alert the operator and let the bots keep grinding
+    toward recovery — that's why this is a tracker, not a circuit breaker.
+    """
+    try:
+        rows = db.conn.execute(
+            "SELECT snapshot_date, equity FROM daily_snapshots "
+            "ORDER BY snapshot_date DESC"
+        ).fetchall()
+    except Exception:
+        rows = []
+    if not rows:
+        return {"drawdown_pct": None, "days_in_danger": 0,
+                "status": "unknown", "latest_equity": None}
+
+    latest_equity = float(rows[0][1])
+    drawdown_pct = max(0.0, (initial_balance - latest_equity) / initial_balance)
+
+    # Count consecutive days from most-recent backward where equity has been
+    # in the danger band (DD >= 8%).  Stops counting at the first day equity
+    # recovered above the -8% threshold.
+    danger_threshold = initial_balance * 0.92
+    days_in_danger = 0
+    for _date, equity in rows:
+        if float(equity) <= danger_threshold:
+            days_in_danger += 1
+        else:
+            break
+
+    if drawdown_pct < 0.05:
+        status = "green"
+    elif drawdown_pct < 0.08:
+        status = "yellow"
+    elif days_in_danger < 20:
+        status = "orange"
+    else:
+        status = "red"
+
+    return {"drawdown_pct": drawdown_pct, "days_in_danger": days_in_danger,
+            "status": status, "latest_equity": latest_equity}
+
+
+def last_trade_activity(db: Database) -> dict:
+    """Days since the most recent position-open across all bots.
+
+    FTMO clause 12.2.3(a) terminates an account if no simulated trade is opened
+    for 30 consecutive calendar days. This function finds the latest entry
+    timestamp from two sources and returns the gap so the dashboard can warn
+    before the rule trips:
+
+    1. ``closed_trades.open_time`` — already-closed trades pulled by the daily
+       snapshot job from MT5 history
+    2. ``state`` table position blobs (``mt5_btc:btc_position``,
+       ``mt5_forex:position:*``) — currently held positions that haven't
+       closed yet
+
+    Returns ``{last_open: datetime|None, days_ago: int|None,
+               source: str, status: 'green'|'yellow'|'red'|'unknown'}``.
+    Status bands: green <15d, yellow 15-25d, red 25+d (countdown to FTMO 30d).
+    """
+    candidates: list[tuple[datetime, str]] = []
+
+    # Source 1: closed-trade history
+    try:
+        row = db.conn.execute(
+            "SELECT MAX(open_time) FROM closed_trades"
+        ).fetchone()
+        if row and row[0]:
+            ts = pd.Timestamp(row[0]).to_pydatetime()
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            candidates.append((ts, "closed_trades"))
+    except Exception:
+        pass
+
+    # Source 2: currently-open positions (live, may pre-date last closed trade)
+    try:
+        rows = db.conn.execute(
+            "SELECT key, value FROM state WHERE "
+            "key LIKE 'mt5_btc:%position%' OR key LIKE 'mt5_forex:position:%'"
+        ).fetchall()
+        for _key, blob in rows:
+            try:
+                data = json.loads(blob)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            entry_iso = data.get("entry_time")
+            if not entry_iso:
+                continue
+            try:
+                ts = pd.Timestamp(entry_iso).to_pydatetime()
+            except Exception:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            candidates.append((ts, "open_position"))
+    except Exception:
+        pass
+
+    if not candidates:
+        return {"last_open": None, "days_ago": None,
+                "source": "none", "status": "unknown"}
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    last_open, source = candidates[0]
+    days_ago = max(0, (datetime.now(timezone.utc) - last_open).days)
+
+    if days_ago < 15:
+        status = "green"
+    elif days_ago < 25:
+        status = "yellow"
+    else:
+        status = "red"
+
+    return {"last_open": last_open, "days_ago": days_ago,
+            "source": source, "status": status}
+
+
 def daily_equity_curve(db: Database, n_days: int = 90) -> pd.DataFrame:
     """Equity curve from ``daily_snapshots`` — one point per day per provider.
 

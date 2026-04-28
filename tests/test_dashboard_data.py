@@ -2,8 +2,9 @@ from __future__ import annotations
 
 """Tests for src/broker/dashboard_data.py — pure data-loading layer for the dashboard."""
 
+import json
 import tempfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -14,6 +15,8 @@ from src.broker.dashboard_data import (
     daily_equity_curve,
     env_check,
     equity_curve,
+    ftmo_drawdown_state,
+    last_trade_activity,
     load_btc_state,
     loop_status,
     open_position_summary,
@@ -1051,3 +1054,186 @@ class TestPerformanceBySymbol:
         assert df.iloc[1]["total_pnl"] == 40.0
         assert df.iloc[1]["n_trades"] == 2
         assert df.iloc[1]["win_rate"] == 0.5
+
+
+class TestLastTradeActivity:
+    def test_empty_db_returns_unknown(self):
+        db = _make_db()
+        out = last_trade_activity(db)
+        assert out["status"] == "unknown"
+        assert out["days_ago"] is None
+
+    def test_uses_closed_trade_when_no_open_position(self):
+        db = _make_db()
+        _insert_closed_trade(db, 1, "BTCUSD.sim", "long", 50.0, close_offset_days=-5)
+        out = last_trade_activity(db)
+        assert out["source"] == "closed_trades"
+        assert out["days_ago"] is not None
+
+    def test_uses_open_position_when_more_recent(self):
+        """An open position with recent entry_time beats older closed trades."""
+        db = _make_db()
+        # Closed trade with open_time long ago
+        old_open = datetime.now(timezone.utc) - timedelta(days=20)
+        db.conn.execute(
+            "INSERT INTO closed_trades (position_id, symbol, side, open_time, "
+            "close_time, open_price, close_price, volume, profit, commission, "
+            "swap, net_pnl, captured_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (999, "X", "long", old_open.isoformat(),
+             (old_open + timedelta(hours=1)).isoformat(),
+             100.0, 101.0, 0.1, 1.0, 0.0, 0.0, 1.0, datetime.now().isoformat()),
+        )
+        # Currently-open BTC position with recent entry_time (3 days ago)
+        recent_entry = datetime.now(timezone.utc) - timedelta(days=3)
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_btc:btc_position",
+             json.dumps({"entry_price": 100, "entry_time": recent_entry.isoformat(),
+                         "lots": 0.1})),
+        )
+        db.conn.commit()
+        out = last_trade_activity(db)
+        # Should pick the more recent open position over the old closed trade
+        assert out["source"] == "open_position"
+        assert out["days_ago"] == 3
+        assert out["status"] == "green"
+
+    def test_status_band_green(self):
+        db = _make_db()
+        recent = datetime.now(timezone.utc) - timedelta(days=5)
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_forex:position:GBPJPY.sim",
+             json.dumps({"entry_time": recent.isoformat(), "lots": 0.03})),
+        )
+        db.conn.commit()
+        assert last_trade_activity(db)["status"] == "green"
+
+    def test_status_band_yellow(self):
+        db = _make_db()
+        ts = datetime.now(timezone.utc) - timedelta(days=20)
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_btc:btc_position",
+             json.dumps({"entry_time": ts.isoformat(), "lots": 0.1})),
+        )
+        db.conn.commit()
+        out = last_trade_activity(db)
+        assert out["status"] == "yellow"
+        assert out["days_ago"] == 20
+
+    def test_status_band_red(self):
+        db = _make_db()
+        ts = datetime.now(timezone.utc) - timedelta(days=27)
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_btc:btc_position",
+             json.dumps({"entry_time": ts.isoformat(), "lots": 0.1})),
+        )
+        db.conn.commit()
+        out = last_trade_activity(db)
+        assert out["status"] == "red"
+
+    def test_skips_malformed_state_blob(self):
+        """A bad position blob must not crash the tracker."""
+        db = _make_db()
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_btc:btc_position", "{not json"),
+        )
+        db.conn.commit()
+        out = last_trade_activity(db)
+        assert out["status"] == "unknown"
+
+    def test_picks_most_recent_across_multiple_open_positions(self):
+        db = _make_db()
+        old = (datetime.now(timezone.utc) - timedelta(days=18)).isoformat()
+        new = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_forex:position:GBPJPY.sim",
+             json.dumps({"entry_time": old, "lots": 0.03})),
+        )
+        db.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?)",
+            ("mt5_forex:position:USDJPY.sim",
+             json.dumps({"entry_time": new, "lots": 0.05})),
+        )
+        db.conn.commit()
+        out = last_trade_activity(db)
+        assert out["days_ago"] == 4
+        assert out["status"] == "green"
+
+
+class TestFtmoDrawdownState:
+    def test_no_snapshots_returns_unknown(self):
+        db = _make_db()
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "unknown"
+        assert out["drawdown_pct"] is None
+        assert out["days_in_danger"] == 0
+
+    def test_green_band_above_5pct_buffer(self):
+        db = _make_db()
+        _insert_snapshot(db, date.today(), 100000.0, 99500.0)  # -0.5%
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "green"
+        assert out["drawdown_pct"] == pytest.approx(0.005)
+        assert out["days_in_danger"] == 0
+
+    def test_yellow_band_5_to_8pct(self):
+        db = _make_db()
+        _insert_snapshot(db, date.today(), 100000.0, 93000.0)  # -7%
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "yellow"
+        assert out["days_in_danger"] == 0
+
+    def test_orange_band_8pct_short_timer(self):
+        db = _make_db()
+        _insert_snapshot(db, date.today(), 100000.0, 91500.0)  # -8.5%
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "orange"
+        assert out["days_in_danger"] == 1
+
+    def test_red_band_8pct_long_timer(self):
+        db = _make_db()
+        # 25 consecutive days at -9%
+        for i in range(25):
+            d = date.today() - timedelta(days=24 - i)
+            _insert_snapshot(db, d, 100000.0, 91000.0)
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "red"
+        assert out["days_in_danger"] == 25
+
+    def test_timer_resets_on_recovery_above_8pct(self):
+        """One-day recovery breaks the streak — timer counts only consecutive."""
+        db = _make_db()
+        # Old: 5 days at -9%
+        for i in range(5):
+            d = date.today() - timedelta(days=10 + (4 - i))
+            _insert_snapshot(db, d, 100000.0, 91000.0)
+        # Recovery day at -7% (exits danger)
+        _insert_snapshot(db, date.today() - timedelta(days=5), 100000.0, 93000.0)
+        # Then 4 days back at -9% — these are the only "consecutive" ones
+        for i in range(4):
+            d = date.today() - timedelta(days=4 - i)
+            _insert_snapshot(db, d, 100000.0, 91000.0)
+        out = ftmo_drawdown_state(db)
+        assert out["status"] == "orange"
+        # Counter only sees the most-recent run of 4 below threshold
+        assert out["days_in_danger"] == 4
+
+    def test_uses_custom_initial_balance(self):
+        db = _make_db()
+        _insert_snapshot(db, date.today(), 50000.0, 47000.0)  # -6% on $50K
+        out = ftmo_drawdown_state(db, initial_balance=50_000.0)
+        assert out["drawdown_pct"] == pytest.approx(0.06)
+        assert out["status"] == "yellow"
+
+    def test_drawdown_clamped_at_zero_when_above_initial(self):
+        """An equity ABOVE initial means zero DD, not negative."""
+        db = _make_db()
+        _insert_snapshot(db, date.today(), 100000.0, 105000.0)
+        out = ftmo_drawdown_state(db)
+        assert out["drawdown_pct"] == 0.0
+        assert out["status"] == "green"

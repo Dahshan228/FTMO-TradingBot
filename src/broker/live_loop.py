@@ -3240,9 +3240,15 @@ class LiveTradingLoop:
         never reconstruct an equity curve or compare live to backtest. Failure
         is logged but does not raise — the snapshot is best-effort and never
         gates trading.
+
+        Also fires the FTMO 8-10% stagnation alert: if today's snapshot
+        crosses into the danger band (DD >= 8%), Discord gets one warning
+        per day so the operator can decide whether to keep grinding or
+        intervene before the 30-day termination timer runs out.
         """
         try:
             from scripts.daily_snapshot import run as run_snapshot
+            from src.broker.dashboard_data import ftmo_drawdown_state
             import MetaTrader5 as mt5
         except ImportError as e:
             logger.warning("Daily snapshot skipped — import failed: %s", e)
@@ -3256,8 +3262,47 @@ class LiveTradingLoop:
                 )
             else:
                 logger.warning("Daily snapshot run returned no state: %s", result)
+                return
+
+            initial_balance = float(
+                self._config.get("broker", {}).get("mt5", {})
+                .get("ftmo", {}).get("challenge_initial_balance", 100_000.0)
+            )
+            dd_state = ftmo_drawdown_state(self._db, initial_balance=initial_balance)
+            self._maybe_alert_ftmo_stagnation(dd_state)
         except Exception:
             logger.exception("Daily snapshot failed")
+
+    def _maybe_alert_ftmo_stagnation(self, dd_state: dict) -> None:
+        """Send a Discord alert if drawdown is in the 8-10% danger band.
+
+        Fires once per snapshot run. Escalates as ``days_in_danger`` grows.
+        Below 8% drawdown is silent (status='green' or 'yellow').
+        """
+        status = dd_state.get("status")
+        if status not in ("orange", "red"):
+            return
+        dd_pct = dd_state.get("drawdown_pct") or 0.0
+        days = dd_state.get("days_in_danger") or 0
+        days_left = max(0, 30 - days)
+        if status == "red":
+            msg = (
+                f"FTMO STAGNATION RISK: equity {dd_pct*100:.2f}% below initial, "
+                f"day {days} of 30-day window. Account will be terminated in "
+                f"{days_left} days if equity stays at-or-below -8%. "
+                "Manual review required."
+            )
+        else:
+            msg = (
+                f"FTMO drawdown crossed -8% threshold: {dd_pct*100:.2f}% below "
+                f"initial, day {days} of 30-day window ({days_left}d remaining). "
+                "Bot continuing normal trading; recovery requires equity above "
+                "-8% before day 30."
+            )
+        try:
+            self._notifier.send_error(msg, context="ftmo_stagnation")
+        except Exception:
+            logger.exception("FTMO stagnation alert failed to send")
 
     def _on_order_event(self, ev: OrderEvent) -> None:
         """React to async order updates from broker — alert on rejections/cancels."""

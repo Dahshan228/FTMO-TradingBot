@@ -38,6 +38,8 @@ from src.broker.dashboard_data import (
     env_check,
     equity_curve,
     format_countdown,
+    ftmo_drawdown_state,
+    last_trade_activity,
     load_btc_state,
     load_ftmo_progress,
     loop_status,
@@ -674,7 +676,7 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
         st.session_state.confirm_action = None
 
     confirming = st.session_state.confirm_action
-    if confirming not in ("kill_switch", "shutdown"):
+    if confirming not in ("kill_switch", "shutdown", "request_evaluation"):
         return
 
     with st.container(border=True):
@@ -693,25 +695,48 @@ def _render_confirmation_flow(bus: ControlBus) -> None:
             # be claimed by whichever bot polled first, leaving the others
             # trading.
             targets = ("equity", "btc", "forex")
-            ids = [
-                bus.submit(confirming, created_by="dashboard", target=t)
-                for t in targets
-            ]
-            st.success(
-                f"Submitted {confirming} to {len(targets)} bots "
-                f"(#{', #'.join(str(i) for i in ids)})"
-            )
+            if confirming == "request_evaluation":
+                # FTMO phase evaluation requires every position closed and
+                # all pending orders cleared (Clause 5.8.6). We achieve that
+                # by broadcasting close_position followed by pause, which
+                # uses existing per-bot handlers — no new command type to
+                # implement on three runners.
+                close_ids = [
+                    bus.submit("close_position", created_by="dashboard",
+                               target=t) for t in targets
+                ]
+                pause_ids = [
+                    bus.submit("pause", created_by="dashboard", target=t)
+                    for t in targets
+                ]
+                st.success(
+                    f"Evaluation requested: {len(close_ids)} close + "
+                    f"{len(pause_ids)} pause commands submitted. "
+                    "Once all positions are flat, request the FTMO phase "
+                    "evaluation in your client area."
+                )
+            else:
+                ids = [
+                    bus.submit(confirming, created_by="dashboard", target=t)
+                    for t in targets
+                ]
+                st.success(
+                    f"Submitted {confirming} to {len(targets)} bots "
+                    f"(#{', #'.join(str(i) for i in ids)})"
+                )
             # Clear BOTH the action flag AND the text-input session-state so
-            # the next click of KILL SWITCH/Shutdown can't re-fire instantly
-            # off the cached "YES" value. Without this, Streamlit's widget
-            # cache replays "YES" on the next render of confirm_input_*,
-            # bypassing the operator's typed confirmation entirely.
+            # the next click can't re-fire instantly off the cached "YES"
+            # value. Without this, Streamlit's widget cache replays "YES" on
+            # the next render of confirm_input_*, bypassing the operator's
+            # typed confirmation entirely.
             st.session_state.confirm_action = None
-            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown"):
+            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown",
+                       "confirm_input_request_evaluation"):
                 st.session_state.pop(_k, None)
         elif cancelled:
             st.session_state.confirm_action = None
-            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown"):
+            for _k in ("confirm_input_kill_switch", "confirm_input_shutdown",
+                       "confirm_input_request_evaluation"):
                 st.session_state.pop(_k, None)
 
 
@@ -829,16 +854,25 @@ def _render_trading_card(bus: ControlBus, *, has_position: bool) -> None:
 
 
 def _render_danger_card() -> None:
-    """Kill switch + shutdown — both gated through the confirmation flow."""
+    """Kill switch + shutdown + request-evaluation — all gated by YES confirm.
+
+    Request Evaluation is grouped here because it's a broadcast action that
+    flattens every position and pauses entries. It belongs alongside Kill
+    Switch in the safety-prompt flow even though it's used at the *end* of
+    a successful challenge phase, not during a problem.
+    """
     st.markdown("<p class='styled-subheader'>Danger Zone</p>",
                 unsafe_allow_html=True)
-    st.caption("Both require typing **YES** to confirm.")
+    st.caption("All require typing **YES** to confirm.")
     if st.button("KILL SWITCH", type="primary",
                  use_container_width=True, key="danger_kill"):
         st.session_state.confirm_action = "kill_switch"; st.rerun()
     if st.button("Shutdown Loop", use_container_width=True,
                  key="danger_shutdown"):
         st.session_state.confirm_action = "shutdown"; st.rerun()
+    if st.button("Request FTMO Evaluation",
+                 use_container_width=True, key="danger_request_eval"):
+        st.session_state.confirm_action = "request_evaluation"; st.rerun()
 
 
 def _render_basic_actions(
@@ -1050,6 +1084,9 @@ def _render_performance_section(db: Database) -> None:
     daily_snapshot job, which pulls MT5 history). The legacy ``trades`` table
     isn't written by production paths, so this is the real perf view.
     """
+    _render_inactivity_pill(db)
+    _render_ftmo_drawdown_pill(db)
+
     summary = performance_summary(db)
     if summary["n_trades"] == 0:
         st.caption(
@@ -1065,6 +1102,93 @@ def _render_performance_section(db: Database) -> None:
     k5.metric(
         "Best / Worst",
         f"${summary['best']:+,.0f} / ${summary['worst']:+,.0f}",
+    )
+
+
+def _render_ftmo_drawdown_pill(db: Database) -> None:
+    """FTMO 8-10% stagnation tracker.
+
+    Clause 12.2.3(b) of FTMO US T&C terminates the account if equity stays
+    in the -8% to -10% band for 30 days. We display:
+      - current DD vs initial $100K
+      - days in the danger band so far
+      - colored band so the operator sees the runway
+
+    No auto-flatten on entry to the band: locking realized losses + pausing
+    new entries is exactly how stagnation termination is triggered.
+    """
+    state = ftmo_drawdown_state(db)
+    status = state["status"]
+    if status == "unknown" or state["drawdown_pct"] is None:
+        st.caption(
+            "FTMO drawdown tracker: no snapshot data yet. Activates after "
+            "the daily_snapshot job has at least one row."
+        )
+        return
+
+    dd = state["drawdown_pct"] * 100
+    days = state["days_in_danger"]
+    days_left = max(0, 30 - days)
+    color_map = {
+        "green": "#34D399",
+        "yellow": "#FBBF24",
+        "orange": "#FB923C",
+        "red": "#F87171",
+    }
+    color = color_map.get(status, "#9CA3AF")
+
+    if status in ("green", "yellow"):
+        body = f"{dd:.2f}% drawdown · within safe band"
+    elif status == "orange":
+        body = (f"{dd:.2f}% drawdown · day {days} of 30-day danger window · "
+                f"{days_left}d before stagnation termination")
+    else:  # red
+        body = (f"{dd:.2f}% drawdown · day {days} of 30-day window · "
+                f"FTMO TERMINATION IMMINENT — manual review required")
+
+    st.markdown(
+        f"<div style='border-left: 4px solid {color}; padding: 8px 12px; "
+        f"margin-bottom: 12px; background: rgba(255,255,255,0.03); "
+        f"border-radius: 4px;'>"
+        f"<b>FTMO drawdown band:</b> {body}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_inactivity_pill(db: Database) -> None:
+    """FTMO 30-day inactivity countdown.
+
+    Clause 12.2.3(a) of FTMO US T&C: account is terminated if no simulated
+    trade is opened for 30 consecutive days. Slow trend strategies routinely
+    sit on a single position for >30 days, so we surface a countdown — green
+    until 15d, yellow 15-25d, red 25+ — as a manual escalation prompt.
+    """
+    info = last_trade_activity(db)
+    days = info["days_ago"]
+    status = info["status"]
+
+    if status == "unknown" or days is None:
+        st.caption(
+            "Inactivity tracker: no entry data yet. "
+            "Will activate after the first MT5 entry or first daily snapshot run."
+        )
+        return
+
+    days_left = max(0, 30 - days)
+    color_map = {"green": "#34D399", "yellow": "#FBBF24", "red": "#F87171"}
+    color = color_map.get(status, "#9CA3AF")
+    label = "FTMO inactivity"
+    body = f"{days}d since last entry · {days_left}d until 30-day rule"
+    if status == "red":
+        body += " · OPEN A TRADE OR ACCOUNT WILL TERMINATE"
+    st.markdown(
+        f"<div style='border-left: 4px solid {color}; padding: 8px 12px; "
+        f"margin-bottom: 12px; background: rgba(255,255,255,0.03); "
+        f"border-radius: 4px;'>"
+        f"<b>{label}:</b> {body}"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
     eq = daily_equity_curve(db, n_days=90)
