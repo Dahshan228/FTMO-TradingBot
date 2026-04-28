@@ -1426,6 +1426,24 @@ class LiveTradingLoop:
         self._fetch_failure_count = 0
         self._fetch_last_failure_tick = None
         self._fetch_last_error = None
+
+        # Alias the MT5 primary symbol back to "SPY" so the feature engine
+        # can find it. compute_features hardcodes the key "SPY" in REQUIRED
+        # but when provider=mt5 the fetcher's tickers list has the MT5
+        # symbol (e.g. "US500.sim") in slot 0 — the dict it returns is
+        # keyed by that, not "SPY". Without this rename every signal
+        # computation raises MissingTickerError and the bot trades zero
+        # times in MT5 mode. The data itself is the right primary series
+        # (S&P 500 index prices fetched from MT5 D1 bars); only the key
+        # needs to match what the feature engine expects.
+        provider = self._config.get("broker", {}).get("provider", "alpaca")
+        if provider == "mt5":
+            mt5_symbol = (
+                self._config.get("broker", {}).get("mt5", {}).get("symbol")
+            )
+            if mt5_symbol and mt5_symbol in result and "SPY" not in result:
+                result["SPY"] = result.pop(mt5_symbol)
+
         self._check_stale_tickers()
         self._update_vix_cache(result)
         return result

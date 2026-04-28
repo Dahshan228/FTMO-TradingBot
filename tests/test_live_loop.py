@@ -1360,6 +1360,114 @@ class TestFetchCircuitBreaker:
         assert loop._paused is True
 
 
+class TestFetchMultiMT5Alias:
+    """When provider=mt5, the fetcher's primary slot is the MT5 symbol
+    (e.g. ``US500.sim``), but ``compute_features`` requires the key
+    ``SPY``. ``_fetch_multi`` must rename the MT5 key to ``SPY`` after
+    a successful fetch — without this the equity bot can never compute
+    a signal in MT5 mode.
+    """
+
+    def _make_loop(self, config, fetcher):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            multi_ticker_fetcher=fetcher,
+        )
+
+    @staticmethod
+    def _bars(label):
+        return pd.DataFrame({
+            "timestamp": pd.bdate_range("2024-01-02", periods=5),
+            "open": [100.0] * 5, "high": [101.0] * 5,
+            "low": [99.0] * 5, "close": [100.5] * 5,
+            "volume": [1_000_000] * 5,
+            "_label": [label] * 5,
+        })
+
+    def test_mt5_provider_renames_us500_to_spy(self):
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+
+        class MT5Fetcher:
+            def fetch(self_inner):
+                return {
+                    "US500.sim": TestFetchMultiMT5Alias._bars("primary"),
+                    "^VIX": TestFetchMultiMT5Alias._bars("vix"),
+                }
+
+        loop = self._make_loop(config, MT5Fetcher())
+        result = loop._fetch_multi()
+
+        assert "SPY" in result, "primary should be aliased to SPY"
+        assert "US500.sim" not in result, "original MT5 key should be removed"
+        assert result["SPY"]["_label"].iloc[0] == "primary"
+        assert "^VIX" in result, "non-primary tickers untouched"
+
+    def test_alpaca_provider_passes_through_unchanged(self):
+        config = _make_config()
+        config["broker"]["provider"] = "alpaca"
+
+        class AlpacaFetcher:
+            def fetch(self_inner):
+                return {
+                    "SPY": TestFetchMultiMT5Alias._bars("spy"),
+                    "^VIX": TestFetchMultiMT5Alias._bars("vix"),
+                }
+
+        loop = self._make_loop(config, AlpacaFetcher())
+        result = loop._fetch_multi()
+
+        assert "SPY" in result
+        assert result["SPY"]["_label"].iloc[0] == "spy"
+
+    def test_mt5_does_not_clobber_existing_spy(self):
+        """If somehow both keys are present, do not overwrite SPY with the MT5 series."""
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+
+        class WeirdFetcher:
+            def fetch(self_inner):
+                return {
+                    "SPY": TestFetchMultiMT5Alias._bars("real_spy"),
+                    "US500.sim": TestFetchMultiMT5Alias._bars("us500"),
+                    "^VIX": TestFetchMultiMT5Alias._bars("vix"),
+                }
+
+        loop = self._make_loop(config, WeirdFetcher())
+        result = loop._fetch_multi()
+
+        # SPY survives unchanged; US500.sim stays as a separate key.
+        assert result["SPY"]["_label"].iloc[0] == "real_spy"
+        assert "US500.sim" in result
+
+    def test_mt5_with_missing_mt5_symbol_in_config(self):
+        """Defensive: if config has provider=mt5 but no mt5.symbol, do nothing."""
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        # No "mt5" sub-dict configured
+
+        class MT5Fetcher:
+            def fetch(self_inner):
+                return {"SPY": TestFetchMultiMT5Alias._bars("spy"),
+                        "^VIX": TestFetchMultiMT5Alias._bars("vix")}
+
+        loop = self._make_loop(config, MT5Fetcher())
+        result = loop._fetch_multi()
+        # Pass-through; no rename attempted because mt5_symbol is None
+        assert "SPY" in result
+
+
 class TestPartialCloseSizing:
     """Partial close must be strictly partial — never flatten the position."""
 
