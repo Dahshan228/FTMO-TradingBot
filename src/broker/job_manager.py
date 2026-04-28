@@ -138,6 +138,18 @@ def _pid_alive(pid: int | None) -> bool:
     (``errno.ESRCH``) and ``PermissionError`` on a pid we can't signal
     — the latter still means the process exists. Works on POSIX and
     Windows (Python 3.2+ emulates signal 0 as an OpenProcess probe).
+
+    Defensive note: on Windows, ``os.kill(pid, 0)`` for a recently-killed
+    or non-existent PID can raise ``SystemError: <class 'OSError'> returned
+    a result with an exception set`` instead of a clean ``OSError``. This
+    is a CPython C-API quirk where ``OpenProcess`` fails with
+    ``ERROR_INVALID_PARAMETER`` (WinError 87) but the exception state
+    propagates as SystemError. Without catching this, ``stop_supervisor``
+    crashes mid-verification (after the kill, before the state-clear) and
+    leaves stale supervisor PIDs in the state DB — the dashboard then
+    reports STOPPED→RUNNING incorrectly. Treat any unexpected exception
+    as "not alive": that's the safe default since the alternative is
+    leaving stale records that mislead Stop All.
     """
     if not pid or pid <= 0:
         return False
@@ -147,7 +159,7 @@ def _pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, SystemError):
         return False
     return True
 

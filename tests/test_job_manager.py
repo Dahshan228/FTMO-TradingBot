@@ -94,6 +94,17 @@ class TestPidAlive:
         with patch("src.broker.job_manager.os.kill", side_effect=ProcessLookupError):
             assert _pid_alive(12345) is False
 
+    def test_returns_false_when_os_kill_raises_systemerror(self):
+        """On Windows, os.kill(dead_pid, 0) can raise SystemError instead of
+        OSError due to a CPython C-API quirk (WinError 87 propagated as a
+        SystemError 'returned a result with an exception set'). Without
+        catching this, supervisor_status crashes mid-stop and leaves the
+        state DB with stale supervisor PIDs — Stop All then appears buggy.
+        """
+        with patch("src.broker.job_manager.os.kill",
+                   side_effect=SystemError("returned a result with an exception set")):
+            assert _pid_alive(12345) is False
+
 
 # ---------------------------------------------------------------------------
 # 2. JobManager supervisor lifecycle
