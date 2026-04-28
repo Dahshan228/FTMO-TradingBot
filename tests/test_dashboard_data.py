@@ -10,11 +10,15 @@ import pytest
 
 from src.broker.dashboard_data import (
     account_info,
+    closed_trades_recent,
+    daily_equity_curve,
     env_check,
     equity_curve,
     load_btc_state,
     loop_status,
     open_position_summary,
+    performance_by_symbol,
+    performance_summary,
     recent_commands,
     recent_orders,
     recent_trades,
@@ -903,3 +907,147 @@ class TestLoadEquityChart:
         scores = out["signal_score"].tolist()
         non_nan = [s for s in scores if pd.notna(s)]
         assert len(non_nan) == 2
+
+
+def _insert_snapshot(db: Database, snap_date: date, balance: float, equity: float,
+                     open_pnl: float = 0.0, positions: int = 0,
+                     provider: str = "mt5") -> None:
+    db.conn.execute(
+        """
+        INSERT INTO daily_snapshots
+            (snapshot_date, provider, balance, equity, margin_used, margin_free,
+             margin_level, open_pnl, open_positions, captured_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (snap_date.isoformat(), provider, balance, equity, 0.0, balance,
+         None, open_pnl, positions, datetime.now().isoformat()),
+    )
+    db.conn.commit()
+
+
+def _insert_closed_trade(db: Database, position_id: int, symbol: str, side: str,
+                         net_pnl: float, close_offset_days: int = 0,
+                         profit: float | None = None,
+                         commission: float = -1.0, swap: float = 0.0) -> None:
+    open_t = datetime(2026, 4, 20, 10) + timedelta(days=close_offset_days)
+    close_t = open_t + timedelta(hours=4)
+    if profit is None:
+        profit = net_pnl - commission - swap
+    db.conn.execute(
+        """
+        INSERT INTO closed_trades (position_id, symbol, side, open_time,
+            close_time, open_price, close_price, volume, profit, commission,
+            swap, net_pnl, captured_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (position_id, symbol, side, open_t.isoformat(), close_t.isoformat(),
+         100.0, 101.0, 0.1, profit, commission, swap, net_pnl,
+         datetime.now().isoformat()),
+    )
+    db.conn.commit()
+
+
+class TestDailyEquityCurve:
+    def test_empty_db_returns_empty_df(self):
+        db = _make_db()
+        df = daily_equity_curve(db, n_days=30)
+        assert isinstance(df, pd.DataFrame)
+        assert df.empty
+
+    def test_returns_rows_in_date_order(self):
+        db = _make_db()
+        _insert_snapshot(db, date(2026, 4, 20), 100000.0, 100100.0)
+        _insert_snapshot(db, date(2026, 4, 21), 100100.0, 100050.0)
+        df = daily_equity_curve(db, n_days=30)
+        assert len(df) == 2
+        assert df.iloc[0]["equity"] == 100100.0
+        assert df.iloc[1]["equity"] == 100050.0
+
+    def test_respects_n_days_cutoff(self):
+        db = _make_db()
+        old = date.today() - timedelta(days=120)
+        recent = date.today() - timedelta(days=10)
+        _insert_snapshot(db, old, 100000.0, 99000.0)
+        _insert_snapshot(db, recent, 100000.0, 100500.0)
+        df = daily_equity_curve(db, n_days=90)
+        # Only the recent snapshot survives the cutoff
+        assert len(df) == 1
+        assert df.iloc[0]["equity"] == 100500.0
+
+
+class TestClosedTradesRecent:
+    def test_empty_db_returns_empty_df(self):
+        db = _make_db()
+        df = closed_trades_recent(db, limit=10)
+        assert isinstance(df, pd.DataFrame)
+        assert df.empty
+
+    def test_returns_most_recent_close_first(self):
+        db = _make_db()
+        _insert_closed_trade(db, 1, "BTCUSD.sim", "long", 50.0, close_offset_days=0)
+        _insert_closed_trade(db, 2, "GBPJPY.sim", "long", -20.0, close_offset_days=2)
+        df = closed_trades_recent(db, limit=10)
+        assert len(df) == 2
+        assert df.iloc[0]["position_id"] == 2  # closed later
+
+    def test_respects_limit(self):
+        db = _make_db()
+        for i in range(5):
+            _insert_closed_trade(db, i + 100, "X", "long", 1.0, close_offset_days=i)
+        df = closed_trades_recent(db, limit=3)
+        assert len(df) == 3
+
+
+class TestPerformanceSummary:
+    def test_empty_db_returns_zero_struct(self):
+        db = _make_db()
+        s = performance_summary(db)
+        assert s["n_trades"] == 0
+        assert s["win_rate"] == 0.0
+        assert s["total_pnl"] == 0.0
+
+    def test_aggregates_wins_losses(self):
+        db = _make_db()
+        _insert_closed_trade(db, 1, "BTCUSD.sim", "long", 100.0)
+        _insert_closed_trade(db, 2, "BTCUSD.sim", "long", -40.0)
+        _insert_closed_trade(db, 3, "GBPJPY.sim", "long", 60.0)
+        s = performance_summary(db)
+        assert s["n_trades"] == 3
+        assert s["wins"] == 2
+        assert s["losses"] == 1
+        assert s["win_rate"] == pytest.approx(2 / 3)
+        assert s["total_pnl"] == pytest.approx(120.0)
+        assert s["best"] == 100.0
+        assert s["worst"] == -40.0
+        assert s["expectancy"] == pytest.approx(40.0)
+
+    def test_zero_pnl_counts_as_loss(self):
+        """A break-even trade is a non-win — wins counter only credits >0."""
+        db = _make_db()
+        _insert_closed_trade(db, 1, "X", "long", 0.0)
+        s = performance_summary(db)
+        assert s["wins"] == 0
+        assert s["losses"] == 1
+
+
+class TestPerformanceBySymbol:
+    def test_empty_db_returns_empty_df(self):
+        db = _make_db()
+        df = performance_by_symbol(db)
+        assert df.empty
+        assert list(df.columns) == ["symbol", "n_trades", "win_rate", "total_pnl", "expectancy"]
+
+    def test_groups_per_symbol_sorted_by_total_pnl(self):
+        db = _make_db()
+        _insert_closed_trade(db, 1, "BTCUSD.sim", "long", 50.0)
+        _insert_closed_trade(db, 2, "BTCUSD.sim", "long", -10.0)
+        _insert_closed_trade(db, 3, "GBPJPY.sim", "long", 200.0)
+        df = performance_by_symbol(db)
+        assert len(df) == 2
+        # sorted by total_pnl desc
+        assert df.iloc[0]["symbol"] == "GBPJPY.sim"
+        assert df.iloc[0]["total_pnl"] == 200.0
+        assert df.iloc[1]["symbol"] == "BTCUSD.sim"
+        assert df.iloc[1]["total_pnl"] == 40.0
+        assert df.iloc[1]["n_trades"] == 2
+        assert df.iloc[1]["win_rate"] == 0.5

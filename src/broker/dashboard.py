@@ -33,6 +33,8 @@ from src.broker.dashboard_data import (
     account_info,
     autonomy_state,
     baseline_equity,
+    closed_trades_recent,
+    daily_equity_curve,
     env_check,
     equity_curve,
     format_countdown,
@@ -41,6 +43,8 @@ from src.broker.dashboard_data import (
     loop_status,
     market_state,
     open_position_summary,
+    performance_by_symbol,
+    performance_summary,
     recent_commands,
     recent_orders,
     recent_trades,
@@ -1039,6 +1043,62 @@ def _render_recent_trades_table(db: Database) -> None:
     st.dataframe(disp, use_container_width=True, hide_index=True)
 
 
+def _render_performance_section(db: Database) -> None:
+    """Headline KPIs + equity curve + per-symbol breakdown.
+
+    Reads from ``daily_snapshots`` and ``closed_trades`` (populated by the
+    daily_snapshot job, which pulls MT5 history). The legacy ``trades`` table
+    isn't written by production paths, so this is the real perf view.
+    """
+    summary = performance_summary(db)
+    if summary["n_trades"] == 0:
+        st.caption(
+            "No closed trades yet. The daily snapshot job runs at 17:00 ET "
+            "and pulls MT5 deal history."
+        )
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Closed trades", summary["n_trades"])
+    k2.metric("Win rate", f"{summary['win_rate']*100:.1f}%")
+    k3.metric("Total P/L", f"${summary['total_pnl']:+,.2f}")
+    k4.metric("Expectancy", f"${summary['expectancy']:+,.2f}")
+    k5.metric(
+        "Best / Worst",
+        f"${summary['best']:+,.0f} / ${summary['worst']:+,.0f}",
+    )
+
+    eq = daily_equity_curve(db, n_days=90)
+    if not eq.empty:
+        chart_df = eq.set_index("snapshot_date")[["equity", "balance"]]
+        st.markdown("**Equity curve (90 days)**")
+        st.line_chart(chart_df, height=240)
+    else:
+        st.caption("Equity curve will appear after the first daily snapshot.")
+
+    by_sym = performance_by_symbol(db)
+    with st.expander("Per-symbol breakdown", expanded=False):
+        if by_sym.empty:
+            st.caption("No closed trades yet.")
+        else:
+            disp = by_sym.copy()
+            disp["win_rate"] = disp["win_rate"].map(lambda x: f"{x*100:.1f}%")
+            disp["total_pnl"] = disp["total_pnl"].map(lambda x: f"${x:+,.2f}")
+            disp["expectancy"] = disp["expectancy"].map(lambda x: f"${x:+,.2f}")
+            st.dataframe(disp, use_container_width=True, hide_index=True)
+
+    with st.expander("Recent closed trades (MT5 history)", expanded=False):
+        ct = closed_trades_recent(db, limit=50)
+        if ct.empty:
+            st.caption("No closed trades yet.")
+        else:
+            disp = ct.copy()
+            for col in ("open_price", "close_price"):
+                disp[col] = disp[col].map(lambda x: f"{x:,.5f}")
+            for col in ("profit", "commission", "swap", "net_pnl"):
+                disp[col] = disp[col].map(lambda x: f"${x:+,.2f}")
+            st.dataframe(disp, use_container_width=True, hide_index=True)
+
+
 def _render_orders_table(db: Database) -> None:
     df = recent_orders(db, limit=25)
     if df.empty:
@@ -1776,6 +1836,11 @@ def _render_advanced_view(
     with slipcol:
         with st.container(border=True):
             _render_slippage_chart(db)
+
+    st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
+    st.markdown("<p class='styled-subheader'>Performance</p>",
+                unsafe_allow_html=True)
+    _render_performance_section(db)
 
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     st.markdown("<p class='styled-subheader'>Reference</p>",

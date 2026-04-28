@@ -415,6 +415,16 @@ class LiveTradingLoop:
             CronTrigger(hour=16, minute=15, day_of_week="mon-fri", timezone=self._tz),
             id="daily_summary",
         )
+        # Daily account + closed-trade snapshot. Fires 1h after close so MT5
+        # has flushed any stragglers. misfire_grace lets it catch up if the
+        # bot was down at the trigger time. Mon-Sun because forex/BTC trade
+        # weekends — equity-only days still record the account state.
+        scheduler.add_job(
+            self._daily_snapshot,
+            CronTrigger(hour=17, minute=0, timezone=self._tz),
+            id="daily_snapshot",
+            misfire_grace_time=3600,
+        )
         if self._calendar_updater is not None:
             scheduler.add_job(
                 self._refresh_calendar,
@@ -3222,6 +3232,32 @@ class LiveTradingLoop:
             payload["mean_exit_slippage_bps"] = slip["mean_exit_slippage_bps"]
 
         self._notifier.send_daily_summary(payload)
+
+    def _daily_snapshot(self) -> None:
+        """Persist account state + closed trades to daily_snapshots / closed_trades.
+
+        Without this, MT5's terminal history is the only ledger and we can
+        never reconstruct an equity curve or compare live to backtest. Failure
+        is logged but does not raise — the snapshot is best-effort and never
+        gates trading.
+        """
+        try:
+            from scripts.daily_snapshot import run as run_snapshot
+            import MetaTrader5 as mt5
+        except ImportError as e:
+            logger.warning("Daily snapshot skipped — import failed: %s", e)
+            return
+        try:
+            result = run_snapshot(self._db, mt5)
+            if result.get("snapshot_written"):
+                logger.info(
+                    "Daily snapshot persisted: %d new closed trades",
+                    result.get("trades_inserted", 0),
+                )
+            else:
+                logger.warning("Daily snapshot run returned no state: %s", result)
+        except Exception:
+            logger.exception("Daily snapshot failed")
 
     def _on_order_event(self, ev: OrderEvent) -> None:
         """React to async order updates from broker — alert on rejections/cancels."""

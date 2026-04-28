@@ -57,6 +57,107 @@ def equity_curve(db: Database, starting_equity: float) -> pd.DataFrame:
     return df[["exit_time", "pnl", "equity"]]
 
 
+def daily_equity_curve(db: Database, n_days: int = 90) -> pd.DataFrame:
+    """Equity curve from ``daily_snapshots`` — one point per day per provider.
+
+    This is the only ledger of account-level performance: the legacy ``trades``
+    table is unused in production (BTC/forex bots write directly to MT5, not
+    to our ``trades`` table). Daily snapshot is the source of truth for any
+    drawdown / equity-curve / win-rate analysis.
+    """
+    cutoff = (date.today() - timedelta(days=n_days)).isoformat()
+    try:
+        df = pd.read_sql_query(
+            "SELECT snapshot_date, provider, balance, equity, open_pnl, "
+            "open_positions, margin_level "
+            "FROM daily_snapshots WHERE snapshot_date >= ? "
+            "ORDER BY snapshot_date ASC",
+            db.conn,
+            params=(cutoff,),
+        )
+    except Exception:
+        return pd.DataFrame(columns=[
+            "snapshot_date", "provider", "balance", "equity",
+            "open_pnl", "open_positions", "margin_level",
+        ])
+    if not df.empty:
+        df["snapshot_date"] = pd.to_datetime(df["snapshot_date"])
+    return df
+
+
+def closed_trades_recent(db: Database, limit: int = 50) -> pd.DataFrame:
+    """Most recent closed trades from MT5 history (via daily_snapshot job)."""
+    try:
+        df = pd.read_sql_query(
+            "SELECT position_id, symbol, side, open_time, close_time, "
+            "open_price, close_price, volume, profit, commission, swap, net_pnl "
+            "FROM closed_trades ORDER BY close_time DESC LIMIT ?",
+            db.conn,
+            params=(limit,),
+        )
+    except Exception:
+        return pd.DataFrame()
+    if not df.empty:
+        df["open_time"] = pd.to_datetime(df["open_time"])
+        df["close_time"] = pd.to_datetime(df["close_time"])
+    return df
+
+
+def performance_summary(db: Database) -> dict:
+    """Aggregated stats across all closed trades. Empty-safe."""
+    try:
+        df = pd.read_sql_query(
+            "SELECT symbol, side, net_pnl, open_time, close_time "
+            "FROM closed_trades", db.conn,
+        )
+    except Exception:
+        df = pd.DataFrame()
+    if df.empty:
+        return {
+            "n_trades": 0, "wins": 0, "losses": 0, "win_rate": 0.0,
+            "total_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0,
+            "best": 0.0, "worst": 0.0, "expectancy": 0.0,
+        }
+    wins = df.loc[df["net_pnl"] > 0, "net_pnl"]
+    losses = df.loc[df["net_pnl"] <= 0, "net_pnl"]
+    n = len(df)
+    return {
+        "n_trades": n,
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate": float(len(wins)) / n if n else 0.0,
+        "total_pnl": float(df["net_pnl"].sum()),
+        "avg_win": float(wins.mean()) if len(wins) else 0.0,
+        "avg_loss": float(losses.mean()) if len(losses) else 0.0,
+        "best": float(df["net_pnl"].max()),
+        "worst": float(df["net_pnl"].min()),
+        "expectancy": float(df["net_pnl"].mean()),
+    }
+
+
+def performance_by_symbol(db: Database) -> pd.DataFrame:
+    """Per-symbol breakdown: trades, win rate, total PnL, expectancy."""
+    try:
+        df = pd.read_sql_query(
+            "SELECT symbol, net_pnl FROM closed_trades", db.conn,
+        )
+    except Exception:
+        return pd.DataFrame(columns=["symbol", "n_trades", "win_rate", "total_pnl", "expectancy"])
+    if df.empty:
+        return pd.DataFrame(columns=["symbol", "n_trades", "win_rate", "total_pnl", "expectancy"])
+    rows = []
+    for sym, g in df.groupby("symbol"):
+        wins = (g["net_pnl"] > 0).sum()
+        rows.append({
+            "symbol": sym,
+            "n_trades": len(g),
+            "win_rate": float(wins) / len(g),
+            "total_pnl": float(g["net_pnl"].sum()),
+            "expectancy": float(g["net_pnl"].mean()),
+        })
+    return pd.DataFrame(rows).sort_values("total_pnl", ascending=False).reset_index(drop=True)
+
+
 def slippage_trend(db: Database, n_days: int = 30) -> pd.DataFrame:
     """Per-event slippage over the recent window."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()

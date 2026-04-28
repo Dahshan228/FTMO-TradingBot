@@ -78,6 +78,36 @@ class Database:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (provider, key)
             );
+
+            CREATE TABLE IF NOT EXISTS daily_snapshots (
+                snapshot_date TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'mt5',
+                balance REAL NOT NULL,
+                equity REAL NOT NULL,
+                margin_used REAL,
+                margin_free REAL,
+                margin_level REAL,
+                open_pnl REAL,
+                open_positions INTEGER,
+                captured_at TEXT NOT NULL,
+                PRIMARY KEY (snapshot_date, provider)
+            );
+
+            CREATE TABLE IF NOT EXISTS closed_trades (
+                position_id INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                open_time TEXT NOT NULL,
+                close_time TEXT NOT NULL,
+                open_price REAL NOT NULL,
+                close_price REAL NOT NULL,
+                volume REAL NOT NULL,
+                profit REAL NOT NULL,
+                commission REAL NOT NULL DEFAULT 0.0,
+                swap REAL NOT NULL DEFAULT 0.0,
+                net_pnl REAL NOT NULL,
+                captured_at TEXT NOT NULL
+            );
         """)
         self.conn.commit()
 

@@ -1,0 +1,245 @@
+"""Daily snapshot of MT5 account state and closed-trade history.
+
+Without this, the only ledger of bot performance lives in the MT5 terminal —
+which means we can never reconstruct an equity curve, compute live-vs-backtest
+divergence, or audit which strategy made the money. This script bridges that
+gap by writing two append-only tables:
+
+- ``daily_snapshots``  one row per day per provider with balance/equity/margin
+- ``closed_trades``    one row per closed MT5 position (idempotent on position_id)
+
+Idempotent by design: re-running on the same day overwrites the snapshot row
+and skips already-recorded closed trades. Safe to run multiple times.
+
+Run manually:  ``python -m scripts.daily_snapshot``
+Run from cron / scheduler: same command. Exit 0 = success, non-zero = failure.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import date, datetime, timedelta, timezone
+from typing import Iterable
+
+from src.config import load_config
+from src.data.database import Database
+
+logger = logging.getLogger(__name__)
+
+
+# MT5 deal entry types (mt5.DEAL_ENTRY_*). Re-declared here so this module
+# is importable without the MT5 package — tests can run without it.
+_DEAL_ENTRY_IN = 0
+_DEAL_ENTRY_OUT = 1
+_DEAL_ENTRY_INOUT = 2
+
+# MT5 deal types (mt5.DEAL_TYPE_*).
+_DEAL_TYPE_BUY = 0
+_DEAL_TYPE_SELL = 1
+_DEAL_TYPE_BALANCE = 2  # deposits, withdrawals, corrections — not trades
+
+
+def pull_account_state(mt5_mod) -> dict | None:
+    """Snapshot the live account state. Returns None on connection failure."""
+    info = mt5_mod.account_info()
+    if info is None:
+        logger.warning("MT5 account_info() returned None: %s", mt5_mod.last_error())
+        return None
+    positions = mt5_mod.positions_get() or []
+    open_pnl = sum(float(p.profit) + float(p.swap) for p in positions)
+    return {
+        "balance": float(info.balance),
+        "equity": float(info.equity),
+        "margin_used": float(info.margin),
+        "margin_free": float(info.margin_free),
+        "margin_level": float(info.margin_level) if info.margin > 0 else None,
+        "open_pnl": open_pnl,
+        "open_positions": len(positions),
+    }
+
+
+def pull_closed_trades(mt5_mod, since: datetime, until: datetime | None = None) -> list[dict]:
+    """Pull closed positions from MT5 deal history in [since, until).
+
+    Groups deals by position_id, keeps only positions that have both an IN
+    deal and at least one OUT deal — i.e. fully or partially closed positions.
+    Open positions (IN only) are skipped; they'll appear once they close.
+    """
+    if until is None:
+        until = datetime.now(timezone.utc)
+    deals = mt5_mod.history_deals_get(since, until)
+    if deals is None:
+        logger.warning("history_deals_get returned None: %s", mt5_mod.last_error())
+        return []
+    # Group by position_id, ignoring balance entries (deposits etc).
+    by_position: dict[int, list] = {}
+    for d in deals:
+        if d.type == _DEAL_TYPE_BALANCE:
+            continue
+        if not d.position_id:
+            continue
+        by_position.setdefault(d.position_id, []).append(d)
+
+    rows: list[dict] = []
+    for pos_id, ds in by_position.items():
+        ins = [d for d in ds if d.entry == _DEAL_ENTRY_IN]
+        outs = [d for d in ds if d.entry == _DEAL_ENTRY_OUT]
+        if not ins or not outs:
+            # Position still open (IN only) or weird data (OUT only) — skip.
+            continue
+        ins.sort(key=lambda d: d.time)
+        outs.sort(key=lambda d: d.time)
+        first_in = ins[0]
+        last_out = outs[-1]
+        # Side from the OPENING deal: BUY=long, SELL=short.
+        side = "long" if first_in.type == _DEAL_TYPE_BUY else "short"
+        # Volume-weighted average exit price across OUT deals.
+        total_out_volume = sum(d.volume for d in outs)
+        if total_out_volume <= 0:
+            continue
+        avg_exit_price = sum(d.price * d.volume for d in outs) / total_out_volume
+        profit = sum(d.profit for d in outs)
+        commission = sum(d.commission for d in ds)
+        swap = sum(d.swap for d in ds)
+        net_pnl = profit + commission + swap
+        rows.append({
+            "position_id": int(pos_id),
+            "symbol": first_in.symbol,
+            "side": side,
+            "open_time": datetime.fromtimestamp(first_in.time, tz=timezone.utc).isoformat(),
+            "close_time": datetime.fromtimestamp(last_out.time, tz=timezone.utc).isoformat(),
+            "open_price": float(first_in.price),
+            "close_price": float(avg_exit_price),
+            "volume": float(first_in.volume),
+            "profit": float(profit),
+            "commission": float(commission),
+            "swap": float(swap),
+            "net_pnl": float(net_pnl),
+        })
+    return rows
+
+
+def write_snapshot(db: Database, snap_date: date, provider: str, state: dict) -> None:
+    """Upsert today's account snapshot. Re-runs the same day overwrite."""
+    db.conn.execute(
+        """
+        INSERT INTO daily_snapshots
+            (snapshot_date, provider, balance, equity, margin_used, margin_free,
+             margin_level, open_pnl, open_positions, captured_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(snapshot_date, provider) DO UPDATE SET
+            balance = excluded.balance,
+            equity = excluded.equity,
+            margin_used = excluded.margin_used,
+            margin_free = excluded.margin_free,
+            margin_level = excluded.margin_level,
+            open_pnl = excluded.open_pnl,
+            open_positions = excluded.open_positions,
+            captured_at = excluded.captured_at
+        """,
+        (
+            snap_date.isoformat(),
+            provider,
+            state["balance"],
+            state["equity"],
+            state["margin_used"],
+            state["margin_free"],
+            state["margin_level"],
+            state["open_pnl"],
+            state["open_positions"],
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    db.conn.commit()
+
+
+def write_closed_trades(db: Database, trades: Iterable[dict]) -> int:
+    """Insert closed-trade rows, skipping any whose position_id is already there.
+    Returns the number of newly inserted rows.
+    """
+    captured = datetime.now(timezone.utc).isoformat()
+    inserted = 0
+    for t in trades:
+        cur = db.conn.execute(
+            """
+            INSERT OR IGNORE INTO closed_trades
+                (position_id, symbol, side, open_time, close_time, open_price,
+                 close_price, volume, profit, commission, swap, net_pnl, captured_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                t["position_id"], t["symbol"], t["side"],
+                t["open_time"], t["close_time"],
+                t["open_price"], t["close_price"], t["volume"],
+                t["profit"], t["commission"], t["swap"], t["net_pnl"],
+                captured,
+            ),
+        )
+        if cur.rowcount > 0:
+            inserted += 1
+    db.conn.commit()
+    return inserted
+
+
+def run(db: Database, mt5_mod, lookback_days: int = 30, provider: str = "mt5") -> dict:
+    """Main entry. Returns a summary dict. Caller owns mt5 init/shutdown."""
+    state = pull_account_state(mt5_mod)
+    if state is None:
+        return {"snapshot_written": False, "trades_inserted": 0, "error": "no_account_state"}
+    today = date.today()
+    write_snapshot(db, today, provider, state)
+    since = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    trades = pull_closed_trades(mt5_mod, since)
+    inserted = write_closed_trades(db, trades)
+    logger.info(
+        "Snapshot %s | balance=%.2f equity=%.2f openPnL=%.2f | %d closed trades inserted",
+        today.isoformat(), state["balance"], state["equity"], state["open_pnl"], inserted,
+    )
+    return {
+        "snapshot_written": True,
+        "trades_inserted": inserted,
+        "trades_seen": len(trades),
+        "state": state,
+    }
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Daily MT5 account + closed-trade snapshot")
+    parser.add_argument("--lookback-days", type=int, default=30,
+                        help="How many days back to scan for closed trades (default: 30)")
+    parser.add_argument("--provider", default="mt5",
+                        help="Provider tag for the snapshot row (default: mt5)")
+    args = parser.parse_args()
+
+    config = load_config()
+    db = Database(config["data"]["db_path"])
+    db.create_tables()  # ensure new tables exist on legacy DBs
+
+    try:
+        import MetaTrader5 as mt5  # noqa: WPS433 - lazy import for non-MT5 envs
+    except ImportError:
+        logger.error("MetaTrader5 module not installed")
+        return 2
+
+    if not mt5.initialize():
+        logger.error("MT5 initialize failed: %s", mt5.last_error())
+        return 3
+
+    try:
+        result = run(db, mt5, lookback_days=args.lookback_days, provider=args.provider)
+    finally:
+        mt5.shutdown()
+
+    if not result.get("snapshot_written"):
+        logger.error("Snapshot run failed: %s", result.get("error"))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
