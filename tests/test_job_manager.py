@@ -204,11 +204,14 @@ class TestStopSupervisor:
     def test_stop_calls_terminate_and_clears_pid(self, jm):
         jm.db.set_state(SUPERVISOR_PID_KEY, "55555")
 
-        # _pid_alive is called twice:
-        #   1st: supervisor_status() at start — pid=55555 → True (alive, so we proceed)
-        #   2nd: supervisor_status() at end — state cleared, pid=None → False
+        # D15 fix: stop_supervisor now verifies the kill took before
+        # clearing state. The mock must report the pid alive on the
+        # initial supervisor_status() probe, then dead after _terminate.
+        call_count = {"n": 0}
+
         def pid_alive_side_effect(pid):
-            return pid == 55555
+            call_count["n"] += 1
+            return call_count["n"] == 1  # alive on first call only
 
         with patch("src.broker.job_manager._pid_alive", side_effect=pid_alive_side_effect), \
              patch("src.broker.job_manager._terminate", return_value=True) as mock_term:
@@ -230,7 +233,13 @@ class TestStopSupervisor:
         jm.db.set_state(SUPERVISOR_PID_KEY, "55556")
         jm.db.set_state(SUPERVISOR_STARTED_AT_KEY, "2026-04-23T10:00:00+00:00")
 
-        with patch("src.broker.job_manager._pid_alive", return_value=True), \
+        # D15: alive only on initial probe, dead after _terminate.
+        call_count = {"n": 0}
+        def pid_alive_side_effect(pid):
+            call_count["n"] += 1
+            return call_count["n"] == 1
+
+        with patch("src.broker.job_manager._pid_alive", side_effect=pid_alive_side_effect), \
              patch("src.broker.job_manager._terminate", return_value=True):
             jm.stop_supervisor(grace_s=0.0)
 
@@ -254,8 +263,13 @@ class TestRestartSupervisor:
             call_order.append("start")
             return fake_proc
 
-        # supervisor_status first sees "66666" as alive (for stop), then as dead (for start)
-        pid_alive_responses = iter([True, False, False, True])
+        # D15 fix: stop_supervisor verifies kill took.
+        # Call sequence:
+        #   1. supervisor_status at top of stop → True (alive)
+        #   2. D15 post-kill check → False (kill took)
+        #   3. supervisor_status return at end of stop → False (state cleared)
+        #   4. start_supervisor's status probe → False (cleared, can spawn)
+        pid_alive_responses = iter([True, False, False, False])
 
         with patch("src.broker.job_manager._pid_alive", side_effect=lambda p: next(pid_alive_responses, False)), \
              patch("src.broker.job_manager._terminate", side_effect=fake_terminate), \

@@ -362,10 +362,27 @@ def _compute_summary(
     final_equity = float(equity_curve.iloc[-1])
     total_return = (final_equity - initial_equity) / initial_equity
 
-    # Daily returns from equity curve
+    # Per-bar returns from equity curve. Annualize using a constant inferred
+    # from the equity_curve's index spacing — hardcoding sqrt(252) was wrong
+    # for intraday: 15-min bars produce ~26× more samples than daily, so
+    # Sharpe was divided by ~5.1 vs reality. Either daily-trained gates
+    # rejected every intraday strategy or vice-versa. Auto-detection keeps
+    # promotion-gate Sharpe consistent across resolutions.
     returns = equity_curve.pct_change().dropna()
+    bars_per_year = 252.0  # default: daily
+    try:
+        if isinstance(equity_curve.index, pd.DatetimeIndex) and len(equity_curve.index) > 5:
+            deltas = equity_curve.index.to_series().diff().dropna()
+            median_delta = deltas.median()
+            seconds = median_delta.total_seconds()
+            if seconds > 0:
+                # 252 trading days × 6.5 hr/day × 60 min/hr × 60 s/min
+                trading_seconds_per_year = 252 * 6.5 * 3600
+                bars_per_year = trading_seconds_per_year / seconds
+    except Exception:
+        bars_per_year = 252.0
     if len(returns) > 1 and returns.std() > 0:
-        sharpe = float(returns.mean() / returns.std() * math.sqrt(252))
+        sharpe = float(returns.mean() / returns.std() * math.sqrt(bars_per_year))
     else:
         sharpe = 0.0
 

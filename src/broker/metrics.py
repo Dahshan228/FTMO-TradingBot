@@ -11,7 +11,7 @@ import logging
 import math
 import statistics
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from src.data.database import Database
 
@@ -190,7 +190,7 @@ class TradeMetrics:
         }
 
     def signal_distribution(self, n_days: int = 30) -> dict:
-        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
         rows = self.db.conn.execute(
             "SELECT score FROM signal_log WHERE timestamp >= ?",
             (cutoff,),
@@ -219,7 +219,7 @@ class TradeMetrics:
         Lets the dashboard surface "trailing dominates" or "time stop is
         dragging" patterns. Empty dict when there have been no exits.
         """
-        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
         rows = self.db.conn.execute(
             "SELECT reason, COUNT(*) FROM execution_events "
             "WHERE event_type = 'exit' AND timestamp >= ? "
@@ -236,7 +236,7 @@ class TradeMetrics:
         won't survive a regime shift, and the bucketed view is the cheapest
         way to spot it before drawdown does.
         """
-        cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
         rows = self.db.conn.execute(
             "SELECT vix_close, pnl_pct FROM execution_events "
             "WHERE event_type = 'exit' AND timestamp >= ? "
@@ -262,15 +262,21 @@ class TradeMetrics:
             for name, pnls in buckets.items()
         }
 
-    def rolling_kelly_stats(self, n_trades: int = 60) -> dict | None:
+    def rolling_kelly_stats(
+        self, n_trades: int = 60, min_trades: int = 30,
+    ) -> dict | None:
         """Compute win_rate / avg_win / avg_loss over the last ``n_trades`` exits.
 
         Feeds ``ExecutionEngine.update_sizing_stats`` so live Kelly sizing
         tracks realized edge instead of frozen training-time numbers.
-        Returns ``None`` when not enough trades have closed yet or when the
-        window would zero out the sizer (no winners or no losers) — the
-        caller should preserve the existing stats rather than freezing the
-        bot at size=0.
+        Returns ``None`` when not enough trades have closed yet (< min_trades),
+        or when the window would zero out the sizer (no winners or no losers)
+        — the caller should preserve the existing stats rather than freezing
+        the bot at size=0.
+
+        ``min_trades`` defaults to 30 because resizing Kelly off a 5-trade
+        sample is dominated by noise; two big wins after start would push
+        avg_win toward unrealistic numbers and lift Kelly to max_position_pct.
         """
         if n_trades <= 0:
             return None
@@ -280,7 +286,7 @@ class TradeMetrics:
             "ORDER BY timestamp DESC LIMIT ?",
             (int(n_trades),),
         ).fetchall()
-        if not rows:
+        if not rows or len(rows) < int(min_trades):
             return None
 
         pnls = [float(r[0]) for r in rows]

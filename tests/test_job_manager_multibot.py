@@ -197,8 +197,14 @@ def test_stop_btc_clears_btc_pid_only(jm):
     jm.db.set_state("btc_supervisor_pid", "55555")
     jm.db.set_state("supervisor_pid", "66666")  # equity untouched
 
-    with patch("src.broker.job_manager._pid_alive",
-               side_effect=lambda pid: pid in (55555, 66666)), \
+    # D15: pid_alive returns True on initial probe, False post-kill.
+    seen: list[int] = []
+    def pid_alive_side_effect(pid):
+        seen.append(pid)
+        # First call for the targeted btc PID = alive; subsequent = dead.
+        return seen.count(55555) == 1 if pid == 55555 else pid == 66666
+
+    with patch("src.broker.job_manager._pid_alive", side_effect=pid_alive_side_effect), \
          patch("src.broker.job_manager._terminate", return_value=True):
         jm.stop_supervisor(grace_s=0.0, kind="btc")
 
@@ -211,8 +217,12 @@ def test_stop_forex_clears_forex_pid_only(jm):
     jm.db.set_state("forex_supervisor_pid", "77777")
     jm.db.set_state("supervisor_pid", "88888")
 
-    with patch("src.broker.job_manager._pid_alive",
-               side_effect=lambda pid: pid in (77777, 88888)), \
+    seen: list[int] = []
+    def pid_alive_side_effect(pid):
+        seen.append(pid)
+        return seen.count(77777) == 1 if pid == 77777 else pid == 88888
+
+    with patch("src.broker.job_manager._pid_alive", side_effect=pid_alive_side_effect), \
          patch("src.broker.job_manager._terminate", return_value=True):
         jm.stop_supervisor(grace_s=0.0, kind="forex")
 
@@ -291,8 +301,16 @@ def test_stop_all_terminates_each_running_kind(jm):
         terminated.append(pid)
         return True
 
+    # D15: per-PID first call alive, subsequent dead (verify-after-kill).
+    seen_per_pid: dict[int, int] = {}
+    def pid_alive_side_effect(pid):
+        seen_per_pid[pid] = seen_per_pid.get(pid, 0) + 1
+        if pid in (10001, 10002, 10003):
+            return seen_per_pid[pid] == 1
+        return False
+
     with patch("src.broker.job_manager._pid_alive",
-               side_effect=lambda pid: pid in (10001, 10002, 10003)), \
+               side_effect=pid_alive_side_effect), \
          patch("src.broker.job_manager._terminate", side_effect=fake_term):
         jm.stop_all_supervisors(grace_s=0.0)
 

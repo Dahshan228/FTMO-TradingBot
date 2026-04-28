@@ -159,7 +159,10 @@ class MultiTickerFetcher:
         today = self._trading_date()
         if self._cached_on == today and self._cache:
             # Full fresh hit — every ticker was successfully fetched today.
-            return self._cache
+            # Filter to currently-configured tickers in case a runtime config
+            # change shrunk self.tickers; without filtering, the cache would
+            # return stale entries for tickers that are no longer subscribed.
+            return {t: v for t, v in self._cache.items() if t in self.tickers}
 
         start = (datetime.now(self.tz) - timedelta(days=self.lookback_days)).strftime("%Y-%m-%d")
         primary = self._primary

@@ -332,7 +332,18 @@ class ExecutionEngine:
                 bar_idx, timestamp, result.exit_price, result.reason
             )
 
-        # No stop fired — benign bookkeeping (trailing tracker etc.) sticks.
+        # No stop fired. The trailing/partial bookkeeping advance is applied
+        # in-place to ``pos.stop_state`` here — technically a state mutation
+        # inside decide(), but specifically benign:
+        #   - An entry proposal on the same bar creates a fresh stop_state,
+        #     overwriting whatever advanced here.
+        #   - A close proposal on the same bar clears self.position, dropping
+        #     the advanced state.
+        #   - A retry on broker failure re-runs decide() with the same bar
+        #     inputs; trial_state is recomputed from scratch each call.
+        # If this contract is ever violated (e.g. a future feature that reads
+        # pos.stop_state between decide and commit), move trial_state into a
+        # ``_pending_stop_state`` field and apply in commit().
         pos.stop_state = trial_state
 
         # 2. Signal reversal — threshold flip (not sign flip) to avoid noise churn.
@@ -554,6 +565,13 @@ class ExecutionEngine:
             if pos.qty > 0:
                 closed = p.close_qty if p.close_qty > 0 else float(p.partial_fraction) * float(pos.qty)
                 pos.qty = max(0.0, float(pos.qty) - closed)
+            # Also advance the cooldown reference on partial closes. Without
+            # this, after a partial-take-profit followed by a residual exit
+            # via signal reversal, cooldown_bars/cooldown_minutes is measured
+            # from BEFORE this position opened — letting the bot re-enter
+            # one bar later despite the configured gap.
+            self._last_trade_bar = p.exit_bar
+            self._last_trade_time = p.exit_time
 
     # ------------------------------------------------------------------
     # Back-compat helper used by the live loop's force-close path.

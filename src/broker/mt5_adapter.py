@@ -105,6 +105,14 @@ class MT5Adapter(BrokerAdapter):
         Examples: 'US500' -> 'US500.sim' on FTMO Demo, 'US500' on funded.
         Forex pairs typically resolve to themselves (e.g. 'EURUSD.sim').
         Raises BrokerAPIError if nothing matches.
+
+        Resolution order (strict, no fuzzy fallback):
+          1. Exact match (``s.name == symbol``)
+          2. ``symbol + ".sim"`` (FTMO Demo suffix)
+          3. ``symbol + "."`` followed by anything (other broker suffixes)
+        We REFUSE to fall back to ``symbols[0]`` of a wildcard match — the
+        previous behaviour silently routed e.g. config ``EUR`` to ``EURGBP``
+        if that happened to come first alphabetically.
         """
         cached = self._resolved_symbol_cache.get(symbol)
         if cached is not None:
@@ -114,8 +122,22 @@ class MT5Adapter(BrokerAdapter):
             raise BrokerAPIError(
                 f"No symbol matching pattern *{symbol}* on the broker"
             )
-        # Prefer exact match; else first hit (preserves legacy behavior).
-        match = next((s for s in symbols if s.name == symbol), symbols[0])
+        # 1. Exact
+        match = next((s for s in symbols if s.name == symbol), None)
+        # 2. Demo .sim suffix
+        if match is None:
+            match = next((s for s in symbols if s.name == f"{symbol}.sim"), None)
+        # 3. Any "<symbol>.<suffix>" form
+        if match is None:
+            match = next(
+                (s for s in symbols if s.name.startswith(f"{symbol}.")), None,
+            )
+        if match is None:
+            raise BrokerAPIError(
+                f"No exact / .sim / .<suffix> match for symbol={symbol!r}; "
+                f"refusing to guess from {[s.name for s in symbols][:5]}. "
+                "Set the explicit broker symbol in config."
+            )
         self._resolved_symbol_cache[symbol] = match.name
         return match.name
 
@@ -139,7 +161,25 @@ class MT5Adapter(BrokerAdapter):
         return self._resolve_symbol(symbol)
 
     def is_connected(self) -> bool:
-        return self._mt5.terminal_info() is not None
+        """True only when both the local terminal AND the broker session are up.
+
+        ``terminal_info()`` returns truthy as long as the MT5 desktop process
+        is alive locally; it does NOT verify the FTMO server session is
+        reachable. Without the account_info() probe the bot would happily
+        report "connected" while every order silently failed during a network
+        outage to the broker.
+        """
+        try:
+            term = self._mt5.terminal_info()
+        except Exception:
+            return False
+        if term is None:
+            return False
+        try:
+            acct = self._mt5.account_info()
+        except Exception:
+            return False
+        return acct is not None
 
     def get_account(self) -> AccountInfo:
         acct = self._retry(self._mt5.account_info)
@@ -162,7 +202,19 @@ class MT5Adapter(BrokerAdapter):
             )
         if len(positions) == 0:
             return None
-        # Netting mode: at most one position per symbol
+        # Netting mode: at most one position per symbol; FTMO Demo runs in
+        # hedging mode where multiple positions per symbol are possible
+        # (e.g. residual leg from a partial close, or a manual GUI entry
+        # alongside the bot's). Surface this so the operator knows the
+        # bot's reads will only see whatever positions[0] returns first.
+        if self._is_hedging and len(positions) > 1:
+            logger.warning(
+                "get_position(%s): hedging mode with %d positions on the "
+                "broker — bot tracks only positions[0] (ticket=%s); other "
+                "tickets: %s",
+                resolved, len(positions), positions[0].ticket,
+                [p.ticket for p in positions[1:]],
+            )
         p = positions[0]
         side = "long" if p.type == self._mt5.POSITION_TYPE_BUY else "short"
         return BrokerPosition(
@@ -207,7 +259,13 @@ class MT5Adapter(BrokerAdapter):
         resolved = self._resolve_for_call(symbol)
         # Ensure the symbol is selected for the Python session — MT5 silently
         # returns 0 bars for unselected symbols even when they appear on a chart.
-        self._mt5.symbol_select(resolved, True)
+        # Check the return so a missing-symbol path raises with a clear error
+        # instead of silently returning an empty DataFrame that downstream
+        # treats as "no bars" / "halt loop".
+        if not self._mt5.symbol_select(resolved, True):
+            raise BrokerAPIError(
+                f"symbol_select({resolved}) returned False: {self._mt5.last_error()}"
+            )
         if end is None:
             # Pad end by 1 day. copy_rates_range returns 0 bars when ``end``
             # falls in a market-closed gap (weekends, post-session) even

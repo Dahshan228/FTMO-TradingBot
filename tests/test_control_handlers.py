@@ -504,7 +504,10 @@ class TestRollingKelly:
     def test_rolling_kelly_stats_reads_from_metrics(self, loop_with_bus):
         loop, _, _, db = loop_with_bus
         self._seed_exits(loop, db, [0.02, -0.01, 0.03, -0.015, 0.025, -0.02])
-        stats = loop._metrics.rolling_kelly_stats(n_trades=6)
+        # E9 fix raised the production min_trades to 30 (sample noise
+        # dominates Kelly under that). Override here so the test still
+        # exercises the win/loss arithmetic with its small synthetic set.
+        stats = loop._metrics.rolling_kelly_stats(n_trades=6, min_trades=1)
         assert stats is not None
         assert stats["n"] == 6
         assert 0.49 < stats["win_rate"] < 0.51  # 3/6

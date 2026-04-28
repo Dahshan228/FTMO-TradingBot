@@ -52,19 +52,22 @@ class MockAdapter(BrokerAdapter):
         time_in_force: str = "day",
     ) -> Order:
         filled_now = self._submit_status == "filled"
-        qty_int = int(qty)  # normalise to int for share-based mock positions
+        # Preserve fractional qty so test paths exercise the same arithmetic
+        # the real Alpaca + MT5 adapters use. The previous int() truncation
+        # silently rounded 0.7 → 0, hiding fractional-share bugs in callers.
+        qty_f = float(qty)
         order = Order(
             id=str(uuid4()),
             symbol=symbol,
             side=side,
-            qty=qty_int,
-            filled_qty=qty_int if filled_now else 0,
+            qty=qty_f,
+            filled_qty=qty_f if filled_now else 0.0,
             status=self._submit_status,
             filled_avg_price=self.fill_price if filled_now else None,
         )
         self.order_history.append(order)
         if filled_now:
-            self._update_position(symbol, side, qty_int, self.fill_price)
+            self._update_position(symbol, side, qty_f, self.fill_price)
         return order
 
     def cancel_order(self, order_id: str) -> None:

@@ -58,6 +58,24 @@ def _is_default_feature_names(names: list[str]) -> bool:
     return bool(names) and all(n == f"Column_{i}" for i, n in enumerate(names))
 
 
+def _warn_on_extra_features(model_names: list[str], input_names: list[str]) -> None:
+    """Log a warning when the input has features the model wasn't trained on.
+
+    reindex() silently drops extras, so a feature engine update without a
+    matching retrain previously went unnoticed — the new column was computed
+    but never reached the model. Surface it loudly.
+    """
+    extras = sorted(set(input_names) - set(model_names))
+    if extras:
+        import logging
+        logging.getLogger(__name__).warning(
+            "Feature schema: %d extra feature(s) NOT in model schema were "
+            "dropped (model trained without them): %s. "
+            "If you added a feature, retrain.",
+            len(extras), extras[:10] + (["..."] if len(extras) > 10 else []),
+        )
+
+
 def _align_features_series(model: lgb.Booster, features: pd.Series) -> np.ndarray:
     """Reorder a single-row feature Series to match the model's training schema."""
     names = model.feature_name()
@@ -68,6 +86,7 @@ def _align_features_series(model: lgb.Booster, features: pd.Series) -> np.ndarra
         raise ValueError(
             f"Feature schema mismatch: model expects {names}, missing from input: {missing}"
         )
+    _warn_on_extra_features(names, list(features.index))
     return features.reindex(names).values.reshape(1, -1)
 
 
@@ -81,6 +100,7 @@ def _align_features_df(model: lgb.Booster, features_df: pd.DataFrame) -> np.ndar
         raise ValueError(
             f"Feature schema mismatch: model expects {names}, missing from input: {missing}"
         )
+    _warn_on_extra_features(names, list(features_df.columns))
     return features_df[names].values
 
 

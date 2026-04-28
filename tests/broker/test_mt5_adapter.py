@@ -592,15 +592,26 @@ def test_submit_order_raises_when_both_fillings_rejected(mock_mt5, monkeypatch):
 # ------------------------------------------------------------------ #
 
 def _seed_forex_symbol_info(mt5, symbol="GBPJPY.sim"):
-    """Forex pair: contract_size=100,000, volume_min=0.01, FOK supported."""
-    info = SimpleNamespace(
+    """Forex pair: contract_size=100,000, volume_min=0.01, FOK supported.
+
+    Seeds both the forex pair AND the config-default ``US500`` so the
+    strict symbol resolver in adapter __init__ doesn't fail when no
+    explicit equity-bot symbol is wired up by the test.
+    """
+    fx = SimpleNamespace(
         name=symbol, point=0.001, trade_contract_size=100_000.0,
         volume_min=0.01, volume_max=100.0, volume_step=0.01,
         filling_mode=mt5.SYMBOL_FILLING_FOK,
     )
-    mt5.symbols_get.return_value = [info]
-    mt5.symbol_info.return_value = info
-    return info
+    us500 = SimpleNamespace(
+        name="US500", point=0.01, trade_contract_size=1.0,
+        volume_min=0.01, volume_max=100.0, volume_step=0.01,
+        filling_mode=mt5.SYMBOL_FILLING_FOK | mt5.SYMBOL_FILLING_IOC,
+    )
+    registry = {symbol: fx, "US500": us500}
+    mt5.symbols_get.side_effect = lambda group=None: list(registry.values())
+    mt5.symbol_info.side_effect = lambda name: registry.get(name)
+    return fx
 
 
 def test_quantize_size_forex_uses_calc_profit(mock_mt5, monkeypatch):

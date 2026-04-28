@@ -514,7 +514,14 @@ def _daily_returns_from_trades(trades: list[dict], prices, n_days: int) -> pd.Se
         bar_sum = 0.0
         for d in range(entry + 1, exit_ + 1):
             if close[d - 1] == 0:
-                continue
+                # Zero close shouldn't happen on real data; if it does the
+                # synthesized daily series gets a phantom cliff via the
+                # cost_adj path below. Better to fail loudly than to feed
+                # a corrupt return series into Sharpe / drawdown.
+                raise ValueError(
+                    f"_daily_returns_from_trades: close[{d-1}]=0 — corrupt "
+                    f"price data in fold (trade entry={entry} exit={exit_})"
+                )
             bar_ret = (close[d] / close[d - 1] - 1.0) * side_mult
             daily[d] += bar_ret
             bar_sum += bar_ret
@@ -572,18 +579,40 @@ def aggregate_sizing_stats(fold_metrics: list[dict]) -> dict:
 
     total_trades = sum(m["num_trades"] for m in usable)
     win_rate = sum(m["win_rate"] * m["num_trades"] for m in usable) / total_trades
+    # Weight avg_win by WINNER count (num_trades * win_rate), not total
+    # num_trades. Using total trades here lets a fold with many losers but
+    # few big winners drag the aggregate toward folds that simply traded a
+    # lot, regardless of edge composition.
+    win_weight_total = sum(
+        m["num_trades"] * m["win_rate"] for m in usable if m["avg_win"] > 0
+    )
+    loss_weight_total = sum(
+        m["num_trades"] * (1.0 - m["win_rate"]) for m in usable if m["avg_loss"] > 0
+    )
     avg_win = (
-        sum(m["avg_win"] * m["num_trades"] for m in usable if m["avg_win"] > 0)
-        / max(1, sum(m["num_trades"] for m in usable if m["avg_win"] > 0))
+        sum(m["avg_win"] * m["num_trades"] * m["win_rate"]
+            for m in usable if m["avg_win"] > 0)
+        / max(1e-9, win_weight_total)
     )
     avg_loss = (
-        sum(m["avg_loss"] * m["num_trades"] for m in usable if m["avg_loss"] > 0)
-        / max(1, sum(m["num_trades"] for m in usable if m["avg_loss"] > 0))
+        sum(m["avg_loss"] * m["num_trades"] * (1.0 - m["win_rate"])
+            for m in usable if m["avg_loss"] > 0)
+        / max(1e-9, loss_weight_total)
     )
+    if avg_win <= 0 or avg_loss <= 0:
+        # Degenerate stats — refuse rather than return hardcoded defaults.
+        # NoWalkForwardTradesError contract guarantees the caller sees a
+        # loud failure instead of unknowingly running with 2% / 1.5%
+        # placeholder Kelly inputs.
+        raise NoWalkForwardTradesError(
+            f"aggregate_sizing_stats: degenerate aggregate "
+            f"(avg_win={avg_win:.6f} avg_loss={avg_loss:.6f}) — refusing to "
+            "return hardcoded defaults; investigate fold-level metrics."
+        )
     return {
         "win_rate": float(win_rate),
-        "avg_win": float(avg_win) if avg_win > 0 else 0.02,
-        "avg_loss": float(avg_loss) if avg_loss > 0 else 0.015,
+        "avg_win": float(avg_win),
+        "avg_loss": float(avg_loss),
         "num_trades": int(total_trades),
     }
 

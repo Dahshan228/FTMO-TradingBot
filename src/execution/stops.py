@@ -131,6 +131,12 @@ def check_stops(
     # Without this, backtests credit a clean trail-price exit on overnight
     # gap days the live engine would fill below trail at the open print.
     if state.side == "long":
+        # Snapshot PRIOR highest_price before this bar's update. The trail
+        # check below uses this snapshot to derive the trail level for
+        # already-active trailing stops, otherwise the same-bar high-then-low
+        # ordering inside an OHLC bar credits a tighter trail than the live
+        # engine could have filled (lookahead bias).
+        prior_highest = state.highest_price
         if high > state.highest_price:
             state.highest_price = high
 
@@ -141,8 +147,13 @@ def check_stops(
             state.trailing_active = True
 
         if state.trailing_active:
-            trail_price = state.highest_price * (1.0 - state.trailing_stop_pct)
-            state.trailing_stop_price = trail_price
+            # Already-active trail uses PRIOR high so an intrabar low can't
+            # be credited against the bar's own peak. Fresh activation uses
+            # the post-update high (state.highest_price) since the trail is
+            # being placed for the first time this bar.
+            ref_high = state.highest_price if not was_active else prior_highest
+            trail_price = ref_high * (1.0 - state.trailing_stop_pct)
+            state.trailing_stop_price = state.highest_price * (1.0 - state.trailing_stop_pct)
             # Daily-bar mode: don't fire on the bar where activation happened.
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
@@ -151,6 +162,7 @@ def check_stops(
                 if low <= trail_price:
                     return StopResult(reason="trailing_stop", exit_price=trail_price)
     else:  # short
+        prior_lowest = state.lowest_price
         if low < state.lowest_price:
             state.lowest_price = low
 
@@ -160,8 +172,11 @@ def check_stops(
             state.trailing_active = True
 
         if state.trailing_active:
-            trail_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
-            state.trailing_stop_price = trail_price
+            # See long-side comment: use PRIOR lowest for already-active
+            # trail to avoid intrabar lookahead.
+            ref_low = state.lowest_price if not was_active else prior_lowest
+            trail_price = ref_low * (1.0 + state.trailing_stop_pct)
+            state.trailing_stop_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
                 if open_ is not None and open_ >= trail_price:

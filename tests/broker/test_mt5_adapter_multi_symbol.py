@@ -120,7 +120,9 @@ def test_get_bars_routes_to_requested_symbol(mock_mt5, monkeypatch):
 
     selected: list[str] = []
     bar_targets: list[str] = []
-    mock_mt5.symbol_select.side_effect = lambda sym, on: selected.append(sym)
+    # Adapter now treats falsy symbol_select() as a hard error (B14 fix);
+    # return True so the success path keeps flowing.
+    mock_mt5.symbol_select.side_effect = lambda sym, on: (selected.append(sym), True)[1]
 
     def fake_copy_rates_range(sym, tf, start, end):
         bar_targets.append(sym)

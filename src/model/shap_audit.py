@@ -56,6 +56,16 @@ def stability_report(per_fold_shap: list[dict[str, float]]) -> dict:
         Dict with per-feature stability info + "_all_stable" flag.
         Each feature has: mean_importance, sign_flips, stable, per_fold_shap.
     """
+    if not per_fold_shap:
+        # Fresh DB / sparse data can produce zero folds. Without this guard
+        # the index access below raises IndexError, crashing run_training
+        # before the gate even runs.
+        return {
+            "_all_stable": False,
+            "_majority_stable": False,
+            "_stable_count": 0,
+            "_stable_fraction": 0.0,
+        }
     features = list(per_fold_shap[0].keys())
 
     report = {}

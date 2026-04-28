@@ -6,6 +6,20 @@ from ta.trend import MACD, SMAIndicator
 
 from src.features.regime import classify
 
+
+class MissingTickerError(KeyError):
+    """Raised when ``compute_features`` is called without one of its
+    required tickers in the input dict. Subclasses KeyError so existing
+    `except KeyError` paths still catch it; the typed name lets the live
+    loop's data-outage circuit attribute the failure correctly.
+    """
+    def __init__(self, missing: list[str]) -> None:
+        super().__init__(missing)
+        self.missing = list(missing)
+
+    def __str__(self) -> str:
+        return f"compute_features missing required tickers: {self.missing}"
+
 # Ordinal encoding for the regime feature so a single tree split can separate
 # "risk on" from "risk off". Higher = more bullish — preserves order so the
 # model can learn monotonic regime effects without one-hot column blow-up.
@@ -40,6 +54,14 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     Returns:
         DataFrame indexed by timestamp with one column per feature.
     """
+    # Validate required tickers up front. A KeyError partway through would
+    # surface as a generic "Error in _compute_signal" without identifying
+    # WHICH ticker disappeared from the fetcher's payload — the data-outage
+    # circuit needs that detail to diagnose. Surface a typed error.
+    REQUIRED = ("SPY", "^VIX", "^VIX9D", "^VIX3M", "TLT", "HYG", "LQD", "DXY=F")
+    missing_required = [t for t in REQUIRED if t not in bars]
+    if missing_required:
+        raise MissingTickerError(missing_required)
     spy = bars["SPY"].set_index("timestamp").sort_index()
     vix = bars["^VIX"].set_index("timestamp").sort_index()
     vix9d = bars["^VIX9D"].set_index("timestamp").sort_index()
@@ -101,7 +123,14 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     features["dxy_momentum_5d"] = _reindex_ffill(dxy_momentum_raw, spy.index, max_gap=1)
 
     # --- Price/volume features (8-12) ---
-    features["volume_change"] = spy["volume"] / spy["volume"].rolling(20).mean()
+    # Clamp the rolling-mean divisor away from zero to avoid +inf
+    # contamination when a half-day or data glitch zeros the volume window.
+    # +inf would survive the final replace([inf,-inf], NaN) but a single
+    # zero in the rolling window also drags subsequent ratios upward
+    # nonsensically; min_periods=1 + epsilon keeps the feature numerically
+    # stable from day one of fresh history.
+    _vol_mean = spy["volume"].rolling(20, min_periods=1).mean().clip(lower=1)
+    features["volume_change"] = spy["volume"] / _vol_mean
     features["gap_pct"] = (spy["open"] - spy["close"].shift(1)) / spy["close"].shift(1)
     features["sma_20_ratio"] = spy["close"] / SMAIndicator(spy["close"], window=20).sma_indicator()
     features["rsi_14"] = RSIIndicator(spy["close"], window=14).rsi()
@@ -158,7 +187,9 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # 16. Range expansion: today's range vs 20-day average. >1 means
     # widening (often precedes regime shifts); <1 means compression.
     daily_range = spy["high"] - spy["low"]
-    features["range_expansion"] = daily_range / daily_range.rolling(20).mean()
+    # Clamp divisor (see volume_change above for rationale).
+    _range_mean = daily_range.rolling(20, min_periods=1).mean().clip(lower=1e-9)
+    features["range_expansion"] = daily_range / _range_mean
 
     # 17. VIX 5-day change — fear momentum, not level. Fast spikes carry
     # different signal than elevated steady-state VIX (already captured by

@@ -168,8 +168,20 @@ def run_promotion_gate(
     if not passed:
         failed = [k for k, v in criteria.items() if not v]
         logger.warning(f"Promotion gate FAILED: {failed}")
+        # Map criterion name → matching detail key. Without this the log
+        # printed `criterion: see details` for every failure because the
+        # detail-dict keys are different from the criteria keys.
+        criterion_to_detail = {
+            "folds_profitable": "folds_profitable_count",
+            "sharpe_adequate": "median_sharpe",
+            "drawdown_acceptable": "worst_drawdown",
+            "positive_edge": "expected_value_per_trade",
+            "profit_factor_adequate": "median_profit_factor",
+            "shap_stable": "shap_majority_stable",
+        }
         for k in failed:
-            logger.warning(f"  {k}: {details.get(k, 'see details')}")
+            detail_key = criterion_to_detail.get(k, k)
+            logger.warning(f"  {k}: {details.get(detail_key, 'see promotion.json')}")
     else:
         logger.info("Promotion gate PASSED")
 

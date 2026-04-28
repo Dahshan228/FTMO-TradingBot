@@ -509,8 +509,22 @@ class JobManager:
             _close_console_ancestor(pid)
             _kill_tree(pid, grace_s=3.0)
 
-        # Clear the state record regardless; a stuck process will get GC'd
-        # by the next start_supervisor's _pid_alive check.
+        # Verify the kill actually took. If the supervisor PID is somehow
+        # still alive (AccessDenied, signal swallowed) we MUST NOT clear
+        # the state record — wiping the PID makes the dashboard show
+        # STOPPED, the operator can click Start again, a second supervisor
+        # spawns, and now there are two parallel supervisors potentially
+        # double-trading. Surface the failure instead.
+        recorded_pid = status.get("pid") if status else None
+        if recorded_pid and _pid_alive(int(recorded_pid)):
+            logger.error(
+                f"{cfg['label']} stop FAILED: pid={recorded_pid} still alive "
+                "after _terminate + _kill_tree. Leaving state record intact "
+                "so dashboard reports the actual condition (not a phantom "
+                "STOPPED). Investigate manually."
+            )
+            return self.supervisor_status(kind=kind)
+        # Clear the state record only when the kill actually took.
         self.db.set_state(cfg["pid_key"], "")
         self.db.set_state(cfg["started_at_key"], "")
         return self.supervisor_status(kind=kind)

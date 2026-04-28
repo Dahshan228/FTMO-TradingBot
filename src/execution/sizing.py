@@ -38,6 +38,14 @@ def kelly_size(
         Returns 0.0 when ``avg_loss <= 0`` (no loss data yet → no position;
         sizing requires both win and loss history).
     """
+    import math as _math
+
+    # Reject non-finite inputs first — `nan <= 0` returns False so the
+    # downstream guards would let NaN through into f_star, eventually
+    # producing a NaN size that the broker silently rejects.
+    if not all(_math.isfinite(x) for x in (win_rate, avg_win, avg_loss)):
+        return 0.0
+
     # Edge case: zero win rate — never bet.
     if win_rate <= 0:
         return 0.0
@@ -52,13 +60,13 @@ def kelly_size(
     r = avg_win / avg_loss
 
     # Degenerate reward ratio.
-    if r <= 0:
+    if not _math.isfinite(r) or r <= 0:
         return 0.0
 
     f_star = (win_rate * r - (1.0 - win_rate)) / r
 
-    # Negative Kelly → no bet.
-    if f_star <= 0:
+    # Negative Kelly or non-finite → no bet.
+    if not _math.isfinite(f_star) or f_star <= 0:
         return 0.0
 
     size = f_star * kelly_fraction

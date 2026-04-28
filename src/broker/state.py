@@ -263,17 +263,28 @@ class StateManager:
         """Load persisted risk state.
 
         Returns ``(cumulative_pnl, daily_pnl, unrealized_pnl, peak_cumulative_pnl)``.
-        Missing keys default to 0.0 for backwards compatibility with databases
-        written before these fields were added.
+        Missing keys default to 0.0 (backwards compatibility with databases
+        written before these fields were added). MALFORMED keys (present but
+        unparseable) raise — a torn write would otherwise zero-out cumulative
+        P&L, silently giving the bot a fresh kill-switch headroom on top of
+        a real drawdown.
         """
-        cum_raw = self._get_scoped("risk_cumulative_pnl")
-        daily_raw = self._get_scoped("risk_daily_pnl")
-        unreal_raw = self._get_scoped("risk_unrealized_pnl")
-        peak_raw = self._get_scoped("risk_peak_cumulative_pnl")
-        cum = float(cum_raw) if cum_raw else 0.0
-        daily = float(daily_raw) if daily_raw else 0.0
-        unreal = float(unreal_raw) if unreal_raw else 0.0
-        peak = float(peak_raw) if peak_raw else 0.0
+        def _parse(name: str) -> float:
+            raw = self._get_scoped(name)
+            if raw is None or raw == "":
+                return 0.0
+            try:
+                return float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"load_risk_state: malformed value for {name!r} "
+                    f"(provider={self._provider}): {raw!r}. Refusing to "
+                    "default to 0.0 — operator must investigate before resuming."
+                ) from exc
+        cum = _parse("risk_cumulative_pnl")
+        daily = _parse("risk_daily_pnl")
+        unreal = _parse("risk_unrealized_pnl")
+        peak = _parse("risk_peak_cumulative_pnl")
         return cum, daily, unreal, peak
 
     # ------------------------------------------------------------------

@@ -7,7 +7,7 @@ importing Streamlit. The dashboard module composes these into a UI.
 """
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
@@ -59,7 +59,7 @@ def equity_curve(db: Database, starting_equity: float) -> pd.DataFrame:
 
 def slippage_trend(db: Database, n_days: int = 30) -> pd.DataFrame:
     """Per-event slippage over the recent window."""
-    cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
     try:
         df = pd.read_sql_query(
             "SELECT timestamp, event_type, side, slippage_bps, expected_price, fill_price "
@@ -78,7 +78,7 @@ def slippage_trend(db: Database, n_days: int = 30) -> pd.DataFrame:
 
 def signal_distribution_df(db: Database, n_days: int = 30) -> pd.DataFrame:
     """Raw signal scores over the recent window."""
-    cutoff = (datetime.now() - timedelta(days=n_days)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
     try:
         df = pd.read_sql_query(
             "SELECT timestamp, score FROM signal_log WHERE timestamp >= ? "
