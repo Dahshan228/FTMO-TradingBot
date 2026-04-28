@@ -980,3 +980,102 @@ class TestCheckJobDone:
             rc, reason = JobManager._check_job_done(99999, None, "not-a-date")
         # Invalid date can't parse → lost
         assert reason == "lost"
+
+
+class TestAdoptRunningSupervisors:
+    """Cover the adoption logic that re-binds the state DB to running
+    supervisor / bot processes the dashboard didn't spawn."""
+
+    def test_no_processes_returns_all_none(self, jm):
+        with patch("src.broker.job_manager._find_bot_processes", return_value=[]):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted == {"equity": None, "btc": None, "forex": None}
+
+    def test_skips_kind_when_existing_pid_alive(self, jm, db):
+        """If state DB already records a live PID, do not overwrite it."""
+        db.set_state("supervisor_pid", str(os.getpid()))  # alive (us)
+        with patch("src.broker.job_manager._find_bot_processes",
+                   return_value=[12345]):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] is None
+        # State unchanged
+        assert db.get_state("supervisor_pid") == str(os.getpid())
+
+    def test_adopts_supervisor_pid_when_one_match(self, jm, db):
+        """One supervisor-module process found → adopt it."""
+        def fake_find(module):
+            return [11111] if module == "scripts.run_forever" else []
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] == 11111
+        assert db.get_state("supervisor_pid") == "11111"
+        # Started_at stamped
+        assert db.get_state("supervisor_started_at")
+
+    def test_falls_back_to_bot_module_when_supervisor_missing(self, jm, db):
+        """No supervisor process but bot is running → adopt bot PID.
+
+        This is the user's case: they killed the supervisor terminal but
+        the bot keeps trading. ORPHAN red was misleading; bot adoption
+        keeps the dashboard accurate.
+        """
+        def fake_find(module):
+            if module == "scripts.run_forever":
+                return []
+            if module == "src.broker.main":
+                return [22222]
+            return []
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] == 22222
+        assert db.get_state("supervisor_pid") == "22222"
+
+    def test_skips_kind_when_multiple_supervisors_match(self, jm, db):
+        """Two processes matching = ambiguous; do not pick one randomly."""
+        def fake_find(module):
+            return [11111, 11112] if module == "scripts.run_forever" else []
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] is None
+        assert (db.get_state("supervisor_pid") or "") == ""
+
+    def test_does_not_fall_back_to_bot_when_supervisor_ambiguous(self, jm, db):
+        """If two supervisors are running, don't adopt the bot — operator
+        must intervene first to clear the duplicate supervisor."""
+        def fake_find(module):
+            if module == "scripts.run_forever":
+                return [11111, 11112]
+            if module == "src.broker.main":
+                return [22222]
+            return []
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] is None
+
+    def test_adopts_per_kind_independently(self, jm, db):
+        """One kind ambiguous shouldn't block adoption of the other kinds."""
+        def fake_find(module):
+            mapping = {
+                "scripts.run_forever": [33333],
+                "scripts.run_forever_btc": [],
+                "src.broker.btc_main": [44444],
+                "scripts.run_forever_forex": [55555, 55556],  # ambiguous
+            }
+            return mapping.get(module, [])
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            adopted = jm.adopt_running_supervisors()
+        assert adopted["equity"] == 33333
+        assert adopted["btc"] == 44444
+        assert adopted["forex"] is None
+
+    def test_handles_psutil_exception_gracefully(self, jm, db):
+        """A psutil failure on one module should not crash the loop."""
+        def fake_find(module):
+            if module == "scripts.run_forever":
+                raise OSError("simulated psutil failure")
+            return []
+        with patch("src.broker.job_manager._find_bot_processes", side_effect=fake_find):
+            # Should not raise
+            adopted = jm.adopt_running_supervisors()
+        # Other kinds may still adopt; equity returns None due to exception
+        assert adopted["equity"] is None

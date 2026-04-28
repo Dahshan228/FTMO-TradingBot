@@ -546,6 +546,75 @@ class JobManager:
         """
         return {kind: self.supervisor_status(kind=kind) for kind in SUPERVISOR_KINDS}
 
+    def adopt_running_supervisors(self) -> dict[str, int | None]:
+        """Re-bind the state DB to running processes the dashboard didn't spawn.
+
+        Two scenarios this handles:
+          1. User launched ``python -m scripts.run_forever`` in a terminal —
+             the supervisor itself is running; adopt that PID.
+          2. The supervisor died but the bot it spawned (``src.broker.main``)
+             is still trading — adopt the bot's PID into the same slot so
+             the dashboard shows RUNNING. The bot has no auto-restart now,
+             but it IS running, and ORPHAN would mislead the operator into
+             thinking the bot was crashed.
+
+        Without this, ``supervisor_status`` reports STOPPED while heartbeats
+        are fresh and the dashboard renders ORPHAN even though everything
+        is operationally fine.
+
+        Logic per kind:
+          - If recorded PID is alive, no-op.
+          - Else look for the supervisor module; adopt iff exactly one match.
+          - Else look for the bot module; adopt iff exactly one match.
+          - Multiple matches are ambiguous and skipped (operator must
+            reconcile manually).
+
+        Returns ``{kind: adopted_pid|None}``.
+        """
+        adopted: dict[str, int | None] = {}
+        for kind, cfg in SUPERVISOR_KINDS.items():
+            adopted[kind] = None
+            existing_raw = self.db.get_state(cfg["pid_key"])
+            existing_pid = (
+                int(existing_raw)
+                if existing_raw and existing_raw.strip().isdigit()
+                else None
+            )
+            if existing_pid and _pid_alive(existing_pid):
+                continue  # current record is fine
+
+            # Try supervisor first, then fall back to the bot it would spawn.
+            for module, source_label in (
+                (cfg["module"], "supervisor"),
+                (cfg["bot_module"], "bot"),
+            ):
+                try:
+                    pids = _find_bot_processes(module)
+                except Exception as exc:
+                    logger.warning(
+                        "adopt_running_supervisors: scan for %s failed: %s",
+                        module, exc,
+                    )
+                    continue
+                if len(pids) > 1:
+                    logger.warning(
+                        "adopt_running_supervisors: %d %s processes found, "
+                        "skipping adoption (operator must reconcile manually)",
+                        len(pids), module,
+                    )
+                    break  # ambiguous; do not fall back to bot for this kind
+                if len(pids) == 1:
+                    pid = pids[0]
+                    self.db.set_state(cfg["pid_key"], str(pid))
+                    self.db.set_state(cfg["started_at_key"], _utcnow_iso())
+                    logger.info(
+                        "%s adopted from %s: pid=%d (was unrecorded)",
+                        cfg["label"], source_label, pid,
+                    )
+                    adopted[kind] = pid
+                    break
+        return adopted
+
     def start_all_supervisors(self, live: bool = False) -> dict[str, dict[str, Any]]:
         """Start every supervisor that isn't already running. Best-effort.
 

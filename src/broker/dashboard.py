@@ -1703,10 +1703,14 @@ def _render_basic_hero(
     elif sup_running and not status["is_alive"]:
         bot_label, bot_color = "STARTING", COLOR_WARN
     elif not sup_running and status["is_alive"]:
-        # Heartbeat fresh but our supervisor record says dead — orphan
-        # process. Surface this honestly so the operator knows to investigate
-        # rather than seeing a misleading green LIVE badge.
-        bot_label, bot_color = "ORPHAN", COLOR_DANGER
+        # Heartbeat fresh but no supervisor PID is recorded/alive.  This
+        # happens when the bot was launched manually (terminal) instead of
+        # via the dashboard, or when the bot's supervisor died but the bot
+        # itself is still trading.  The bot is operationally fine — it's
+        # processing bars and writing heartbeats.  The only loss is the
+        # supervisor's auto-restart-on-crash safety net.  Yellow not red:
+        # it's a degraded mode, not a failure.
+        bot_label, bot_color = "RUNNING (no supervisor)", COLOR_WARN
     else:
         bot_label, bot_color = "STOPPED", COLOR_MUTED
 
@@ -2001,6 +2005,10 @@ def main() -> None:
     bus = ControlBus(db)
     jm = JobManager(db)
     jm.reconcile()
+    # Re-bind to supervisors the dashboard didn't spawn (e.g. user launched
+    # `python -m scripts.run_forever` in a terminal). Without this, manual
+    # launches show as ORPHAN despite fresh heartbeats.
+    jm.adopt_running_supervisors()
 
     status = loop_status(db)
     env = env_check()
