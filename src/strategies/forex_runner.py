@@ -720,6 +720,13 @@ class ForexTrendRunner:
         """
         from src.broker.intent import build_intent, write_intent
 
+        # Snapshot halted under the position lock. Without this the method
+        # could write a "long"/"flat" intent that contradicts a halt that
+        # arrived between this thread's checks — the dashboard would then
+        # display direction inconsistent with the actual halted state.
+        with self._position_lock:
+            halted = self._halted
+
         params = self._pair_params.get(symbol, {})
         fast_window = int(params.get("fast_ma_window", 50))
         slow_window = int(params.get("slow_ma_window", 200))
@@ -752,7 +759,7 @@ class ForexTrendRunner:
                 fast_ma_now = 0.0
                 slow_ma_now = 0.0
 
-        if self._halted:
+        if halted:
             intent = build_intent(
                 direction="halted",
                 reason="Forex bot halted (kill switch or MT5 disconnect)",

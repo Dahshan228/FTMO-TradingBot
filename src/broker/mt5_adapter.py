@@ -185,6 +185,17 @@ class MT5Adapter(BrokerAdapter):
         acct = self._retry(self._mt5.account_info)
         if acct is None:
             raise BrokerAPIError(f"account_info returned None: {self._mt5.last_error()}")
+        # Account fields are a snapshot of the local terminal's last sync
+        # with the broker. ``trade_allowed`` is reset by MT5 when the
+        # session disconnects from the FTMO server even while the local
+        # process keeps reporting account_info. Surface the disabled state
+        # so callers (FTMO gates, sizing) can refuse to act on stale equity.
+        if hasattr(acct, "trade_allowed") and not acct.trade_allowed:
+            logger.warning(
+                "MT5 account_info: trade_allowed=False (broker session "
+                "may be disconnected); equity=%.2f may be stale",
+                float(acct.equity),
+            )
         return AccountInfo(
             equity=float(acct.equity),
             cash=float(acct.balance),
@@ -546,13 +557,45 @@ class MT5Adapter(BrokerAdapter):
             f"comment={last_comment!r}"
         )
 
+    def _send_with_retry(self, request: dict, op_name: str):
+        """Run order_send with retry on transient retcodes (REQUOTE/CONNECTION).
+
+        Used by cancel_order and modify_stops; submit_order has its own
+        more elaborate retry path because of magic-based idempotency.
+        """
+        m = self._mt5
+        result = None
+        for attempt in range(self._retry_attempts):
+            result = m.order_send(request)
+            if result is None:
+                if attempt < self._retry_attempts - 1:
+                    time.sleep(self._retry_backoff * (2 ** attempt))
+                    continue
+                return result
+            if result.retcode == m.TRADE_RETCODE_DONE:
+                return result
+            # Transient: retry. Non-transient: return as-is for caller to raise.
+            transient = result.retcode in {
+                m.TRADE_RETCODE_REQUOTE,
+                m.TRADE_RETCODE_CONNECTION,
+            }
+            if not transient:
+                return result
+            if attempt < self._retry_attempts - 1:
+                logger.warning(
+                    f"{op_name} retcode={self._retcode_name(result.retcode)} "
+                    f"({result.comment}) — retry {attempt+1}/{self._retry_attempts}"
+                )
+                time.sleep(self._retry_backoff * (2 ** attempt))
+        return result
+
     def cancel_order(self, order_id: str) -> None:
         m = self._mt5
         request = {
             "action": m.TRADE_ACTION_REMOVE,
             "order": int(order_id),
         }
-        result = m.order_send(request)
+        result = self._send_with_retry(request, op_name=f"cancel_order({order_id})")
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
             last_err = m.last_error()
             retcode = result.retcode if result else -1
@@ -579,7 +622,9 @@ class MT5Adapter(BrokerAdapter):
             "sl": float(sl) if sl is not None else 0.0,
             "tp": float(tp) if tp is not None else 0.0,
         }
-        result = m.order_send(request)
+        result = self._send_with_retry(
+            request, op_name=f"modify_stops({position_ref})"
+        )
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
             last_err = m.last_error()
             retcode = result.retcode if result else -1

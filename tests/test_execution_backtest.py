@@ -473,9 +473,14 @@ def test_eod_close_fires_on_intraday_bars_spanning_two_days():
         f"Expected at least one eod_close trade; got reasons: "
         f"{[t['exit_reason'] for t in result.trades]}"
     )
-    # The eod_close must have fired on a day-2 bar (bar index 4).
-    assert eod_trades[0]["exit_bar"] == 4, (
-        f"eod_close should fire on bar 4 (first bar of day 2), got {eod_trades[0]['exit_bar']}"
+    # E15 fix: eod_close now fills at the LAST bar of the prior session
+    # (bar 3 = last bar of day 1) at that bar's close price, matching the
+    # live loop's "close 15 min before NYSE close" behavior. Previous test
+    # expected bar 4 (next-day open) which baked the overnight gap into
+    # backtest PnL.
+    assert eod_trades[0]["exit_bar"] == 3, (
+        f"eod_close should fire on bar 3 (last bar of day 1), "
+        f"got {eod_trades[0]['exit_bar']}"
     )
 
 

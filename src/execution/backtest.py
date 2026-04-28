@@ -174,15 +174,30 @@ def run_backtest(
 
         # --- EOD force-close (Fix 3) ---
         # On intraday datasets, close any open position when the calendar date
-        # changes. The new bar's open is used as the fill price, matching live
-        # behaviour where the position closes on the first bar of the new day.
+        # changes. Close at the PRIOR bar's close (last bar of the prior
+        # session), NOT this bar's open — live closes 15 min before NYSE
+        # close at the second-to-last bar's close, never holding through the
+        # overnight gap. Closing at this-day's open would book the gap into
+        # backtest PnL, biasing strategies that depend on overnight rallies.
         if force_close_eod and is_intraday and engine.position is not None:
             pos_entry_date = bar_dates.iloc[engine.position.entry_bar]
             if bar_date != pos_entry_date:
                 # Check whether the position has already been partially closed
                 # on a prior bar of the same day — still force-close remainder.
                 eod_prev_log_len = len(engine.trade_log)
-                engine._close_position(i, timestamp, open_, "eod_close")
+                eod_fill_price = (
+                    float(prices_reset.iloc[i - 1]["close"])
+                    if i > 0 else float(open_)
+                )
+                eod_fill_ts = (
+                    prices_reset.iloc[i - 1]["timestamp"]
+                    if i > 0 else timestamp
+                )
+                engine._close_position(i - 1 if i > 0 else i, eod_fill_ts,
+                                        eod_fill_price, "eod_close")
+                # Re-bind ``open_`` for the cost calc so cost notation reflects
+                # the actual fill (not this bar's open which we no longer use).
+                open_ = eod_fill_price
                 eod_cost_fraction = _cost_fraction_for_bar(
                     base_cost_fraction=base_cost_fraction,
                     slip_fraction=slip_fraction,

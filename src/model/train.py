@@ -711,7 +711,18 @@ def tune_hyperparameters(
             params=params,
         )
 
-        sharpes = [m["sharpe"] for m in result["fold_metrics"]]
+        all_fold_metrics = result["fold_metrics"]
+        # Hold out the last 2 folds from the Optuna objective so the gate's
+        # promotion check has fold metrics Optuna never saw. Without this,
+        # the same fold metrics drive both hyperparameter selection and the
+        # gate's "median Sharpe ≥ 0.4" decision — degrees-of-freedom
+        # inflation makes the gate near-trivial for borderline-edge models.
+        # Need ≥3 folds for the holdout to leave any tuning signal.
+        if len(all_fold_metrics) >= 3:
+            tune_metrics = all_fold_metrics[:-2]
+        else:
+            tune_metrics = all_fold_metrics
+        sharpes = [m["sharpe"] for m in tune_metrics]
         if not sharpes:
             return -10.0
         # Penalize cross-fold variance so Optuna favors regime-robust models.
@@ -727,8 +738,11 @@ def tune_hyperparameters(
         # with fewer than MIN_TRADES_PER_FOLD heavily so the optimizer prefers
         # configs that actually trade.
         MIN_TRADES_PER_FOLD = 5
+        # Apply the sparsity penalty against the same TUNING set, not the
+        # held-out folds — otherwise the optimizer would react to fold
+        # outcomes it didn't actually search against.
         sparse_folds = sum(
-            1 for m in result["fold_metrics"]
+            1 for m in tune_metrics
             if m.get("num_trades", 0) < MIN_TRADES_PER_FOLD
         )
         # 0.2 per sparse fold: with 13 folds, 6+ sparse folds wipes out a

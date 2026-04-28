@@ -269,8 +269,18 @@ def _adaptive_thresholds(
 
     thresholds = np.full(len(close), np.nan)
     for i in range(len(close)):
-        m = expanding_median[i]
-        a = atr_vals[i]
+        # Use PRIOR-bar ATR (i-1) for the threshold scaling. Bar i's ATR
+        # already incorporates today's high-low which is part of the same
+        # forward window the label looks at. Shifting by 1 keeps the
+        # threshold strictly causal — same direction-of-causality the live
+        # bot sees (it sets a threshold from yesterday's vol, then waits
+        # to see whether forward returns clear it). Without this shift,
+        # the label uses information slightly correlated with its own
+        # target window.
+        if i == 0:
+            continue
+        m = expanding_median[i - 1]
+        a = atr_vals[i - 1]
         if np.isnan(m) or np.isnan(a) or m == 0:
             continue
         thresholds[i] = base_threshold * (a / m)

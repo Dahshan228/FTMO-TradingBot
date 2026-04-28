@@ -93,14 +93,20 @@ def test_adaptive_returns_valid_labels(spy_bars_for_labels):
 
 
 def test_adaptive_warmup_produces_nan(spy_bars_for_labels):
-    """First atr_window-1 bars should be NaN due to ATR warm-up."""
+    """First atr_window bars should be NaN due to ATR warm-up.
+
+    DT8 fix: thresholds use ATR[i-1] (prior-bar ATR) so the first labelled
+    bar is at index atr_window (not atr_window-1). Rolling(10).mean() first
+    produces a value at index 9; the threshold for label at index i uses
+    ATR[i-1] = ATR[9], so the first labelled index is 10.
+    """
     atr_window = 10
     labels = generate_labels(spy_bars_for_labels, lookahead=4, flat_zone_bps=10, atr_window=atr_window)
-    # Rolling(10).mean() first produces a value at index 9 (0-based),
-    # so indices 0..8 (atr_window - 1) are NaN warm-up.
-    assert labels.iloc[:atr_window - 1].isna().all()
-    # Index atr_window - 1 should have a label (ATR is available)
-    assert labels.iloc[atr_window - 1] in {"UP", "FLAT", "DOWN"}
+    # Indices 0..atr_window-1 (i.e. 0..9) are NaN due to ATR warm-up + 1-bar
+    # threshold shift.
+    assert labels.iloc[:atr_window].isna().all()
+    # Index atr_window (=10) is the first bar with a usable threshold.
+    assert labels.iloc[atr_window] in {"UP", "FLAT", "DOWN"}
 
 
 def test_adaptive_widens_flat_zone_in_high_vol():

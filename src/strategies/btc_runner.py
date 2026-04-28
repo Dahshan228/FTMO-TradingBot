@@ -712,6 +712,12 @@ class BTCTrendRunner:
         """
         from src.broker.intent import build_intent, write_intent
 
+        # Snapshot halted under the position lock — dashboard direction
+        # would otherwise contradict an in-flight halt that flipped the
+        # flag between this thread's checks.
+        with self._position_lock:
+            halted = self._halted
+
         next_check = f"{self._signal_hour:02d}:{self._signal_minute:02d}"
 
         if degraded_reason is not None:
@@ -740,7 +746,7 @@ class BTCTrendRunner:
                 fast_ma_now = 0.0
                 slow_ma_now = 0.0
 
-        if self._halted:
+        if halted:
             intent = build_intent(
                 direction="halted",
                 reason="BTC bot halted (kill switch or MT5 disconnect)",

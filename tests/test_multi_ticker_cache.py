@@ -53,16 +53,21 @@ def test_persist_writes_parquet_and_index(tmp_path):
 
 
 def test_load_round_trip(tmp_path):
-    # Write a cache
+    # Write a cache. _cache_dates must reflect the parquet's actual latest
+    # bar — DT12 cache validation rejects mismatches as evidence of a stale
+    # write. _sample_df produces 5 business days starting 2026-04-01, so the
+    # last bar is 2026-04-07.
+    sample = _sample_df("SPY")
+    latest = pd.Timestamp(sample["timestamp"].max()).date()
     f1 = MultiTickerFetcher(tickers=["SPY"], cache_dir=str(tmp_path))
-    f1._cache = {"SPY": _sample_df("SPY")}
-    f1._cache_dates = {"SPY": date(2026, 4, 20)}
+    f1._cache = {"SPY": sample}
+    f1._cache_dates = {"SPY": latest}
     f1._persist_cache()
 
     # New instance (simulating restart) reads it
     f2 = MultiTickerFetcher(tickers=["SPY"], cache_dir=str(tmp_path))
     assert "SPY" in f2._cache
-    assert f2._cache_dates["SPY"] == date(2026, 4, 20)
+    assert f2._cache_dates["SPY"] == latest
     # Frame round-trips
     assert len(f2._cache["SPY"]) == 5
 

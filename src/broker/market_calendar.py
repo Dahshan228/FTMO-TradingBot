@@ -113,7 +113,12 @@ NYSE_EARLY_CLOSE_DAYS: frozenset[date] = frozenset({
     # 2027
     date(2027, 7, 2),   # Day before Jul 5 observed (Jul 2 is Fri)
     date(2027, 11, 26),
-    date(2027, 12, 23),
+    # NOTE: 2027 has no Christmas Eve early close. Dec 25 is Sat, observed
+    # Fri Dec 24 as a full-day holiday (in NYSE_HOLIDAYS). NYSE convention:
+    # when the observed Christmas falls on Friday, Thursday Dec 23 is a
+    # regular full session, NOT a half-day. The previous date(2027,12,23)
+    # entry was wrong and would have triggered EOD force-close at 13:00 ET
+    # on a normal trading day.
     # 2028 — Dec 24 is Sun so no Christmas Eve half-day
     date(2028, 7, 3),
     date(2028, 11, 24),
@@ -176,6 +181,9 @@ def is_trading_day(d: date) -> bool:
     return d not in NYSE_HOLIDAYS
 
 
+_CALENDAR_EXPIRED_LOGGED = False
+
+
 def trading_days_between(start: date, end: date) -> int:
     """Count NYSE trading days strictly between ``start`` and ``end``.
 
@@ -191,6 +199,7 @@ def trading_days_between(start: date, end: date) -> int:
     """
     if end <= start:
         return 0
+    global _CALENDAR_EXPIRED_LOGGED
     count = 0
     d = start + timedelta(days=1)
     while d <= end:
@@ -201,6 +210,21 @@ def trading_days_between(start: date, end: date) -> int:
             if d.weekday() < 5 and d not in NYSE_HOLIDAYS:
                 count += 1
         except Exception:
+            # First time we cross the calendar coverage end, surface a
+            # warning. Subsequent fallbacks stay silent so we don't flood
+            # the log every tick after 2030 (or whenever the holiday list
+            # ends). _CALENDAR_EXPIRED_LOGGED is module-level on purpose:
+            # the alert should be sticky across calls but not across process
+            # restarts (a restart implies fresh attention).
+            if not _CALENDAR_EXPIRED_LOGGED:
+                _CALENDAR_EXPIRED_LOGGED = True
+                import logging
+                logging.getLogger(__name__).error(
+                    "market_calendar: queried date %s is past holiday "
+                    "coverage; falling back to weekday check (holidays NOT "
+                    "respected). Extend NYSE_HOLIDAYS in market_calendar.py.",
+                    d,
+                )
             if d.weekday() < 5:
                 count += 1
         d += timedelta(days=1)

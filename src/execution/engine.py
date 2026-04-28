@@ -112,6 +112,17 @@ class ExecutionEngine:
         self._partial_profit_threshold = exec_cfg["partial_profit_threshold"]
         self._cooldown_bars = exec_cfg["cooldown_bars"]
         self._cooldown_minutes = exec_cfg["cooldown_minutes"]
+        if self._cooldown_bars == 0 and self._cooldown_minutes == 0:
+            # Both cooldowns disabled allows same-bar entry-after-exit, which
+            # whipsaws hard on stop-out → flip-direction patterns. Surface as
+            # a warning so misconfigurations don't silently ship.
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "Engine cooldown is fully disabled (cooldown_bars=0, "
+                "cooldown_minutes=0) — same-bar reversal is permitted. "
+                "Whipsaw risk during volatile sessions; reconsider unless "
+                "this is a deliberate research configuration."
+            )
         self._time_stop_bars = exec_cfg.get("time_stop_bars", 20)
 
         self._signal_threshold = model_cfg["signal_threshold"]

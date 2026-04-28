@@ -152,13 +152,23 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # train on (and trade off) a fabricated regime label during VIX/SMA outages.
     # NaN here propagates through dropna so the bar is dropped consistently
     # with every other satellite-feed-dependent feature.
-    regime_scores = []
-    for v, c, s in zip(vix_aligned, spy["close"], sma200):
+    # Align all three series on spy.index BEFORE iterating so a misaligned
+    # input (or duplicate index from upstream) raises early instead of being
+    # silently truncated by zip. iloc-by-position keeps the assignment safe
+    # even if any of the three end up with non-matching index ordering.
+    vix_v = vix_aligned.reindex(spy.index)
+    close_v = spy["close"]
+    sma_v = sma200.reindex(spy.index)
+    n = len(spy.index)
+    regime_scores = np.full(n, np.nan, dtype=float)
+    for i in range(n):
+        v = vix_v.iloc[i]
+        c = close_v.iloc[i]
+        s = sma_v.iloc[i]
         if pd.isna(v) or pd.isna(c) or pd.isna(s):
-            regime_scores.append(np.nan)
             continue
         snap = classify(vix=float(v), close=float(c), sma200=float(s))
-        regime_scores.append(_REGIME_SCORE.get(snap.regime, np.nan))
+        regime_scores[i] = _REGIME_SCORE.get(snap.regime, np.nan)
     features["regime_score"] = pd.Series(regime_scores, index=spy.index, dtype=float)
 
     # --- Derived momentum / volatility / range features (14-18) ---

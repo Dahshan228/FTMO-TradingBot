@@ -576,6 +576,7 @@ class LiveTradingLoop:
             def _supervised_order_stream():
                 backoff = 1.0
                 while not self._stop_requested and self._running:
+                    last_run_started = time.monotonic()
                     try:
                         self._order_stream.run()
                     except Exception as exc:
@@ -586,6 +587,13 @@ class LiveTradingLoop:
                         logger.warning("Order stream returned cleanly — reconnecting")
                     if self._stop_requested or not self._running:
                         return
+                    # Reset backoff after a sustained successful run so a
+                    # short reconnect 8 hours into the day doesn't inherit
+                    # the morning's cap-60s wait. Mirrors the pattern in
+                    # scripts/run_forever.py for the supervisor process.
+                    uptime = time.monotonic() - last_run_started
+                    if uptime > 300:  # 5 min of clean run
+                        backoff = 1.0
                     time.sleep(min(backoff, 60))
                     backoff = min(backoff * 2, 60)
 

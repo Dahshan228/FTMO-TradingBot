@@ -209,7 +209,17 @@ class MultiTickerFetcher:
 
             bars[ticker] = df
             self._cache[ticker] = df
-            self._cache_dates[ticker] = today
+            # Track LATEST BAR date, not fetch date. The previous behavior
+            # set _cache_dates[ticker] = today even when the fetch returned
+            # bars whose latest row was from yesterday (yfinance lag). On
+            # the next fetch failure that age=1 cache was reused, but the
+            # actual data was 2+ trading days stale. Falling back to today
+            # on a parse failure preserves prior behavior.
+            try:
+                latest_bar_date = pd.Timestamp(df["timestamp"].max()).date()
+                self._cache_dates[ticker] = latest_bar_date
+            except Exception:
+                self._cache_dates[ticker] = today
 
         self._cached_on = today
         self.last_stale_tickers = stale_this_run
@@ -251,8 +261,22 @@ class MultiTickerFetcher:
                 continue
             try:
                 df = pd.read_parquet(df_path)
+                claimed = date.fromisoformat(iso_date)
+                # Validate the parquet's actual latest-bar date matches the
+                # claim in index.json. A partially-written parquet from a
+                # crashed _persist_cache leaves the file with stale rows
+                # while index.json was rewritten with today's date — using
+                # that combo would feed N-day-old data as "fresh" to the
+                # signal pipeline. Drop on mismatch and force a re-fetch.
+                actual = pd.Timestamp(df["timestamp"].max()).date()
+                if actual < claimed:
+                    logger.warning(
+                        f"Cache mismatch for {ticker}: index claims {claimed} "
+                        f"but parquet's latest bar is {actual} — discarding."
+                    )
+                    continue
                 self._cache[ticker] = df
-                self._cache_dates[ticker] = date.fromisoformat(iso_date)
+                self._cache_dates[ticker] = actual  # use the actual data date
             except Exception as e:
                 logger.warning(f"Could not load cached {ticker} from {df_path}: {e}")
         if self._cache:
