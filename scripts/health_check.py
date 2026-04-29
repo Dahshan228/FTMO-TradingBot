@@ -165,7 +165,7 @@ def main() -> int:
             ],
         }, indent=2))
     else:
-        print(f"{BOLD}=== SPY-TradingBot Health Check ==={RESET}")
+        print(f"{BOLD}=== FTMO Trading Bot Health Check ==={RESET}")
         print(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         if mt5_mod is None:
             print(f"{YELLOW}MT5: NOT CONNECTED (use without --no-mt5 for full check){RESET}")

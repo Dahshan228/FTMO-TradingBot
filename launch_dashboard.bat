@@ -1,5 +1,5 @@
 @echo off
-REM Double-click to start the SPY Trading Bot dashboard.
+REM Double-click to start the FTMO Trading Bot dashboard.
 REM The dashboard is the only control surface you need — it can start and
 REM stop the bot, trigger retrains, refresh the baseline, etc. No other
 REM scripts need to be run manually.
@@ -8,7 +8,7 @@ cd /d "%~dp0"
 
 echo.
 echo ============================================================
-echo SPY Trading Bot Dashboard
+echo FTMO Trading Bot Dashboard
 echo ============================================================
 echo.
 echo Opening dashboard at http://localhost:8501

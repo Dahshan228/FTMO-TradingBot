@@ -391,7 +391,7 @@ def _render_header(config: dict, status: dict) -> None:
         badges.append(_badge(f"ATR FALLBACK{age_str}", COLOR_WARN))
 
     st.markdown(
-        f"<div class='hdr'><h1>SPY Trading Bot</h1>{''.join(badges)}</div>",
+        f"<div class='hdr'><h1>FTMO Trading Bot</h1>{''.join(badges)}</div>",
         unsafe_allow_html=True,
     )
     st.caption(
@@ -1988,7 +1988,7 @@ def _render_advanced_view(
 def main() -> None:
     args = _parse_args()
 
-    st.set_page_config(page_title="SPY Bot Dashboard", layout="wide")
+    st.set_page_config(page_title="FTMO Bot Dashboard", layout="wide")
     st.markdown(_CSS, unsafe_allow_html=True)
 
     try:

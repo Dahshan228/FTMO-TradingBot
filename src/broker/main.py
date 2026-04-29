@@ -204,7 +204,7 @@ def reconcile_startup(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SPY Trading Bot — Live Trading")
+    parser = argparse.ArgumentParser(description="FTMO Trading Bot — Live Trading")
     parser.add_argument("--live", action="store_true", help="Run in live mode (default: paper)")
     args = parser.parse_args()
 
@@ -254,7 +254,7 @@ def main() -> None:
                 f"{display_mode} confirmed via SPY_BOT_LIVE_CONFIRMED env var (non-TTY)"
             )
 
-    logger.info(f"Starting SPY Trading Bot: {display_mode}")
+    logger.info(f"Starting FTMO Trading Bot: {display_mode}")
     logger.info(f"Symbol: {active_symbol(config)}")
     logger.info(f"Timeframe: {get_active_broker_config(config)['timeframe']}")
     logger.info(

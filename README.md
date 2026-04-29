@@ -1,12 +1,15 @@
-# SPY / FTMO Trading Bot
+# FTMO Trading Bot
 
-Algorithmic multi-strategy trading bot. Originally built for SPY swing trading via Alpaca paper; extended into a multi-broker, multi-strategy platform that trades **US500 CFD + BTC** on FTMO MT5 accounts, with full FTMO compliance enforcement.
+Multi-strategy algorithmic trading bot for FTMO MT5 prop accounts. Three independent bots run side-by-side on a shared account, with full FTMO rule compliance baked into the infrastructure (5%/10% loss limits, 30-day inactivity rule, 8-10% stagnation rule, post-target evaluation flow).
 
-Two strategies run side-by-side:
-1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades US500 CFD on FTMO
-2. **BTC Trend** — rule-based 50/200 golden cross with ATR stops, trades BTCUSD on FTMO
+Originally built as a single-symbol SPY swing bot via Alpaca paper; extended into a multi-broker FTMO platform with hardened risk management, dashboard control plane, and persistent equity-curve tracking.
 
-Backtest portfolio (2015-2025, FTMO-safe sizing): **+25.6% gross CAGR / +15.4% live**, worst year -2.5%, best year +269% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while equity LightGBM provides stable baseline alpha.
+Three strategies run side-by-side:
+1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades **US500 CFD** on FTMO
+2. **BTC Trend** — rule-based fast golden cross with ATR stops, trades **BTCUSD** on FTMO
+3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY / GBPUSD** on FTMO
+
+Backtest portfolio (2015-2025, FTMO-safe sizing): **+24.6% gross CAGR / +14.8% live**, worst year -5.3%, best year +118% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha.
 
 ---
 
@@ -161,6 +164,79 @@ Re-run end-to-end via `python -m scripts.combined_backtest` after the **A+B3 con
 **Why the trade-off:** Switched from slow trend (30/150 BTC, 50/200 forex) to fast trend (5/75 BTC, 5/20 forex) on 2026-04-26 after a frequency diagnostic exposed a Sharpe gap. The slow config caught BTC's 2017 parabolic (+620% combined that year — multiplying the account 7×) but had Sharpe 0.34 and max DD 10.1%. Fast config is half the headline income but triple the risk-adjusted return and half the drawdown. For an FTMO funded account where staying funded matters more than peak earnings, smoother is correct. Re-validate via `python -m scripts.scenario_backtest` to see the side-by-side.
 
 **Combined exposure cap (60%) NEVER bound** across 4,686 trading days. Max simultaneous stack 57% (12% BTC + 15% forex + 30% equity). The 3-percentage-point headroom proved right — large enough to never block a legitimate entry, small enough to forbid 4-bot expansion without re-sizing.
+
+---
+
+## FTMO compliance infrastructure
+
+The bot enforces every FTMO US T&C clause that affects a multi-strategy account. The visible safeguards on the dashboard:
+
+### Drawdown band tracker (Clause 12.2.3(b) — 8-10% stagnation)
+
+> *"you maintain a loss in the FTMO Challenge Account in the amount between 8% and 10% (included) of the Initial Simulated Capital for a period longer than thirty (30) calendar days"* → account is terminated.
+
+Sitting at -9% drawdown for 30 days terminates the account regardless of whether you breach -10%. This is a separate failure mode from the daily/overall loss limits.
+
+The dashboard's Performance section shows a **drawdown band pill**:
+
+| Band | Drawdown | Status |
+|---|---|---|
+| Green | DD < 5% | Safe |
+| Yellow | 5% ≤ DD < 8% | Watching |
+| Orange | DD ≥ 8%, days_in_danger < 20 | Recovery window |
+| Red | DD ≥ 8%, days_in_danger ≥ 20 | Termination imminent |
+
+Auto-flatten at -8% would lock realized losses and stop trading — that's exactly how the stagnation rule terminates accounts. The right behavior is to alert and let the bots keep grinding toward recovery. The daily snapshot job sends a Discord one-shot when DD crosses into the orange band, with an escalating message when it reaches red.
+
+### Inactivity tracker (Clause 12.2.3(a) — 30-day no-trade rule)
+
+> *"you do not open at least one simulated trade on the Trading Platform for a period of thirty (30) consecutive calendar days"* → account is terminated.
+
+Slow trend-followers can hold a single position for 60+ days without opening anything new. Holding doesn't reset the timer — only NEW entries do. The dashboard shows a **days-since-last-entry pill**:
+
+| Band | Days since last entry | Status |
+|---|---|---|
+| Green | < 15 days | Safe |
+| Yellow | 15-25 days | Watching |
+| Red | 25+ days | Open a trade or account terminates |
+
+Reads from `closed_trades.open_time` + currently-open position records in `state` table. Equity bot adds ~25-40 trades/year which usually backfills BTC/forex gaps; backtest had 41 instances of >30-day BTC+forex-only gaps over 13 years (12.9% of windows), but combined with the equity bot the realistic risk drops to ~1-3% per 30-day window.
+
+You **cannot** open a fake trade just to reset the timer — FTMO explicitly detects this ("performing simulated trades designed to circumvent this rule will be deemed to fulfill this condition").
+
+### Daily snapshot job
+
+`scripts/daily_snapshot.py` runs once a day at 17:00 ET (1h after NYSE close, after MT5 settles) inside the equity bot's APScheduler. It writes two append-only tables:
+
+- **`daily_snapshots`** — one row per date per provider with balance, equity, margin used/free/level, open P/L, # positions
+- **`closed_trades`** — one row per closed MT5 position (idempotent on `position_id`), pulled from `mt5.history_deals_get()`
+
+Without this, MT5's terminal history is the only ledger of account performance — there's no way to reconstruct an equity curve, compute live-vs-backtest divergence, or audit which strategy made the money.
+
+The snapshot also feeds the FTMO drawdown tracker and triggers the Discord stagnation alert.
+
+### Performance dashboard section
+
+Reads from `daily_snapshots` and `closed_trades`. Shows:
+- Headline KPIs: closed trades, win rate, total P/L, expectancy, best/worst trade
+- 90-day equity curve (line chart) — balance + equity overlaid
+- Per-symbol breakdown (trades, win rate, total P/L, expectancy)
+- Recent closed trades table from MT5 history
+
+This is the real performance view; the legacy `trades` table isn't written by production paths (BTC/forex bots write directly to MT5).
+
+### Request FTMO Evaluation control
+
+Clause 5.8.6: *"We have no obligation to evaluate a phase of the FTMO Challenge if you have not closed all simulated trades and pending orders."* When you cross the profit target, every position must be flat to be evaluated.
+
+Dashboard → Danger Zone → **Request FTMO Evaluation** button. Type YES → broadcasts `close_position` + `pause` to all 3 bots. Once positions are flat, request the phase evaluation in your FTMO client area.
+
+### Pre-purchase checklist
+
+Before buying a paid Challenge:
+1. **Confirm in writing with FTMO US support** that automated trading via your own custom code on your own infrastructure satisfies Clause 7.2 ("personal use only"). The original FTMO is famously EA-friendly but the US arm (JV Prop Corporation) has stricter wording.
+2. **FTMO Swing, not Standard** — your forex and BTC bots hold positions over weekends. FTMO Standard restricts weekend holds; Swing explicitly allows them. The lower 1:30 leverage on Swing is not a constraint at our sizes (3-4% margin used).
+3. **2-Step over 1-Step** for slow trend strategies — 1-Step has 3% daily loss (zero buffer above our internal 3% kill) and EOD trailing drawdown (punishes any pullback after gains). 2-Step has 5% daily and static 10% drawdown — much friendlier to slow strategies.
 
 ---
 
@@ -408,13 +484,15 @@ scripts/
   run_forever_forex.py               # Forex supervisor
   _supervisor_common.py              # Shared MT5-health / restart helpers
   preflight.py                       # 56 launch-readiness checks
+  health_check.py                    # 14 operational checks (CLI: python -m scripts.health_check)
+  daily_snapshot.py                  # MT5 account + closed-trade snapshot (runs daily at 17:00 ET)
   forex_param_sweep.py               # One-off: re-run the forex 4-D parameter sweep
   retrain_scheduler.py               # Scheduled retraining
 config/
   settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 1100+ tests across all modules
+tests/                               # 1272 tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
   superpowers/plans/                 # Implementation plans (incl. forex bot)
@@ -553,11 +631,12 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1100+ tests
+pytest tests/                       # all 1272 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests
 pytest tests/test_job_manager*.py   # multi-bot supervisor dispatch tests
+pytest tests/test_daily_snapshot.py # daily snapshot + closed-trade rollup tests
 ```
 
 Coverage spans: data fetcher, feature engine, labels, training, prediction, validation, execution engine, sizing, stops, risk manager, FTMO compliance, **combined exposure (multi-bot incl. forex)**, all broker adapters (Alpaca + MT5 + mocks; **MT5 multi-symbol routing**), live loop (Alpaca + MT5 paths), bar streams, order streams, state persistence, news gate, mode taxonomy, **BTC + forex strategies + runners**, dashboard data (incl. forex panel + Discord forex formatting), **multi-bot job manager + supervisor scripts**, control bus.
@@ -640,6 +719,29 @@ Either (a) no golden cross is active on any configured pair, (b) entry blocked b
 
 ### "No symbol matching pattern *EURUSD.sim*" error at forex bot startup
 You're on a funded server with `.sim` symbols still in config. Run preflight (`python -m scripts.preflight`) — the funded-symbol guard will list every offending entry. See the **Demo → Funded symbol migration checklist** above.
+
+### "MissingTickerError: compute_features missing required tickers: ['SPY']"
+The equity bot's signal pipeline expects the dict key `SPY`, but when `provider=mt5` the fetcher pulls the primary ticker as `US500.sim` (or whatever `broker.mt5.symbol` is configured to). `_fetch_multi` now aliases the MT5 primary symbol back to `SPY` after a successful fetch — if you see this error, your bot process is running pre-fix code: stop and restart it.
+
+### Dashboard says ORPHAN / "RUNNING (no supervisor)"
+Bot process is alive (heartbeat fresh) but no supervisor PID is recorded as running. This happens when (a) the bot was launched in a terminal manually, (b) the supervisor crashed earlier and the bot kept running, or (c) the dashboard was restarted while bots were already running. The bot is operationally fine — only the auto-restart safety net is missing.
+
+To restore full supervisor coverage: dashboard → Stop All → Start All. (You can't simply launch a supervisor on top of running bots — it would spawn duplicate bots.)
+
+### Stop All button "buggy" / dashboard shows bots running after Stop
+Was a Windows-specific bug in `_pid_alive` where `os.kill(dead_pid, 0)` raised `SystemError` (instead of the expected `OSError`), crashing the post-kill state cleanup. Fixed by catching `SystemError` too. If you're on a build before the fix, you can manually clear stale supervisor PIDs:
+```sh
+sqlite3 data/trading.db "UPDATE state SET value='' WHERE key IN ('supervisor_pid','btc_supervisor_pid','forex_supervisor_pid','supervisor_started_at','btc_supervisor_started_at','forex_supervisor_started_at')"
+```
+
+### "FTMO drawdown crossed -8% threshold" Discord alert
+Daily snapshot job detected equity ≥ 8% below initial balance. The bots keep trading — that's intentional, since auto-flattening at -8% would lock realized losses + halt entries, which is exactly how FTMO Clause 12.2.3(b) terminates accounts. Check the dashboard's drawdown band pill: orange = recoverable, red = day 20+ of the 30-day timer (manual review required).
+
+### "FTMO inactivity" pill turning red on dashboard
+No bot has opened a new trade in 25+ days. Clause 12.2.3(a) terminates the account at 30 days. You **cannot** open a fake trade to reset the timer (FTMO detects and penalizes this). Either wait for a genuine signal or accept that the strategy mix isn't producing entries this period.
+
+### Daily snapshot table empty
+Either (a) the equity bot hasn't run a full 17:00 ET cycle yet, or (b) MT5 wasn't reachable at snapshot time. Run manually: `python -m scripts.daily_snapshot`. Idempotent — safe to re-run.
 
 ---
 
