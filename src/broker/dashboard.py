@@ -57,7 +57,7 @@ from src.broker.dashboard_data import (
     spy_intraday_bars,
     system_status,
 )
-from src.broker.job_manager import JobManager
+from src.broker.job_manager import JobManager, SUPERVISOR_KINDS
 from src.config import load_config
 from src.data.database import Database
 
@@ -762,13 +762,33 @@ def _render_all_bots_card(jm: JobManager, *, is_live_mode: bool) -> None:
             disabled=all_running, key="bots_start_all", type="primary",
         ):
             try:
-                results = jm.start_all_supervisors(live=is_live_mode)
-                started = [r["label"] for r in results.values() if r["running"]]
-                failed = [r["label"] for r in results.values() if not r["running"]]
-                if started:
-                    st.success(f"Started: {', '.join(started)}")
-                if failed:
-                    st.error(f"Failed to start: {', '.join(failed)}")
+                # Stream per-bot progress via st.status. Without this, the
+                # dashboard appears frozen for ~5-15s while supervisors spawn —
+                # operators clicked Start All twice thinking it didn't fire.
+                results: dict[str, dict] = {}
+                with st.status("Starting all bots...", expanded=True) as status:
+                    for kind, cfg in SUPERVISOR_KINDS.items():
+                        status.write(f"Starting {cfg['label']}...")
+                        results[kind] = jm.start_supervisor(
+                            live=is_live_mode, kind=kind,
+                        )
+                        ok = results[kind]["running"]
+                        status.write(
+                            f"  {cfg['label']}: {'running' if ok else 'FAILED'}"
+                        )
+                    started = [r["label"] for r in results.values() if r["running"]]
+                    failed = [r["label"] for r in results.values() if not r["running"]]
+                    if failed:
+                        status.update(
+                            label=f"Started {len(started)}/{len(results)} "
+                            f"(failed: {', '.join(failed)})",
+                            state="error", expanded=True,
+                        )
+                    else:
+                        status.update(
+                            label=f"All {len(started)} bots started",
+                            state="complete", expanded=False,
+                        )
                 st.rerun()
             except Exception as exc:
                 st.error(f"Start All failed: {exc}")
@@ -778,8 +798,45 @@ def _render_all_bots_card(jm: JobManager, *, is_live_mode: bool) -> None:
             disabled=not any_running, key="bots_stop_all",
         ):
             try:
-                jm.stop_all_supervisors()
-                st.success("Stop All requested")
+                # Stop is the slow one — up to 15 s grace per bot before SIGKILL,
+                # so all-three takes 30-45 s in the worst case. Without per-bot
+                # progress the dashboard looks frozen and operators have clicked
+                # Stop All multiple times during that window. st.status streams
+                # each bot's transition so the UI stays honest.
+                with st.status("Stopping all bots...", expanded=True) as status:
+                    for kind, cfg in SUPERVISOR_KINDS.items():
+                        sup = jm.supervisor_status(kind=kind)
+                        if not sup["running"]:
+                            status.write(f"  {cfg['label']}: already stopped")
+                            continue
+                        status.write(
+                            f"Stopping {cfg['label']} (pid {sup['pid']}, "
+                            f"up to 15s grace)..."
+                        )
+                        jm.stop_supervisor(kind=kind)
+                        post = jm.supervisor_status(kind=kind)
+                        if post["running"]:
+                            status.write(
+                                f"  {cfg['label']}: STILL RUNNING — kill failed"
+                            )
+                        else:
+                            status.write(f"  {cfg['label']}: stopped")
+                    final = jm.all_supervisor_status()
+                    still_alive = [
+                        SUPERVISOR_KINDS[k]["label"]
+                        for k, s in final.items() if s["running"]
+                    ]
+                    if still_alive:
+                        status.update(
+                            label=f"Stop All partial — still running: "
+                            f"{', '.join(still_alive)}",
+                            state="error", expanded=True,
+                        )
+                    else:
+                        status.update(
+                            label="All bots stopped",
+                            state="complete", expanded=False,
+                        )
                 st.rerun()
             except Exception as exc:
                 st.error(f"Stop All failed: {exc}")
@@ -810,8 +867,25 @@ def _render_all_bots_card(jm: JobManager, *, is_live_mode: bool) -> None:
                 disabled=not sup["running"], key=f"bot_stop_{kind}",
             ):
                 try:
-                    jm.stop_supervisor(kind=kind)
-                    st.success(f"{sup['label']} stop requested")
+                    # Per-bot stop also takes up to 15s; same UX problem as
+                    # Stop All. st.status keeps the operator in the loop.
+                    with st.status(
+                        f"Stopping {sup['label']} (up to 15s grace)...",
+                        expanded=True,
+                    ) as status:
+                        jm.stop_supervisor(kind=kind)
+                        post = jm.supervisor_status(kind=kind)
+                        if post["running"]:
+                            status.update(
+                                label=f"{sup['label']}: STILL RUNNING — "
+                                "kill failed",
+                                state="error",
+                            )
+                        else:
+                            status.update(
+                                label=f"{sup['label']} stopped",
+                                state="complete", expanded=False,
+                            )
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Stop failed: {exc}")
