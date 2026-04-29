@@ -430,6 +430,17 @@ class LiveTradingLoop:
             id="daily_snapshot",
             misfire_grace_time=3600,
         )
+        # Daily state-DB backup. Fires 30 min after the snapshot so today's
+        # snapshot row is captured in the backup. trading.db holds every
+        # operational decision (positions, FTMO baseline, control commands,
+        # closed_trades, daily_snapshots) — corruption or accidental delete
+        # wipes the ledger. Backup retains 14 days, idempotent same-day.
+        scheduler.add_job(
+            self._daily_db_backup,
+            CronTrigger(hour=17, minute=30, timezone=self._tz),
+            id="daily_db_backup",
+            misfire_grace_time=3600,
+        )
         if self._calendar_updater is not None:
             scheduler.add_job(
                 self._refresh_calendar,
@@ -3297,6 +3308,32 @@ class LiveTradingLoop:
             self._maybe_alert_ftmo_stagnation(dd_state)
         except Exception:
             logger.exception("Daily snapshot failed")
+
+    def _daily_db_backup(self) -> None:
+        """Copy trading.db to data/backups/trading_YYYY-MM-DD.db. Best-effort.
+
+        Uses sqlite3's online-backup API so concurrent writers (this bot,
+        BTC/forex bots) are handled correctly without stopping anything.
+        Failure is logged but never raises — losing today's backup is bad,
+        but disrupting trading to fix it is worse.
+        """
+        try:
+            from pathlib import Path as _Path
+            from scripts.backup_state_db import run as run_backup
+        except ImportError as exc:
+            logger.warning("DB backup skipped — import failed: %s", exc)
+            return
+        try:
+            db_path = _Path(self._config["data"]["db_path"])
+            backup_dir = db_path.parent / "backups"
+            result = run_backup(db_path, backup_dir)
+            if result.get("backed_up"):
+                logger.info(
+                    "State DB backed up to %s (%d bytes); pruned %d old backups",
+                    result["dest"], result["size_bytes"], len(result.get("pruned", [])),
+                )
+        except Exception:
+            logger.exception("Daily DB backup failed")
 
     def _maybe_alert_ftmo_stagnation(self, dd_state: dict) -> None:
         """Send a Discord alert if drawdown is in the 8-10% danger band.

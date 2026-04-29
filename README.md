@@ -414,15 +414,11 @@ src/
     database.py                      # SQLite WAL storage
     fetcher.py                       # yfinance historical data
     backfill.py                      # Bulk backfill (--primary supported)
-    intraday_backfill.py             # MT5 intraday bars (M5/M15/M30/H1)
-    intraday_fetcher.py              # not currently used (intraday explored, not deployed)
     mt5_fetcher.py                   # MT5 historical wrapper
   features/
     engine.py                        # 22 daily features (cross-asset, regime, options-implied)
     labels.py                        # ATR-adaptive 3-class labels
     regime.py                        # Market regime classifier
-    intraday_engine.py               # Intraday features (built but no edge found in v1 tests)
-    intraday_labels.py               # Intraday labels
   model/
     train.py                         # LightGBM training + walk-forward CV + Optuna
     predict.py                       # Signal score from class probs
@@ -432,9 +428,6 @@ src/
     baseline.py                      # Drift baseline persistence
     compute_baseline.py              # CLI: python -m src.model.compute_baseline
     run_training.py                  # Full training + atomic promote (--primary supported)
-    run_intraday_training.py         # Intraday training pipeline (built but unused)
-    meta_label.py                    # Meta-labeling (Lopez de Prado) — built but didn't generalize on this data
-    run_metalabel_training.py        # Meta-labeling CLI
   execution/
     sizing.py                        # Kelly sizing + adaptive threshold
     stops.py                         # ATR SL/TP/trailing/partial/time stops
@@ -485,7 +478,8 @@ scripts/
   _supervisor_common.py              # Shared MT5-health / restart helpers
   preflight.py                       # 56 launch-readiness checks
   health_check.py                    # 14 operational checks (CLI: python -m scripts.health_check)
-  daily_snapshot.py                  # MT5 account + closed-trade snapshot (runs daily at 17:00 ET)
+  daily_snapshot.py                  # MT5 account + closed-trade snapshot (runs daily at 17:00 ET; redundant from BTC + forex bots at 22:05/22:10 UTC)
+  backup_state_db.py                 # Daily SQLite backup to data/backups/, 14-day retention (runs at 17:30 ET)
   forex_param_sweep.py               # One-off: re-run the forex 4-D parameter sweep
   retrain_scheduler.py               # Scheduled retraining
 config/

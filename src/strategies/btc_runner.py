@@ -211,6 +211,23 @@ class BTCTrendRunner:
             id="btc_mt5_health",
         )
 
+        # Daily snapshot redundancy: also fires from BTC bot at 22:05 UTC
+        # (≈ 17:05 ET), 5 min offset from equity bot to avoid simultaneous
+        # MT5 history fetches. Snapshot writes are idempotent (PK on
+        # snapshot_date+provider, position_id) so duplicate runs from
+        # multiple bots same day are safe — first writer wins on closed
+        # trades, last writer wins on the day's account-state row. Without
+        # this, an equity bot crash would silently stop the ledger even
+        # while BTC + forex keep trading.
+        scheduler.add_job(
+            self._daily_snapshot,
+            "cron",
+            hour=22,
+            minute=5,
+            id="btc_daily_snapshot",
+            misfire_grace_time=3600,
+        )
+
         self._running = True
         try:
             scheduler.start()
@@ -233,6 +250,30 @@ class BTCTrendRunner:
             return
         logger.info("BTCTrendRunner: daily signal check at %s UTC", datetime.now(timezone.utc).strftime("%H:%M"))
         self._check_signal(log_bars=True)
+
+    def _daily_snapshot(self) -> None:
+        """Snapshot account state + closed trades. Best-effort; never raises.
+
+        Redundant with the equity bot's own snapshot job — both bots write
+        to the same idempotent tables. If equity is down (which has happened
+        multiple times during paper testing) BTC + forex keep the ledger
+        flowing on their own.
+        """
+        try:
+            from scripts.daily_snapshot import run as run_snapshot
+            import MetaTrader5 as mt5
+        except ImportError as exc:
+            logger.warning("BTC daily snapshot skipped — import failed: %s", exc)
+            return
+        try:
+            result = run_snapshot(self._state._db, mt5)
+            if result.get("snapshot_written"):
+                logger.info(
+                    "BTC daily snapshot persisted: %d new closed trades",
+                    result.get("trades_inserted", 0),
+                )
+        except Exception:
+            logger.exception("BTC daily snapshot failed")
 
     def _check_mt5_connection(self) -> None:
         """H3: Periodic MT5 connection health check (every 60 s).
