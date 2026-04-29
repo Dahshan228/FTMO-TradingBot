@@ -45,12 +45,16 @@ class TestNormalizeEventName:
 
 
 class TestFMPProvider:
-    def test_fetch_filters_us_and_high(self):
+    def test_fetch_filters_relevant_countries_and_high(self):
+        """Default country set includes US + forex centrals (JP, GB, UK, EU).
+        Non-default countries (e.g. CN) and non-high impacts must be dropped.
+        """
         fake_response = [
             {"event": "CPI", "date": "2026-05-13 08:30:00", "country": "US", "impact": "High"},
-            {"event": "GDP", "date": "2026-05-15 09:30:00", "country": "UK", "impact": "High"},
+            {"event": "BoE Rate Decision", "date": "2026-05-15 09:30:00", "country": "UK", "impact": "High"},
             {"event": "Retail Sales", "date": "2026-05-15 10:00:00", "country": "US", "impact": "Medium"},
             {"event": "Nonfarm Payrolls", "date": "2026-06-05 08:30:00", "country": "US", "impact": "High"},
+            {"event": "China PMI", "date": "2026-05-20 02:00:00", "country": "CN", "impact": "High"},
         ]
         mock_resp = MagicMock(status_code=200)
         mock_resp.json.return_value = fake_response
@@ -60,17 +64,57 @@ class TestFMPProvider:
             provider = FMPProvider(api_key="test_key")
             events = provider.fetch(date(2026, 5, 1), date(2026, 6, 30))
 
-        assert len(events) == 2
+        # CPI (US-high) + BoE Rate Decision (UK-high) + NFP (US-high) = 3.
+        # Retail Sales (US-medium) and China PMI (CN-high, not in default set)
+        # must be dropped.
+        assert len(events) == 3
         names = {e["event"] for e in events}
-        assert names == {"CPI", "NFP"}
+        assert names == {"CPI", "BoE Rate Decision", "NFP"}
         for e in events:
             assert e["impact"] == "high"  # normalized to lowercase
             assert "date" in e and "time" in e
+            assert "country" in e  # new: each event tagged with country
         # URL should include both dates and api key
         called_url = mock_get.call_args[0][0]
         assert "from=2026-05-01" in called_url
         assert "to=2026-06-30" in called_url
         assert "apikey=test_key" in called_url
+
+    def test_fetch_explicit_country_filter_overrides_default(self):
+        """Explicit countries arg lets callers narrow the set (e.g. equity-only)."""
+        fake_response = [
+            {"event": "CPI", "date": "2026-05-13 08:30:00", "country": "US", "impact": "High"},
+            {"event": "BoJ Rate", "date": "2026-05-15 03:00:00", "country": "JP", "impact": "High"},
+        ]
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = fake_response
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("src.broker.calendar_updater.requests.get", return_value=mock_resp):
+            # US-only — should drop the JP event
+            provider = FMPProvider(api_key="k", countries=frozenset({"US"}))
+            events = provider.fetch(date(2026, 5, 1), date(2026, 5, 31))
+
+        assert len(events) == 1
+        assert events[0]["event"] == "CPI"
+        assert events[0]["country"] == "US"
+
+    def test_fetched_events_carry_country_field(self):
+        """Each persisted event must include the source country for debugging
+        — operator can query 'why did the gate block at 03:00 ET?' and see JP.
+        """
+        fake = [
+            {"event": "BoJ Rate", "date": "2026-05-15 03:00:00", "country": "JP", "impact": "High"},
+        ]
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = fake
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("src.broker.calendar_updater.requests.get", return_value=mock_resp):
+            provider = FMPProvider(api_key="k")
+            events = provider.fetch(date(2026, 5, 1), date(2026, 5, 31))
+
+        assert events[0]["country"] == "JP"
 
     def test_fetch_returns_empty_on_http_error(self):
         mock_resp = MagicMock(status_code=500)

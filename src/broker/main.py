@@ -208,14 +208,27 @@ def main() -> None:
     parser.add_argument("--live", action="store_true", help="Run in live mode (default: paper)")
     args = parser.parse_args()
 
+    # RotatingFileHandler caps each bot log at 10 MB × 10 backups (100 MB max).
+    # Plain FileHandler appends forever — a bot running for months would
+    # eventually consume the disk. Rotation is transparent to callers.
+    from logging.handlers import RotatingFileHandler
+    _file_handler = RotatingFileHandler(
+        "trading.log", maxBytes=10_000_000, backupCount=10, encoding="utf-8",
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler("trading.log"),
+            _file_handler,
         ],
     )
+    # APScheduler logs every job tick at INFO — heartbeat (10s), control_poll
+    # (5s), shutdown_check (5s), drift_check (60min), etc. That floods
+    # trading.log so real signal noise disappears. Raise APScheduler to
+    # WARNING; the LiveTradingLoop logger keeps INFO for actionable events.
+    logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)
     logger = logging.getLogger(__name__)
 
     config = load_config()

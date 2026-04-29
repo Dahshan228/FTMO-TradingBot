@@ -67,14 +67,28 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # RotatingFileHandler caps btc_trading.log at 10 MB × 10 backups
+    # (100 MB max). Plain FileHandler grows unbounded — a bot running for
+    # months eventually fills the disk.
+    from logging.handlers import RotatingFileHandler
+    _btc_file_handler = RotatingFileHandler(
+        "btc_trading.log", maxBytes=10_000_000, backupCount=10, encoding="utf-8",
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler("btc_trading.log"),
+            _btc_file_handler,
         ],
     )
+    # APScheduler logs every job run at INFO ("Running job ...", "Job ...
+    # executed successfully") which floods the bot log with one heartbeat
+    # entry every 10s — making real signal noise impossible to find. Raise
+    # to WARNING so only failures and misfires surface; the trading-loop
+    # logger keeps its own INFO-level entries for actionable events.
+    logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)
 
     config = load_config()
     config = _build_config_with_btc_mode(config, live=args.live)

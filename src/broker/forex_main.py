@@ -62,14 +62,25 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # RotatingFileHandler caps forex_trading.log at 10 MB × 10 backups
+    # (100 MB max). Plain FileHandler grows unbounded — a bot running for
+    # months eventually fills the disk.
+    from logging.handlers import RotatingFileHandler
+    _forex_file_handler = RotatingFileHandler(
+        "forex_trading.log", maxBytes=10_000_000, backupCount=10, encoding="utf-8",
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler("forex_trading.log"),
+            _forex_file_handler,
         ],
     )
+    # APScheduler INFO-level logs flood every 5s control-poll; quiet to
+    # WARNING so only real failures appear in forex_trading.log.
+    logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler.scheduler").setLevel(logging.WARNING)
 
     config = load_config()
     config = _build_config_with_forex_mode(config, live=args.live)

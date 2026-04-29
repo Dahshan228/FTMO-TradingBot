@@ -156,3 +156,6 @@ catboost_info/
 CLAUDE.md
 /docs/superpowers
 mt5_smoke.log
+trading.log.1
+btc_trading.log.1
+forex_trading.log.1

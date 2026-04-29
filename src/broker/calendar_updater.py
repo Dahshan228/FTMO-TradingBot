@@ -2,9 +2,13 @@ from __future__ import annotations
 
 """Automated economic calendar refresh.
 
-Pulls high-impact US macro events from a provider (default: Financial Modeling Prep)
-and merges them into `config/economic_calendar.json`. Events outside the requested
-window are preserved so partial refreshes never lose far-future entries.
+Pulls high-impact macro events from a provider (default: Financial Modeling Prep)
+and merges them into `config/economic_calendar.json`. By default we include US
+plus the major forex-relevant central banks (BoJ, BoE, ECB) so the news gate
+can protect both the equity bot (US events) and the forex bot (which trades
+JPY/GBP/EUR pairs and is exposed to those central-bank decisions). Events
+outside the requested window are preserved so partial refreshes never lose
+far-future entries.
 
 Fails closed: any fetch/parse error leaves the existing calendar untouched so
 `NewsGate` never loses its data.
@@ -25,6 +29,15 @@ import requests
 # fetches convert to ET before writing.
 _FMP_SOURCE_TZ = ZoneInfo("UTC")
 _PERSIST_TZ = ZoneInfo("America/New_York")
+
+# Countries whose high-impact events go into the calendar. US for the equity
+# LightGBM bot; JP/GB/UK/EU for the forex bot's pairs (USDJPY, GBPJPY, GBPUSD)
+# which are highly sensitive to BoJ, BoE, and ECB decisions. We include both
+# "GB" (ISO) and "UK" because providers vary on which they use. Including
+# non-US events does NOT meaningfully over-protect the equity bot because
+# most foreign central-bank announcements occur outside NYSE cash hours
+# (BoJ ~03:00 ET, ECB/BoE pre-market) when the equity bot is flat anyway.
+_DEFAULT_COUNTRIES = frozenset({"US", "JP", "GB", "UK", "EU"})
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +88,10 @@ class FMPProvider(CalendarProvider):
     BASE_URL = "https://financialmodelingprep.com/stable/economic-calendar"
     TIMEOUT = 10
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str,
+                 countries: frozenset[str] | None = None) -> None:
         self._api_key = api_key
+        self._countries = countries if countries is not None else _DEFAULT_COUNTRIES
 
     def fetch(self, start: date, end: date) -> list[dict]:
         url = (f"{self.BASE_URL}?from={start.isoformat()}"
@@ -91,7 +106,8 @@ class FMPProvider(CalendarProvider):
 
         events: list[dict] = []
         for entry in raw:
-            if entry.get("country") != "US":
+            country = entry.get("country", "")
+            if country not in self._countries:
                 continue
             impact = str(entry.get("impact", "")).lower()
             if impact != "high":
@@ -116,6 +132,7 @@ class FMPProvider(CalendarProvider):
                 "event": normalize_event_name(entry.get("event", "")),
                 "impact": "high",
                 "timezone": "America/New_York",
+                "country": country,
             })
         return events
 

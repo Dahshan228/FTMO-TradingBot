@@ -2108,6 +2108,50 @@ class TestComputeSignal:
         assert -1.0 <= score <= 1.0
         fetcher_mock.fetch.assert_called_once()
 
+    def test_mt5_path_with_us500_alias_produces_valid_signal(self, tmp_path):
+        """End-to-end MT5 mode test: fetcher returns US500.sim-keyed dict,
+        _fetch_multi aliases to SPY, compute_features succeeds, predict_signal
+        returns a valid score. Catches the kind of MissingTickerError bug
+        that slipped past CI for 4 days because no integration test exercised
+        the MT5 path. If anyone breaks the alias rename, this test fails BEFORE
+        the bot ever ships to live MT5.
+        """
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+        model_path = _train_tiny_model(tmp_path)
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        # Build the fetcher payload exactly as MultiTickerFetcher would when
+        # broker.mt5.symbol replaces tickers[0]: primary symbol is US500.sim
+        # (keyed under that name), macros use their canonical names.
+        bars = _multi_ticker_bars()
+        bars["US500.sim"] = bars.pop("SPY")
+        fetcher_mock = MagicMock()
+        fetcher_mock.fetch.return_value = bars
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            model_path=str(model_path),
+            multi_ticker_fetcher=fetcher_mock,
+        )
+        score = loop._compute_signal(None)
+        assert isinstance(score, float)
+        assert -1.0 <= score <= 1.0
+        # Must NOT have fallen back to 0.0 — that's the symptom of the bug.
+        # A model genuinely producing 0.0 is improbable enough that flagging
+        # it is fine here; the deterministic seed in _multi_ticker_bars
+        # produces non-zero scores for the tiny model.
+        assert score != 0.0
+
     def test_returns_zero_when_fetch_fails(self, tmp_path):
         config = _make_config()
         model_path = _train_tiny_model(tmp_path)
