@@ -627,6 +627,36 @@ class TestDailyATR:
         call_args = loop._notifier.send_error.call_args
         assert "ATR" in call_args.args[0] or "ATR" in str(call_args.kwargs)
 
+    def test_mt5_mode_finds_atr_via_original_symbol_key(self):
+        """When provider=mt5 the fetcher returns data keyed under the MT5
+        symbol (e.g. ``US500.sim``). ``_fetch_multi`` aliases that to ``SPY``
+        for the feature engine, but ``_daily_atr`` looks up ``self._symbol``
+        — which is ``US500.sim``. A previous pop()-style alias rename made
+        ATR fail-closed with "fetcher returned no SPY data" because the
+        original key was gone. This test pins down both keys must remain
+        accessible after _fetch_multi.
+        """
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+        daily = self._make_daily()
+
+        class MT5Fetcher:
+            def fetch(self_inner):
+                # MT5 fetcher keys the primary under the MT5 symbol.
+                return {"US500.sim": daily}
+
+        loop = self._make_loop(
+            config, MockAdapter(equity=100_000), fetcher=MT5Fetcher(),
+        )
+        atr = loop._daily_atr()
+        # All daily TRs = max(10, |5|, |-5|) = 10 → ATR = 10.
+        assert atr == pytest.approx(10.0, rel=1e-3)
+        # And the SPY alias must also be present for compute_features.
+        result = loop._fetch_multi()
+        assert "SPY" in result
+        assert "US500.sim" in result
+
 
 class TestFillAwareCommit:
     """_execute_action must only return True after fill is confirmed."""
@@ -1393,7 +1423,12 @@ class TestFetchMultiMT5Alias:
             "_label": [label] * 5,
         })
 
-    def test_mt5_provider_renames_us500_to_spy(self):
+    def test_mt5_provider_aliases_us500_to_spy_and_keeps_original(self):
+        """Both keys must exist after the alias: SPY for the feature engine
+        and the original MT5 symbol for _daily_atr (which looks up by
+        ``self._symbol``). A previous pop()-style rename served features but
+        silently broke ATR with "fetcher returned no SPY data". Keep both.
+        """
         config = _make_config()
         config["broker"]["provider"] = "mt5"
         config["broker"]["mt5"] = {"symbol": "US500.sim"}
@@ -1408,8 +1443,12 @@ class TestFetchMultiMT5Alias:
         loop = self._make_loop(config, MT5Fetcher())
         result = loop._fetch_multi()
 
-        assert "SPY" in result, "primary should be aliased to SPY"
-        assert "US500.sim" not in result, "original MT5 key should be removed"
+        assert "SPY" in result, "feature-engine alias must be present"
+        assert "US500.sim" in result, (
+            "original MT5 key must remain so _daily_atr finds the data"
+        )
+        # Same underlying DataFrame — both keys point at the same object.
+        assert result["SPY"] is result["US500.sim"]
         assert result["SPY"]["_label"].iloc[0] == "primary"
         assert "^VIX" in result, "non-primary tickers untouched"
 
