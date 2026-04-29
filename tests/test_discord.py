@@ -14,7 +14,7 @@ class TestDiscordDisabled:
         notifier = DiscordNotifier(webhook_url=None)
         notifier.send_trade({"side": "long", "entry_price": 450.0, "size": 10, "reason": "signal_long"})
         notifier.send_error("something broke")
-        notifier.send_daily_summary({"total_pnl": 0.01, "trades": 3})
+        notifier.send_weekly_summary({"total_pnl": 0.01, "trades": 3})
         notifier.send_startup("paper")
         notifier.send_shutdown("user request")
 
@@ -50,10 +50,10 @@ class TestDiscordSending:
         mock_post.assert_called_once()
 
     @patch("src.broker.discord.requests.post")
-    def test_send_daily_summary(self, mock_post):
+    def test_send_weekly_summary(self, mock_post):
         mock_post.return_value = MagicMock(status_code=204)
         notifier = DiscordNotifier(webhook_url="https://discord.com/api/webhooks/test")
-        notifier.send_daily_summary({
+        notifier.send_weekly_summary({
             "total_pnl": 0.015,
             "num_trades": 4,
             "win_rate": 0.75,

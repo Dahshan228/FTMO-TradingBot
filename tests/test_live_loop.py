@@ -2721,19 +2721,20 @@ class TestDailySummaryAccountWeighted:
         )
 
     def test_total_pnl_is_account_weighted(self):
-        today = datetime(2026, 4, 23, 16, 15)
+        today = datetime(2026, 4, 24, 16, 15)  # Friday
         # Trade A: +2% raw return on 10% of equity → +0.20% account
         # Trade B: -1% raw return on 5%  of equity → -0.05% account
         # Account-weighted total: +0.15%. Naive raw sum: +1.0%.
         trade_log = [
             {"pnl": 0.02, "size": 0.10, "exit_time": today, "exit_reason": "tp"},
-            {"pnl": -0.01, "size": 0.05, "exit_time": today, "exit_reason": "sl"},
+            {"pnl": -0.01, "size": 0.05, "exit_time": today - timedelta(days=2),
+             "exit_reason": "sl"},
         ]
         loop = self._make_loop(trade_log)
-        loop._now = lambda: today  # so date filter matches
+        loop._now = lambda: today  # so 7-day window includes both
 
-        with patch.object(loop._notifier, "send_daily_summary") as mock_send:
-            loop._send_daily_summary()
+        with patch.object(loop._notifier, "send_weekly_summary") as mock_send:
+            loop._send_weekly_summary()
 
         payload = mock_send.call_args.args[0]
         assert payload["total_pnl"] == pytest.approx(0.0015, abs=1e-9)
@@ -2742,20 +2743,44 @@ class TestDailySummaryAccountWeighted:
     def test_win_rate_uses_account_weighted_sign(self):
         """A trade with raw_pnl > 0 but size 0 contributes nothing — still a 'win' or not?
         Account-weighted: zero-size trades shouldn't count as wins."""
-        today = datetime(2026, 4, 23, 16, 15)
+        today = datetime(2026, 4, 24, 16, 15)  # Friday
         trade_log = [
-            {"pnl": 0.02, "size": 0.10, "exit_time": today, "exit_reason": "tp"},   # win
-            {"pnl": -0.01, "size": 0.05, "exit_time": today, "exit_reason": "sl"},  # loss
-            {"pnl": -0.005, "size": 0.08, "exit_time": today, "exit_reason": "ts"}, # loss
+            {"pnl": 0.02, "size": 0.10, "exit_time": today, "exit_reason": "tp"},                  # win
+            {"pnl": -0.01, "size": 0.05, "exit_time": today - timedelta(days=1),
+             "exit_reason": "sl"},                                                                  # loss
+            {"pnl": -0.005, "size": 0.08, "exit_time": today - timedelta(days=3),
+             "exit_reason": "ts"},                                                                  # loss
         ]
         loop = self._make_loop(trade_log)
         loop._now = lambda: today
 
-        with patch.object(loop._notifier, "send_daily_summary") as mock_send:
-            loop._send_daily_summary()
+        with patch.object(loop._notifier, "send_weekly_summary") as mock_send:
+            loop._send_weekly_summary()
 
         payload = mock_send.call_args.args[0]
         assert payload["win_rate"] == pytest.approx(1 / 3)
+
+    def test_filters_out_trades_older_than_7_days(self):
+        """Trades from 8+ days ago must NOT appear in the weekly summary."""
+        today = datetime(2026, 4, 24, 16, 15)
+        trade_log = [
+            # 10 days ago — outside the 7-day window
+            {"pnl": 0.50, "size": 0.10, "exit_time": today - timedelta(days=10),
+             "exit_reason": "tp"},
+            # 3 days ago — inside the window
+            {"pnl": 0.01, "size": 0.10, "exit_time": today - timedelta(days=3),
+             "exit_reason": "tp"},
+        ]
+        loop = self._make_loop(trade_log)
+        loop._now = lambda: today
+
+        with patch.object(loop._notifier, "send_weekly_summary") as mock_send:
+            loop._send_weekly_summary()
+
+        payload = mock_send.call_args.args[0]
+        # Only the recent trade should count: 0.01 * 0.10 = 0.001
+        assert payload["num_trades"] == 1
+        assert payload["total_pnl"] == pytest.approx(0.001, abs=1e-9)
 
 
 class TestCalendarWatchdog:

@@ -156,6 +156,53 @@ class TestDailySummary:
         assert summary["mean_entry_slippage_bps"] == 0.0
 
 
+class TestWeeklySummary:
+    def test_aggregates_trailing_7_days(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        end = datetime(2026, 4, 24, 16, 15)  # Friday
+        # Entries spread across the past week (within window)
+        metrics.record_entry(end - timedelta(days=6, hours=2), "SPY", "buy",
+                             500.0, 500.10, 10, 0.4, "signal")
+        metrics.record_entry(end - timedelta(days=3), "SPY", "buy",
+                             501.0, 501.30, 10, 0.4, "signal")
+        metrics.record_entry(end - timedelta(hours=1), "SPY", "buy",
+                             502.0, 502.60, 10, 0.4, "signal")
+        # Exit within window
+        metrics.record_exit(end - timedelta(days=1), "SPY", "sell",
+                            505.0, 504.90, 10, "take_profit", 0.01)
+
+        summary = metrics.weekly_summary(end_day=end.date())
+        assert summary["num_entries"] == 3
+        assert summary["num_exits"] == 1
+        assert summary["total_realized_pnl_pct"] == pytest.approx(0.01)
+        assert summary["week_start"] == (end.date() - timedelta(days=6)).isoformat()
+        assert summary["week_end"] == end.date().isoformat()
+
+    def test_excludes_events_older_than_7_days(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        end = datetime(2026, 4, 24, 16, 15)
+        # 10 days ago — outside window
+        metrics.record_entry(end - timedelta(days=10), "SPY", "buy",
+                             500.0, 500.50, 10, 0.4, "signal")
+        # 3 days ago — inside
+        metrics.record_entry(end - timedelta(days=3), "SPY", "buy",
+                             500.0, 500.10, 10, 0.4, "signal")
+
+        summary = metrics.weekly_summary(end_day=end.date())
+        assert summary["num_entries"] == 1
+
+    def test_empty_week_returns_zeros(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        summary = metrics.weekly_summary(end_day=date(2026, 4, 24))
+        assert summary["num_entries"] == 0
+        assert summary["num_exits"] == 0
+        assert summary["mean_entry_slippage_bps"] == 0.0
+        assert summary["total_realized_pnl_pct"] == 0.0
+
+
 class TestSignalDistribution:
     def test_distribution_over_recent_window(self):
         db = _make_db()

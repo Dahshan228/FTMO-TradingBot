@@ -78,11 +78,11 @@ class DiscordNotifier:
         desc = f"**Context:** {context}\n**Error:** {error}" if context else f"**Error:** {error}"
         self._enqueue_embed(title, desc, 0xFF0000)
 
-    def send_daily_summary(self, stats: dict) -> None:
+    def send_weekly_summary(self, stats: dict) -> None:
         pnl = stats.get("total_pnl", 0)
         color = 0x00FF00 if pnl >= 0 else 0xFF0000
         lines = [
-            f"**P&L:** {pnl:+.2%}",
+            f"**P&L (7d):** {pnl:+.2%}",
             f"**Trades:** {stats.get('num_trades', 0)}",
             f"**Win Rate:** {stats.get('win_rate', 0):.0%}",
             f"**Equity:** ${stats.get('equity', 0):,.2f}",
@@ -94,7 +94,7 @@ class DiscordNotifier:
             )
         if "mean_exit_slippage_bps" in stats:
             lines.append(f"**Exit slip:** avg {stats['mean_exit_slippage_bps']:+.1f} bps")
-        self._enqueue_embed("Daily Summary", "\n".join(lines), color)
+        self._enqueue_embed("Weekly Summary", "\n".join(lines), color)
 
     def send_startup(self, mode: str) -> None:
         self._enqueue_embed("Bot Started", f"**Mode:** {mode}", 0x3498DB)

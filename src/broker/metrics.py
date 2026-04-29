@@ -189,6 +189,40 @@ class TradeMetrics:
             "total_realized_pnl_pct": sum(realized) if realized else 0.0,
         }
 
+    def weekly_summary(self, end_day: date | None = None) -> dict:
+        """Aggregate the trailing 7 calendar days of execution events.
+
+        Used by the weekly Discord summary. Same shape as ``daily_summary``
+        but with a 7-day window so per-trade noise smooths out and the
+        summary delivers actionable signal-vs-cost stats once per week
+        instead of clogging the channel with one-trade-day reports.
+        """
+        target = end_day or date.today()
+        start_dt = datetime.combine(target - timedelta(days=6), datetime.min.time())
+        end_dt = datetime.combine(target + timedelta(days=1), datetime.min.time())
+
+        rows = self.db.conn.execute(
+            "SELECT event_type, slippage_bps, pnl_pct "
+            "FROM execution_events WHERE timestamp >= ? AND timestamp < ?",
+            (start_dt.isoformat(), end_dt.isoformat()),
+        ).fetchall()
+
+        entry_slips = [r[1] for r in rows if r[0] == "entry"]
+        exit_slips = [r[1] for r in rows if r[0] == "exit"]
+        realized = [r[2] for r in rows if r[0] == "exit" and r[2] is not None]
+
+        return {
+            "week_start": (target - timedelta(days=6)).isoformat(),
+            "week_end": target.isoformat(),
+            "num_entries": len(entry_slips),
+            "num_exits": len(exit_slips),
+            "mean_entry_slippage_bps": statistics.fmean(entry_slips) if entry_slips else 0.0,
+            "max_entry_slippage_bps": max(entry_slips) if entry_slips else 0.0,
+            "mean_exit_slippage_bps": statistics.fmean(exit_slips) if exit_slips else 0.0,
+            "max_exit_slippage_bps": max(exit_slips) if exit_slips else 0.0,
+            "total_realized_pnl_pct": sum(realized) if realized else 0.0,
+        }
+
     def signal_distribution(self, n_days: int = 30) -> dict:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=n_days)).isoformat()
         rows = self.db.conn.execute(

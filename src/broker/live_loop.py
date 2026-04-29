@@ -410,10 +410,15 @@ class LiveTradingLoop:
             ),
             id="daily_reset",
         )
+        # Weekly summary fires Friday 16:15 ET — end of trading week, after
+        # cash session close. Daily summaries clogged the Discord channel
+        # with single-trade-day reports during slow weeks; weekly cadence
+        # gives the operator one consolidated read-out of trading activity
+        # while still surfacing slippage trends and P&L trajectory.
         scheduler.add_job(
-            self._send_daily_summary,
-            CronTrigger(hour=16, minute=15, day_of_week="mon-fri", timezone=self._tz),
-            id="daily_summary",
+            self._send_weekly_summary,
+            CronTrigger(hour=16, minute=15, day_of_week="fri", timezone=self._tz),
+            id="weekly_summary",
         )
         # Daily account + closed-trade snapshot. Fires 1h after close so MT5
         # has flushed any stragglers. misfire_grace lets it catch up if the
@@ -3222,34 +3227,36 @@ class LiveTradingLoop:
             logger.exception("Calendar watchdog failed")
             self._track_repeated_failure("calendar_watchdog", f"{type(e).__name__}: {e}")
 
-    def _send_daily_summary(self) -> None:
-        """Send daily P&L summary via Discord."""
+    def _send_weekly_summary(self) -> None:
+        """Send 7-day P&L summary via Discord. Fires Friday 16:15 ET."""
         account = self._broker.get_account()
-        trades_today = [
+        now = self._now()
+        cutoff = now - timedelta(days=7)
+        trades_window = [
             t for t in self._engine.trade_log
-            if t.get("exit_time") and t["exit_time"].date() == self._now().date()
+            if t.get("exit_time") and t["exit_time"] >= cutoff
         ]
         # trade_log["pnl"] is the raw price return (engine.py:405); "size" is the
-        # account fraction closed. Daily P&L must be account-weighted, otherwise
+        # account fraction closed. P&L must be account-weighted, otherwise
         # a 1% raw move on a 10% position reads as "1% P&L" instead of 10 bps.
-        account_pnls = [t.get("pnl", 0) * t.get("size", 0) for t in trades_today]
+        account_pnls = [t.get("pnl", 0) * t.get("size", 0) for t in trades_window]
         total_pnl = sum(account_pnls)
         wins = [p for p in account_pnls if p > 0]
-        win_rate = len(wins) / len(trades_today) if trades_today else 0
+        win_rate = len(wins) / len(trades_window) if trades_window else 0
 
         payload = {
             "total_pnl": total_pnl,
-            "num_trades": len(trades_today),
+            "num_trades": len(trades_window),
             "win_rate": win_rate,
             "equity": account.equity,
         }
         if self._metrics is not None:
-            slip = self._metrics.daily_summary()
+            slip = self._metrics.weekly_summary()
             payload["mean_entry_slippage_bps"] = slip["mean_entry_slippage_bps"]
             payload["max_entry_slippage_bps"] = slip["max_entry_slippage_bps"]
             payload["mean_exit_slippage_bps"] = slip["mean_exit_slippage_bps"]
 
-        self._notifier.send_daily_summary(payload)
+        self._notifier.send_weekly_summary(payload)
 
     def _daily_snapshot(self) -> None:
         """Persist account state + closed trades to daily_snapshots / closed_trades.
