@@ -82,17 +82,22 @@ class TestPidAlive:
         assert _pid_alive(999999999) is False
 
     def test_returns_false_when_os_kill_raises_oserror(self):
-        with patch("src.broker.job_manager.os.kill", side_effect=OSError("generic")):
-            assert _pid_alive(os.getpid()) is False
+        # Force os.kill fallback by disabling psutil
+        with patch.dict("sys.modules", {"psutil": None}):
+            with patch("src.broker.job_manager.os.kill", side_effect=OSError("generic")):
+                assert _pid_alive(os.getpid()) is False
 
     def test_returns_true_when_os_kill_raises_permission_error(self):
-        # PermissionError means the process exists but we can't signal it
-        with patch("src.broker.job_manager.os.kill", side_effect=PermissionError):
-            assert _pid_alive(12345) is True
+        # PermissionError means the process exists but we can't signal it.
+        # This case only fires on the os.kill fallback path; force it.
+        with patch.dict("sys.modules", {"psutil": None}):
+            with patch("src.broker.job_manager.os.kill", side_effect=PermissionError):
+                assert _pid_alive(12345) is True
 
     def test_returns_false_when_process_lookup_error(self):
-        with patch("src.broker.job_manager.os.kill", side_effect=ProcessLookupError):
-            assert _pid_alive(12345) is False
+        with patch.dict("sys.modules", {"psutil": None}):
+            with patch("src.broker.job_manager.os.kill", side_effect=ProcessLookupError):
+                assert _pid_alive(12345) is False
 
     def test_returns_false_when_os_kill_raises_systemerror(self):
         """On Windows, os.kill(dead_pid, 0) can raise SystemError instead of
@@ -101,9 +106,40 @@ class TestPidAlive:
         catching this, supervisor_status crashes mid-stop and leaves the
         state DB with stale supervisor PIDs — Stop All then appears buggy.
         """
-        with patch("src.broker.job_manager.os.kill",
-                   side_effect=SystemError("returned a result with an exception set")):
-            assert _pid_alive(12345) is False
+        # Force the os.kill fallback path (skip psutil) to test the
+        # SystemError catch.
+        with patch.dict("sys.modules", {"psutil": None}):
+            with patch("src.broker.job_manager.os.kill",
+                       side_effect=SystemError("returned a result with an exception set")):
+                assert _pid_alive(12345) is False
+
+    def test_uses_psutil_pid_exists_when_available(self):
+        """On Windows, os.kill(pid, 0) is unreliable — a terminated process
+        with handles still open looks alive via OpenProcess+SYNCHRONIZE.
+        psutil.pid_exists uses GetExitCodeProcess to detect this state
+        correctly. Verify _pid_alive prefers psutil over os.kill.
+        """
+        fake_psutil = MagicMock()
+        fake_psutil.pid_exists.return_value = False
+        with patch.dict("sys.modules", {"psutil": fake_psutil}):
+            # Even if os.kill would say alive, psutil's False wins
+            with patch("src.broker.job_manager.os.kill",
+                       return_value=None):
+                assert _pid_alive(12345) is False
+        fake_psutil.pid_exists.assert_called_once_with(12345)
+
+    def test_falls_back_to_os_kill_if_psutil_pid_exists_raises(self):
+        """If psutil errors unexpectedly, fall through to os.kill rather
+        than crashing. Defensive — psutil is a 3rd-party dep and we don't
+        want one bad psutil call to take out the supervisor cleanup path.
+        """
+        fake_psutil = MagicMock()
+        fake_psutil.pid_exists.side_effect = RuntimeError("psutil broken")
+        with patch.dict("sys.modules", {"psutil": fake_psutil}):
+            with patch("src.broker.job_manager.os.kill",
+                       side_effect=ProcessLookupError):
+                # ProcessLookupError → not alive
+                assert _pid_alive(12345) is False
 
 
 # ---------------------------------------------------------------------------

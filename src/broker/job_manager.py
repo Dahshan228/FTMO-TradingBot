@@ -134,25 +134,34 @@ class JobRow:
 def _pid_alive(pid: int | None) -> bool:
     """True if ``pid`` corresponds to a running process.
 
-    ``os.kill(pid, 0)`` raises ``ProcessLookupError`` on a dead pid
-    (``errno.ESRCH``) and ``PermissionError`` on a pid we can't signal
-    — the latter still means the process exists. Works on POSIX and
-    Windows (Python 3.2+ emulates signal 0 as an OpenProcess probe).
+    On Windows we prefer ``psutil.pid_exists`` because ``os.kill(pid, 0)``
+    is unreliable: when a process has terminated but its OS process
+    structure isn't fully reaped (open handles still held somewhere),
+    ``OpenProcess(SYNCHRONIZE, pid)`` still returns a handle and the
+    signal-0 probe "succeeds" — making the dead pid look alive. We hit
+    this in production after Stop All: kills succeeded but the post-kill
+    verification reported "STILL RUNNING" because of this race.
+    ``psutil.pid_exists`` calls ``GetExitCodeProcess`` and returns False
+    when the process has exited even if the handle is still open, which
+    is what we want.
 
-    Defensive note: on Windows, ``os.kill(pid, 0)`` for a recently-killed
-    or non-existent PID can raise ``SystemError: <class 'OSError'> returned
-    a result with an exception set`` instead of a clean ``OSError``. This
-    is a CPython C-API quirk where ``OpenProcess`` fails with
-    ``ERROR_INVALID_PARAMETER`` (WinError 87) but the exception state
-    propagates as SystemError. Without catching this, ``stop_supervisor``
-    crashes mid-verification (after the kill, before the state-clear) and
-    leaves stale supervisor PIDs in the state DB — the dashboard then
-    reports STOPPED→RUNNING incorrectly. Treat any unexpected exception
-    as "not alive": that's the safe default since the alternative is
-    leaving stale records that mislead Stop All.
+    On POSIX we use ``os.kill(pid, 0)`` — same primitive psutil uses.
+
+    Fallback to ``os.kill`` if psutil is unavailable. Even there we catch
+    ``SystemError`` (a CPython C-API quirk where Windows
+    ``ERROR_INVALID_PARAMETER`` propagates as SystemError instead of a
+    clean OSError) so the verification path doesn't crash.
     """
     if not pid or pid <= 0:
         return False
+    try:
+        import psutil
+        return bool(psutil.pid_exists(int(pid)))
+    except ImportError:
+        pass
+    except Exception:
+        # Defensive: any unexpected psutil error → fall through to os.kill.
+        pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
