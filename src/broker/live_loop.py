@@ -3296,7 +3296,13 @@ class LiveTradingLoop:
             logger.warning("Daily snapshot skipped — import failed: %s", e)
             return
         try:
-            result = run_snapshot(self._db, mt5)
+            # LiveTradingLoop holds the DB via self._state (StateManager);
+            # there is no top-level self._db. The ``self._db`` typo silently
+            # broke the equity-bot snapshot every day at 17:00 ET — only
+            # caught because BTC and forex bots also write snapshots
+            # (redundancy added for exactly this kind of failure).
+            db = self._state._db
+            result = run_snapshot(db, mt5)
             if result.get("snapshot_written"):
                 logger.info(
                     "Daily snapshot persisted: %d new closed trades",
@@ -3310,7 +3316,7 @@ class LiveTradingLoop:
                 self._config.get("broker", {}).get("mt5", {})
                 .get("ftmo", {}).get("challenge_initial_balance", 100_000.0)
             )
-            dd_state = ftmo_drawdown_state(self._db, initial_balance=initial_balance)
+            dd_state = ftmo_drawdown_state(db, initial_balance=initial_balance)
             self._maybe_alert_ftmo_stagnation(dd_state)
         except Exception:
             logger.exception("Daily snapshot failed")
