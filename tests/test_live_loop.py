@@ -1506,6 +1506,58 @@ class TestFetchMultiMT5Alias:
         # Pass-through; no rename attempted because mt5_symbol is None
         assert "SPY" in result
 
+    def test_normalizes_tz_aware_timestamps_to_naive(self):
+        """MT5 returns tz-aware UTC timestamps; yfinance returns tz-naive.
+        compute_features uses .reindex() to align cross-asset series, and
+        mismatched tz awareness silently produces NaN for every aligned
+        column. In production this caused every settled-feature row to
+        be NaN-killed, so the equity bot logged "No settled feature row"
+        on every bar and traded zero times for hours. _fetch_multi must
+        coerce all timestamps to tz-naive UTC before returning so
+        downstream alignment works regardless of source.
+        """
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+
+        # Mix tz-aware (MT5 style) and tz-naive (yfinance style) timestamps.
+        tz_aware = pd.DataFrame({
+            "timestamp": pd.date_range(
+                "2024-01-02", periods=5, freq="B", tz="UTC"
+            ),
+            "open": [100.0] * 5, "high": [101.0] * 5,
+            "low": [99.0] * 5, "close": [100.5] * 5,
+            "volume": [1_000_000] * 5,
+        })
+        tz_naive = pd.DataFrame({
+            "timestamp": pd.bdate_range("2024-01-02", periods=5),
+            "open": [50.0] * 5, "high": [51.0] * 5,
+            "low": [49.0] * 5, "close": [50.5] * 5,
+            "volume": [500_000] * 5,
+        })
+
+        class MixedFetcher:
+            def fetch(self_inner):
+                return {"US500.sim": tz_aware.copy(), "^VIX": tz_naive.copy()}
+
+        loop = self._make_loop(config, MixedFetcher())
+        result = loop._fetch_multi()
+
+        # Both DataFrames should now have tz-naive timestamps.
+        for ticker, df in result.items():
+            ts = pd.to_datetime(df["timestamp"])
+            assert ts.dt.tz is None, (
+                f"{ticker} timestamps must be tz-naive after _fetch_multi"
+            )
+
+        # And SPY alias must align with VIX index — same naive timestamps.
+        spy_ts = result["SPY"]["timestamp"].tolist()
+        vix_ts = result["^VIX"]["timestamp"].tolist()
+        assert spy_ts == vix_ts, (
+            "After normalization, SPY (= MT5 source) and VIX (= yfinance) "
+            "timestamps must be directly comparable"
+        )
+
 
 class TestPartialCloseSizing:
     """Partial close must be strictly partial — never flatten the position."""

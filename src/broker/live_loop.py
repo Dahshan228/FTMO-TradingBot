@@ -1443,6 +1443,25 @@ class LiveTradingLoop:
         self._fetch_last_failure_tick = None
         self._fetch_last_error = None
 
+        # Normalize timestamp tz-awareness across all tickers. MT5 returns
+        # tz-aware UTC ("2026-04-29 00:00:00+00:00"); yfinance returns
+        # tz-naive ("2026-04-29"). compute_features uses .reindex() to
+        # align cross-asset series against the SPY index — mismatched tz
+        # awareness silently produces NaN for every aligned column. In MT5
+        # mode every cross-asset feature (VIX, TLT, HYG, DXY, VVIX, SKEW)
+        # becomes NaN, dropna kills every row, and the bot logs "No
+        # settled feature row" on every bar without trading. Coerce to
+        # tz-naive UTC (matching yfinance's convention) so .reindex
+        # alignment works.
+        for ticker, df in result.items():
+            if "timestamp" not in df.columns:
+                continue
+            ts = pd.to_datetime(df["timestamp"], errors="coerce")
+            if hasattr(ts, "dt") and ts.dt.tz is not None:
+                df = df.copy()
+                df["timestamp"] = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+                result[ticker] = df
+
         # Add a "SPY" alias for the MT5 primary symbol so the feature engine
         # can find it. compute_features hardcodes the key "SPY" in REQUIRED
         # but when provider=mt5 the fetcher's tickers list has the MT5
