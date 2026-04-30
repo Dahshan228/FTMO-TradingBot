@@ -665,6 +665,7 @@ class ForexTrendRunner:
                 return
             lots = pos["lots"]
             entry_price = pos["entry_price"]
+            broker_ref = pos.get("broker_ref")
 
         size_pct = float(self._pair_params[symbol].get("position_size_pct", 0.05))
 
@@ -700,8 +701,13 @@ class ForexTrendRunner:
         )
 
         try:
+            # Pass broker_ref so MT5 hedging-mode closes route directly via
+            # close-by-ticket. Without it, a transient empty positions_get
+            # response can let the close go through as a fresh opposing
+            # OPEN, leaving a phantom position on the broker.
             order = self._broker.submit_order(
                 side="sell", qty=lots, symbol=symbol, order_type="market",
+                position_ref=broker_ref,
             )
         except Exception as exc:
             from src.broker.adapter import MarketClosedError

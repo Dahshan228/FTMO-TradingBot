@@ -886,3 +886,137 @@ def test_verify_sl_attached_skips_when_no_sl_was_requested(mock_mt5, monkeypatch
     # No SL or TP requested — verifier should not flag anything.
     a._verify_sl_attached(ticket=99, symbol="US500", sl=None, tp=None)
     assert modify_calls == []
+
+
+# ------------------------------------------------------------------ #
+# Hedging-mode close-by-ticket via explicit position_ref               #
+# ------------------------------------------------------------------ #
+
+def _make_hedging_adapter(mock_mt5, monkeypatch, equity=100_000.0):
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+        equity=equity, balance=equity, margin_free=equity,
+    )
+    from src.broker.mt5_adapter import MT5Adapter
+    return MT5Adapter(_config())
+
+
+def test_submit_order_position_ref_routes_close_when_positions_get_empty(mock_mt5, monkeypatch):
+    """Regression: at 05:40 UTC on 2026-04-30 a forex close went through as a
+    fresh opposing OPEN because ``positions_get`` momentarily returned empty.
+    With position_ref supplied, the close-by-ticket route MUST fire even when
+    ``positions_get`` cannot find the position right now — broker-side replay
+    on the explicit ticket is authoritative.
+    """
+    a = _make_hedging_adapter(mock_mt5, monkeypatch)
+
+    # positions_get returns empty in BOTH the auto-detect branch and the
+    # explicit ticket lookup — simulating a transient broker latency.
+    mock_mt5.positions_get.return_value = ()
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=42, deal=43,
+        volume=0.03, price=213.53, comment="ok",
+    )
+
+    a.submit_order(
+        side="sell", qty=0.03, symbol="US500",
+        position_ref="36542842",
+    )
+
+    sent = mock_mt5.order_send.call_args[0][0]
+    # Close-by-ticket attached even though positions_get said "no position".
+    assert sent.get("position") == 36542842, (
+        "position_ref must route to close-by-ticket regardless of "
+        "positions_get availability"
+    )
+
+
+def test_submit_order_skips_sl_verify_on_close_by_ticket(mock_mt5, monkeypatch):
+    """When the request was routed as close-by-ticket, the order CLOSED an
+    existing position rather than opening a new one. The SL verifier must
+    not fire — it would look for a (non-existent) new position and either
+    fall back to the wrong ticket or raise a spurious naked-position alarm.
+    """
+    a = _make_hedging_adapter(mock_mt5, monkeypatch)
+    mock_mt5.positions_get.return_value = ()
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=999, deal=1000,
+        volume=0.04, price=211.58, comment="ok",
+    )
+
+    # Caller supplies sl/tp (engine-side intent) but it's a close: verifier
+    # must skip rather than raise.
+    a.submit_order(
+        side="buy", qty=0.04, symbol="US500",
+        sl=209.07, tp=None,
+        position_ref="36542842",
+    )
+
+    # Only ONE order_send — no defensive SLTP modify-stops call would fire,
+    # because the close-by-ticket path skips the verifier entirely.
+    assert mock_mt5.order_send.call_count == 1
+
+
+def test_submit_order_position_ref_caps_volume_to_existing(mock_mt5, monkeypatch):
+    """When position_ref points to a position smaller than the requested qty,
+    the close volume must be capped to what actually exists. Mirrors the
+    legacy auto-detect cap so a partial close passes through cleanly.
+    """
+    a = _make_hedging_adapter(mock_mt5, monkeypatch)
+
+    # positions_get(ticket=...) returns the existing 0.03 position; the
+    # caller asked to close 0.04 — adapter must cap to 0.03.
+    existing = SimpleNamespace(
+        ticket=36542842, symbol="US500", volume=0.03,
+        type=mock_mt5.POSITION_TYPE_SELL, price_open=215.72,
+    )
+    mock_mt5.positions_get.return_value = (existing,)
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE, order=99, deal=100,
+        volume=0.03, price=213.53, comment="ok",
+    )
+
+    a.submit_order(
+        side="buy", qty=0.04, symbol="US500",
+        position_ref="36542842",
+    )
+    sent = mock_mt5.order_send.call_args[0][0]
+    assert sent["position"] == 36542842
+    assert sent["volume"] == pytest.approx(0.03)
+
+
+def test_verify_sl_attached_no_match_skips_without_modifying_other_position(mock_mt5, monkeypatch):
+    """Regression: previously _verify_sl_attached fell back to
+    positions_list[0] when no position matched the requested ticket, then
+    called modify_stops on the wrong ticket. Now: warn and skip.
+    """
+    a = _make_hedging_adapter(mock_mt5, monkeypatch)
+
+    # positions_get returns a DIFFERENT position — the requested ticket is
+    # absent (close-by-ticket transaction in flight, replication delay).
+    other = SimpleNamespace(
+        ticket=99999, symbol="US500", volume=0.10, price_open=5500.0,
+        sl=0.0, tp=0.0,
+    )
+    mock_mt5.positions_get.return_value = (other,)
+
+    modify_calls: list = []
+    original_modify = a.modify_stops
+
+    def _spy_modify(*args, **kwargs):
+        modify_calls.append((args, kwargs))
+        return original_modify(*args, **kwargs)
+
+    a.modify_stops = _spy_modify  # type: ignore[assignment]
+
+    # Verifier called with ticket NOT present in positions_get response.
+    # Must not modify the unrelated position 99999.
+    a._verify_sl_attached(ticket=12345, symbol="US500", sl=5400.0, tp=None)
+
+    assert modify_calls == [], (
+        "modify_stops must NOT fire on an unrelated position when the "
+        "requested ticket is absent — that was the original bug."
+    )

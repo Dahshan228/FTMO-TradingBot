@@ -2125,10 +2125,18 @@ class LiveTradingLoop:
                         if engine_pos is not None and engine_pos.stop_state is not None:
                             engine_pos.stop_state.partial_taken = True
                         return None
+                # Hedging-mode brokers (MT5/FTMO) need the explicit ticket
+                # to route as close-by-ticket — see MT5Adapter.submit_order.
+                # Engine.position carries the broker_ref recorded at entry.
+                _engine_pos = self._engine.position
+                _close_ref = (
+                    _engine_pos.broker_ref if _engine_pos is not None else None
+                )
                 order = self._broker.submit_order(
                     side=close_side,
                     qty=close_qty,
                     symbol=self._symbol,
+                    position_ref=_close_ref,
                 )
                 logger.info(f"Close order: {close_side} {close_qty} {self._symbol} — {order.status} ({action.reason})")
                 final = self._wait_for_fill(order)
@@ -2399,9 +2407,12 @@ class LiveTradingLoop:
             self._state.save_position(None)
             return False
         close_side = "sell" if pos.side == "long" else "buy"
+        _engine_pos = self._engine.position
+        _close_ref = _engine_pos.broker_ref if _engine_pos is not None else None
         try:
             order = self._broker.submit_order(
-                side=close_side, qty=pos.qty, symbol=self._symbol
+                side=close_side, qty=pos.qty, symbol=self._symbol,
+                position_ref=_close_ref,
             )
         except Exception as exc:
             logger.exception(f"flatten-on-halt: submit_order failed: {exc}")
@@ -2698,8 +2709,13 @@ class LiveTradingLoop:
 
         if residual_qty > 0:
             try:
+                _engine_pos = self._engine.position
+                _close_ref = (
+                    _engine_pos.broker_ref if _engine_pos is not None else None
+                )
                 retry = self._broker.submit_order(
-                    side=close_side, qty=residual_qty, symbol=self._symbol
+                    side=close_side, qty=residual_qty, symbol=self._symbol,
+                    position_ref=_close_ref,
                 )
                 retry_final = self._wait_for_fill(retry)
             except Exception as exc:
@@ -2834,7 +2850,11 @@ class LiveTradingLoop:
         exit_price = None
         if pos is not None:
             close_side = "sell" if pos.side == "long" else "buy"
-            order = self._broker.submit_order(close_side, pos.qty, self._symbol)
+            _engine_pos = self._engine.position
+            _close_ref = _engine_pos.broker_ref if _engine_pos is not None else None
+            order = self._broker.submit_order(
+                close_side, pos.qty, self._symbol, position_ref=_close_ref,
+            )
             final = self._wait_for_fill(order)
             if final.status != "filled":
                 logger.error(
@@ -3783,7 +3803,12 @@ class LiveTradingLoop:
             self._notifier.send_error("KILL SWITCH activated (no position)", context="kill_switch")
             return "no position; trading paused"
         close_side = "sell" if pos.side == "long" else "buy"
-        order = self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        _engine_pos = self._engine.position
+        _close_ref = _engine_pos.broker_ref if _engine_pos is not None else None
+        order = self._broker.submit_order(
+            side=close_side, qty=pos.qty, symbol=self._symbol,
+            position_ref=_close_ref,
+        )
         final = self._wait_for_fill(order)
         if final.status != "filled":
             self._notifier.send_error(
@@ -3847,7 +3872,12 @@ class LiveTradingLoop:
         if pos is None:
             return "no position to close"
         close_side = "sell" if pos.side == "long" else "buy"
-        order = self._broker.submit_order(side=close_side, qty=pos.qty, symbol=self._symbol)
+        _engine_pos = self._engine.position
+        _close_ref = _engine_pos.broker_ref if _engine_pos is not None else None
+        order = self._broker.submit_order(
+            side=close_side, qty=pos.qty, symbol=self._symbol,
+            position_ref=_close_ref,
+        )
         final = self._wait_for_fill(order)
         if final.status != "filled":
             self._notifier.send_error(

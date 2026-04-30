@@ -97,7 +97,9 @@ class MockMT5Adapter(BrokerAdapter):
         time_in_force: str = "day",
         sl: float | None = None,
         tp: float | None = None,
+        position_ref: str | None = None,
     ) -> Order:
+        del position_ref  # mock netting close-by-side suffices for tests
         self._check_connected()
         ticket = uuid.uuid4().hex[:12]
         if side == "buy":

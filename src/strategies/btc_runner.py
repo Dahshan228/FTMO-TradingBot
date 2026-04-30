@@ -684,6 +684,7 @@ class BTCTrendRunner:
                 return
             lots = self._position["lots"]
             entry_price = self._position["entry_price"]
+            broker_ref = self._position.get("broker_ref")
 
         # Reconcile lots against the broker. If the broker reports a
         # different volume (partial fill, manual adjustment), trust the
@@ -711,11 +712,14 @@ class BTCTrendRunner:
         )
 
         try:
+            # Pass broker_ref so MT5 hedging-mode closes route directly via
+            # close-by-ticket — see note in forex_runner._close_position.
             order = self._broker.submit_order(
                 side="sell",
                 qty=lots,
                 symbol=self._symbol,
                 order_type="market",
+                position_ref=broker_ref,
             )
         except Exception as exc:
             from src.broker.adapter import MarketClosedError

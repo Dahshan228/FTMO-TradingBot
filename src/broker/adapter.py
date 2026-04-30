@@ -112,7 +112,17 @@ class BrokerAdapter(ABC):
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
+        position_ref: str | None = None,
     ) -> Order:
+        """Submit a market order.
+
+        ``position_ref`` is an optional broker-side handle for the position
+        this order is meant to close. MT5 hedging mode uses it to route
+        through close-by-ticket so the close cannot be confused with a
+        fresh open of the opposite side when ``positions_get`` is briefly
+        empty. Brokers that don't need a per-position handle (Alpaca)
+        ignore the value.
+        """
         ...
 
     @abstractmethod
@@ -218,10 +228,15 @@ class AlpacaAdapter(BrokerAdapter):
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
+        position_ref: str | None = None,
     ) -> Order:
         from alpaca.trading.requests import MarketOrderRequest, GetOrderByIdRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
         import uuid
+
+        # Alpaca closes by symbol+side+qty, not by per-position handle.
+        # Accept the parameter for adapter parity but do not act on it.
+        del position_ref
 
         # Generate client_order_id BEFORE the retry loop so a transient network
         # error after the broker accepted the order doesn't produce a duplicate

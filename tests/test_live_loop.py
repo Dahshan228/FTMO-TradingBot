@@ -988,7 +988,7 @@ class _PartialFillAdapter(MockAdapter):
         self._partial_fill_qty = partial_fill_qty
         self._orders_seen = 0
 
-    def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+    def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day", position_ref=None):
         self._orders_seen += 1
         if self._orders_seen == 1:
             from uuid import uuid4
@@ -1080,7 +1080,7 @@ class TestPartialFillHandling:
         config["live"]["order_cancel_grace_s"] = 0.01
 
         class BrokenFlattenAdapter(_PartialFillAdapter):
-            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day", position_ref=None):
                 if self._orders_seen >= 1:
                     # Counter-order also fails — simulate broker rejecting it.
                     from uuid import uuid4
@@ -1154,7 +1154,7 @@ class TestPartialFillHandling:
         config["live"]["order_cancel_grace_s"] = 0.01
 
         class CloseThenRejectAdapter(_PartialFillAdapter):
-            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day"):
+            def submit_order(self, side, qty, symbol, order_type="market", time_in_force="day", position_ref=None):
                 if self._orders_seen >= 1:
                     from uuid import uuid4
                     from src.broker.adapter import Order

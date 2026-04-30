@@ -50,7 +50,9 @@ class MockAdapter(BrokerAdapter):
         symbol: str,
         order_type: str = "market",
         time_in_force: str = "day",
+        position_ref: str | None = None,
     ) -> Order:
+        del position_ref  # mock ignores per-position handles
         filled_now = self._submit_status == "filled"
         # Preserve fractional qty so test paths exercise the same arithmetic
         # the real Alpaca + MT5 adapters use. The previous int() truncation

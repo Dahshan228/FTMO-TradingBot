@@ -62,7 +62,8 @@ class MultiSymbolMockAdapter(BrokerAdapter):
     # ---- BrokerAdapter contract ----
 
     def submit_order(self, side, qty, symbol, order_type="market",
-                     time_in_force="day", sl=None, tp=None) -> Order:
+                     time_in_force="day", sl=None, tp=None,
+                     position_ref=None) -> Order:
         ticket = uuid.uuid4().hex[:12]
         price = self._prices.get(symbol, 1.0)
         if side == "buy":

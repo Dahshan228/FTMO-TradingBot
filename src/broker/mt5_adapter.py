@@ -309,6 +309,7 @@ class MT5Adapter(BrokerAdapter):
         time_in_force: str = "day",
         sl: float | None = None,
         tp: float | None = None,
+        position_ref: str | None = None,
     ) -> Order:
         m = self._mt5
         if order_type != "market":
@@ -347,11 +348,48 @@ class MT5Adapter(BrokerAdapter):
         if tp is not None:
             request["tp"] = float(tp)
 
-        # Hedging-mode close detection: when we have an existing position with
-        # the opposite side, this submit_order call is a close. MT5 in hedging
-        # mode requires the explicit ``position=<ticket>`` field to close a
-        # specific ticket rather than opening a new opposing position.
-        if self._is_hedging:
+        # Hedging-mode close detection: MT5 in hedging mode requires the
+        # explicit ``position=<ticket>`` field to close a specific ticket
+        # rather than opening a new opposing position.
+        #
+        # Two paths:
+        #   (a) Caller passed ``position_ref`` — this is unambiguously a
+        #       close. Use that ticket directly. Don't depend on
+        #       ``positions_get`` returning the position right now: a
+        #       transient empty response previously caused the close to
+        #       go through as a fresh opposing OPEN, leaving a phantom
+        #       position on the broker that subsequent entries would
+        #       trip over.
+        #   (b) No ``position_ref`` — fall back to the legacy scan. This
+        #       path stays for opens (the scan finds nothing and the
+        #       order routes as a fresh open) and for legacy callers that
+        #       haven't been migrated yet.
+        if self._is_hedging and position_ref is not None:
+            try:
+                ticket_int = int(position_ref)
+            except (TypeError, ValueError):
+                raise BrokerAPIError(
+                    f"submit_order: invalid position_ref={position_ref!r}"
+                )
+            existing_volume: float | None = None
+            try:
+                refs = m.positions_get(ticket=ticket_int) or ()
+                if refs:
+                    existing_volume = float(refs[0].volume)
+            except Exception as exc:
+                logger.warning(
+                    f"submit_order: positions_get(ticket={ticket_int}) raised "
+                    f"{exc} — proceeding with caller-supplied volume"
+                )
+            request["position"] = ticket_int
+            if existing_volume is not None:
+                request["volume"] = min(float(qty), existing_volume)
+            logger.info(
+                f"Hedging mode: routing submit_order side={side} qty={qty} "
+                f"as close-by-ticket of position {ticket_int} "
+                f"(broker volume={existing_volume})"
+            )
+        elif self._is_hedging:
             existing_positions = m.positions_get(symbol=resolved) or ()
             for p in existing_positions:
                 p_side = "buy" if p.type == m.POSITION_TYPE_BUY else "sell"
@@ -365,7 +403,8 @@ class MT5Adapter(BrokerAdapter):
                     logger.info(
                         f"Hedging mode: routing submit_order side={side} qty={qty} "
                         f"as close-by-ticket of position {p.ticket} "
-                        f"(existing volume={p.volume})"
+                        f"(existing volume={p.volume}) — auto-detected, no "
+                        "position_ref supplied"
                     )
                     break  # only one position expected (engine invariant)
 
@@ -474,8 +513,16 @@ class MT5Adapter(BrokerAdapter):
                 # Verify the broker actually attached the requested SL.
                 # MT5 can silently drop SL/TP (e.g. on netting-mode close
                 # trades, or when the level violates stop-level restrictions).
-                # Skip check when no SL/TP was requested (pure close order).
-                if sl is not None or tp is not None:
+                # Skip the check when:
+                #   * No SL/TP was requested (pure close order), OR
+                #   * The request was routed as a close-by-ticket
+                #     (``request["position"]`` set). The transaction
+                #     CLOSED an existing position rather than opening a
+                #     new one, so there's no fresh position to attach
+                #     stops to. Verifying anyway hits a phantom position
+                #     and triggers a spurious "Position is naked" alarm.
+                is_close_by_ticket = "position" in request
+                if (sl is not None or tp is not None) and not is_close_by_ticket:
                     self._verify_sl_attached(
                         ticket=result.order,
                         symbol=symbol,
@@ -753,22 +800,43 @@ class MT5Adapter(BrokerAdapter):
         """
         m = self._mt5
         target = resolved_symbol or self._resolved_symbol
-        try:
-            positions = m.positions_get(symbol=target)
-        except Exception as exc:
-            logger.warning(f"_verify_sl_attached: positions_get raised: {exc} — skipping check")
+
+        def _find_match() -> object | None:
+            try:
+                positions = m.positions_get(symbol=target)
+            except Exception as exc:
+                logger.warning(
+                    f"_verify_sl_attached: positions_get raised: {exc}"
+                )
+                return None
+            if not positions:
+                return None
+            for p in positions:
+                if getattr(p, "ticket", None) == ticket:
+                    return p
+            return None
+
+        pos = _find_match()
+        if pos is None:
+            # Tiny pause to ride out broker-side replication latency between
+            # ``order_send`` returning and ``positions_get`` reflecting the
+            # new position. Single retry, then warn-and-skip rather than
+            # blindly modifying whatever happens to be on the book — the
+            # previous ``positions_list[0]`` fallback could target an
+            # unrelated position (especially during a close-by-ticket
+            # transaction where the matching ticket never appears as an
+            # open position).
+            time.sleep(0.5)
+            pos = _find_match()
+        if pos is None:
+            logger.warning(
+                f"_verify_sl_attached: no position with ticket={ticket} "
+                f"found on broker after retry — skipping SL verification. "
+                "Most likely the order was a close (no new position to "
+                "verify) or replication has not caught up. Reconcile / "
+                "health check will catch a true naked position."
+            )
             return
-        if not positions:
-            # No position found — netting-mode close cleared it; nothing to verify.
-            return
-        positions_list = list(positions)
-        if not positions_list:
-            return
-        # Find the position we just opened by ticket; fall back to the first on the book.
-        pos = next(
-            (p for p in positions_list if getattr(p, "ticket", None) == ticket),
-            positions_list[0],
-        )
         # When SL/TP was REQUESTED, treat both an explicit-zero AND a
         # missing/None attribute on the broker side as "stop missing".
         # The previous "only check explicit zero" logic let a degraded
