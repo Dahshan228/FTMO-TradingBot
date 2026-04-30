@@ -166,6 +166,20 @@ def main() -> None:
     # BLOCKING-5: ControlBus so the dashboard can send kill_switch / shutdown.
     control_bus = ControlBus(db)
 
+    # News gate — only constructed when news.enabled=true. Same calendar
+    # file the equity bot uses; the country expansion to JP/GB/EU added
+    # for forex protection benefits BTC too (Fed days move BTC).
+    news_gate = None
+    news_cfg = config.get("news", {})
+    if news_cfg.get("enabled", False):
+        from src.broker.news_gate import NewsGate
+        news_gate = NewsGate(
+            calendar_path=news_cfg.get("calendar_path", "config/economic_calendar.json"),
+            block_before_min=int(news_cfg.get("block_minutes_before", 30)),
+            block_after_min=int(news_cfg.get("block_minutes_after", 15)),
+        )
+        logger.info("News gate enabled (%d events loaded)", len(news_gate._events))
+
     notifier.send_startup(f"BTC Trend Bot | {display_mode} | {symbol}")
 
     runner = BTCTrendRunner(
@@ -176,6 +190,7 @@ def main() -> None:
         ftmo_compliance=ftmo_compliance,
         ftmo_store=ftmo_store,
         control_bus=control_bus,
+        news_gate=news_gate,
     )
 
     # BLOCKING-2: startup reconciliation before any scheduled jobs run.

@@ -456,7 +456,16 @@ def loop_status(db: Database) -> dict:
     on clean data.
     """
     hb_raw = db.get_state("heartbeat_iso")
-    paused_raw = db.get_state("paused")
+    # Prefer the provider-scoped halt flag (durable, written by
+    # _save_halt_flags). Fall back to the legacy unscoped "paused" key
+    # for older DBs that pre-date the scope split. Try both common
+    # provider scopes — equity bot uses "mt5" in production today, but
+    # some test fixtures still use "alpaca".
+    paused_raw = (
+        db.get_state("mt5:halt_paused")
+        or db.get_state("alpaca:halt_paused")
+        or db.get_state("paused")
+    )
     model_path = db.get_state("model_path") or ""
     stream_mode = db.get_state("stream_mode") == "1"
     fetch_circuit_tripped = db.get_state("fetch_circuit_tripped") == "1"
@@ -986,8 +995,10 @@ def load_equity_trade_markers(db: Database) -> pd.DataFrame:
     return df
 
 
-def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame:
-    """Fetch recent SPY intraday bars for the dashboard chart.
+def spy_intraday_bars(
+    period: str = "5d", interval: str = "15m", yf_symbol: str = "SPY",
+) -> pd.DataFrame:
+    """Fetch recent intraday bars for the dashboard chart.
 
     yfinance is the data source — the project DB only stores daily bars
     (training pipeline doesn't need intraday for the current model). Returns
@@ -995,13 +1006,18 @@ def spy_intraday_bars(period: str = "5d", interval: str = "15m") -> pd.DataFrame
     responsible for caching (the dashboard wraps this in @st.cache_data
     with a 60s TTL so we don't hammer yfinance every 30s render cycle).
 
+    ``yf_symbol`` defaults to SPY but should be overridden for non-Alpaca
+    setups so the chart matches the actual traded instrument. In MT5/FTMO
+    mode the bot trades US500.sim (a CFD on the S&P 500 cash index); the
+    natural yfinance proxy is ``^GSPC`` (the cash index itself), not SPY.
+
     Returns an empty DataFrame on any fetch failure — chart code handles
     the empty case gracefully so a transient yfinance outage doesn't take
     out the whole dashboard.
     """
     try:
         import yfinance as yf
-        df = yf.Ticker("SPY").history(period=period, interval=interval)
+        df = yf.Ticker(yf_symbol).history(period=period, interval=interval)
     except Exception:
         return pd.DataFrame()
     if df is None or df.empty:
@@ -1135,17 +1151,23 @@ def load_forex_chart(symbol: str, n_days: int = 120, fast: int | None = None, sl
     return out[["timestamp", "close", "fast_ma", "slow_ma"]].tail(n_days).reset_index(drop=True)
 
 
-def load_equity_chart(db: Database, n_days: int = 60) -> pd.DataFrame:
-    """SPY daily bars merged with the bot's recorded signal scores.
+def load_equity_chart(
+    db: Database, n_days: int = 60, yf_symbol: str = "SPY",
+) -> pd.DataFrame:
+    """Daily bars for the equity-bot chart, merged with recorded signal scores.
 
     Columns: ``[timestamp, close, signal_score]``. The ``signal_score`` column
     is NaN on days with no recorded score (which is most of them — the bot
     only logs scores when it actually evaluates). Returns an empty frame on
     yfinance failure.
+
+    ``yf_symbol`` defaults to SPY for backward compat. Caller should override
+    to ``^GSPC`` when the bot is trading US500.sim (FTMO MT5) so the chart
+    matches the actual primary series the model sees.
     """
     period = f"{n_days + 5}d"
     try:
-        df = _fetch_yf_history("SPY", period)
+        df = _fetch_yf_history(yf_symbol, period)
     except Exception:
         return pd.DataFrame(columns=["timestamp", "close", "signal_score"])
     if df is None or df.empty:

@@ -1029,6 +1029,82 @@ class TestCheckJobDone:
         assert reason == "lost"
 
 
+class TestCloseConsoleAncestorSafety:
+    """_close_console_ancestor must NOT terminate a console that's also
+    an ancestor of the dashboard process. Audit found that an orphan
+    bot launched from the same cmd.exe that hosts streamlit would lead
+    to terminating cmd.exe, taking down the dashboard.
+    """
+
+    def test_skips_console_shared_with_calling_process(self):
+        """When the candidate console PID is in the calling process's
+        ancestor chain, don't terminate it.
+        """
+        from unittest.mock import MagicMock, patch
+        from src.broker.job_manager import _close_console_ancestor
+
+        # Mock psutil with: bot pid → cmd.exe (PID 100) → ...
+        # AND self process → cmd.exe (PID 100) → ... (shared!)
+        bot_proc = MagicMock()
+        cmd_proc = MagicMock()
+        cmd_proc.pid = 100
+        cmd_proc.name.return_value = "cmd.exe"
+        cmd_proc.terminate = MagicMock()
+        bot_proc.parents.return_value = [cmd_proc]
+
+        self_proc = MagicMock()
+        self_proc.parents.return_value = [cmd_proc]  # SAME cmd.exe
+
+        fake_psutil = MagicMock()
+        fake_psutil.Process.side_effect = lambda pid: (
+            bot_proc if pid == 999 else self_proc
+        )
+        fake_psutil.NoSuchProcess = type("NSP", (Exception,), {})
+        fake_psutil.AccessDenied = type("AD", (Exception,), {})
+
+        with patch.dict("sys.modules", {"psutil": fake_psutil}):
+            _close_console_ancestor(999)
+
+        # cmd.exe must NOT have been terminated — it's the dashboard's host
+        cmd_proc.terminate.assert_not_called()
+
+    def test_terminates_unshared_console(self):
+        """When the bot's console is NOT in the calling process's chain,
+        the console SHOULD be terminated (normal cleanup case).
+        """
+        from unittest.mock import MagicMock, patch
+        from src.broker.job_manager import _close_console_ancestor
+
+        bot_proc = MagicMock()
+        bot_cmd = MagicMock()
+        bot_cmd.pid = 200  # bot's console
+        bot_cmd.name.return_value = "cmd.exe"
+        bot_cmd.terminate = MagicMock()
+        bot_cmd.wait = MagicMock()
+        bot_proc.parents.return_value = [bot_cmd]
+
+        self_proc = MagicMock()
+        self_cmd = MagicMock()
+        self_cmd.pid = 300  # different cmd.exe
+        self_cmd.name.return_value = "cmd.exe"
+        self_proc.parents.return_value = [self_cmd]
+
+        fake_psutil = MagicMock()
+        fake_psutil.Process.side_effect = lambda pid: (
+            bot_proc if pid == 999 else self_proc
+        )
+        fake_psutil.NoSuchProcess = type("NSP", (Exception,), {})
+        fake_psutil.AccessDenied = type("AD", (Exception,), {})
+        fake_psutil.TimeoutExpired = type("TE", (Exception,), {})
+
+        with patch.dict("sys.modules", {"psutil": fake_psutil}):
+            _close_console_ancestor(999)
+
+        # bot's cmd.exe terminated; self's cmd.exe untouched
+        bot_cmd.terminate.assert_called_once()
+        self_cmd.terminate.assert_not_called()
+
+
 class TestAdoptRunningSupervisors:
     """Cover the adoption logic that re-binds the state DB to running
     supervisor / bot processes the dashboard didn't spawn."""

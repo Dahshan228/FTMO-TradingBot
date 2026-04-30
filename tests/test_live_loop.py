@@ -1390,6 +1390,115 @@ class TestFetchCircuitBreaker:
         assert loop._paused is True
 
 
+class TestEquityCombinedExposure:
+    """Equity bot must enforce the combined-exposure cap when provider=mt5,
+    matching what BTC and forex bots already do. Audit found this missing
+    in production — equity could push combined exposure past 60% if BTC
+    and forex were already loaded.
+    """
+
+    def _make_loop(self, config, adapter):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db, provider=config["broker"]["provider"]),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_mt5_provider_blocks_entry_when_combined_exposure_exceeds_cap(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+        config["risk"]["combined_exposure_cap_pct"] = 0.60
+
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        loop = self._make_loop(config, adapter)
+
+        # Patch check_combined_exposure to report cap breach.
+        with patch(
+            "src.risk.combined_exposure.check_combined_exposure",
+            return_value=(False, 0.65),
+        ) as mock_check:
+            action = TradeAction(action="buy", size=0.30, reason="signal_long", price=470.0)
+            result = loop._execute_action(action, 470.0)
+
+        assert result is None, "entry must be refused when cap breached"
+        mock_check.assert_called_once()
+        # No order should have been submitted to the broker
+        assert len(adapter.order_history) == 0
+
+    def test_mt5_provider_allows_entry_when_under_cap(self):
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+        config["risk"]["combined_exposure_cap_pct"] = 0.60
+
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        loop = self._make_loop(config, adapter)
+
+        with patch(
+            "src.risk.combined_exposure.check_combined_exposure",
+            return_value=(True, 0.45),
+        ) as mock_check:
+            action = TradeAction(action="buy", size=0.30, reason="signal_long", price=470.0)
+            result = loop._execute_action(action, 470.0)
+
+        assert result == pytest.approx(470.0), "entry must proceed under cap"
+        mock_check.assert_called_once()
+        assert len(adapter.order_history) == 1
+
+    def test_mt5_provider_fails_closed_on_exposure_check_exception(self):
+        """A DB blip must not silently disable the cap. Refuse the entry."""
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        config["broker"]["provider"] = "mt5"
+        config["broker"]["mt5"] = {"symbol": "US500.sim"}
+
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        loop = self._make_loop(config, adapter)
+
+        with patch(
+            "src.risk.combined_exposure.check_combined_exposure",
+            side_effect=RuntimeError("DB locked"),
+        ):
+            action = TradeAction(action="buy", size=0.30, reason="signal_long", price=470.0)
+            result = loop._execute_action(action, 470.0)
+
+        assert result is None, "must fail-CLOSED on exposure check exception"
+        assert len(adapter.order_history) == 0
+
+    def test_alpaca_provider_skips_combined_exposure_check(self):
+        """Alpaca single-bot setup has no need for combined exposure — the
+        cap fires only in MT5 mode where multiple bots share an account.
+        """
+        from src.execution.engine import TradeAction
+
+        config = _make_config()
+        # provider stays "mock" (default), broker.mt5 not configured
+        adapter = MockAdapter(equity=100_000, fill_price=470.0)
+        loop = self._make_loop(config, adapter)
+
+        with patch(
+            "src.risk.combined_exposure.check_combined_exposure",
+        ) as mock_check:
+            action = TradeAction(action="buy", size=0.08, reason="signal_long", price=470.0)
+            result = loop._execute_action(action, 470.0)
+
+        assert result == pytest.approx(470.0)
+        mock_check.assert_not_called()
+
+
 class TestFetchMultiMT5Alias:
     """When provider=mt5, the fetcher's primary slot is the MT5 symbol
     (e.g. ``US500.sim``), but ``compute_features`` requires the key

@@ -1982,6 +1982,52 @@ class LiveTradingLoop:
                 if buying_power is not None:
                     _capped_notional = min(_capped_notional, float(buying_power))
                 _capped_size_frac = _capped_notional / _eq if _eq > 0 else 0.0
+
+                # Combined-exposure cap across all bots. BTC and forex bots
+                # check this before entering; the equity bot must too. Without
+                # this, equity could enter at 30% while BTC + forex are
+                # already at 27%, pushing combined exposure to 57% — under
+                # the 60% cap today but a single sizing change would breach.
+                # Fail-CLOSED on exception (matches BTC/forex pattern):
+                # missing the cap on a transient DB blip is worse than
+                # missing one entry. Equity bot uses provider="mt5" for
+                # state scoping (matches StateManager.provider).
+                provider = self._config.get("broker", {}).get("provider", "alpaca")
+                if provider == "mt5" and _capped_size_frac > 0:
+                    combined_cap = float(
+                        self._config.get("risk", {})
+                        .get("combined_exposure_cap_pct", 0.60)
+                    )
+                    try:
+                        from src.risk.combined_exposure import check_combined_exposure
+                        allowed, combined_pct = check_combined_exposure(
+                            db=self._state._db,
+                            equity=_eq,
+                            this_provider=self._state._provider,
+                            this_size_pct=_capped_size_frac,
+                            cap_pct=combined_cap,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "Equity: combined exposure check raised: %s — "
+                            "refusing entry (fail-CLOSED)", exc,
+                        )
+                        try:
+                            self._notifier.send_error(
+                                f"Equity: combined exposure check failed: {exc}",
+                                context="equity_combined_exposure",
+                            )
+                        except Exception:
+                            pass
+                        return None
+                    if not allowed:
+                        logger.warning(
+                            "Equity: combined exposure %.2f%% would exceed "
+                            "cap %.2f%% — skipping entry",
+                            combined_pct * 100, combined_cap * 100,
+                        )
+                        return None
+
                 qty = self._broker.quantize_size(
                     size_frac=_capped_size_frac,
                     equity=_eq,
@@ -3526,9 +3572,13 @@ class LiveTradingLoop:
         cuts the write-lock contention window proportionally.
         """
         try:
+            # NOTE: don't write unscoped "paused" here — the durable halt
+            # state lives in the provider-scoped halt flags (e.g.
+            # "mt5:halt_paused") written by _save_halt_flags. Writing both
+            # creates two sources of truth that drift across crash/restart
+            # cycles. Dashboard now reads the scoped halt_paused directly.
             updates: dict[str, str] = {
                 "heartbeat_iso": self._now().isoformat(),
-                "paused": "1" if self._paused else "0",
                 "model_path": self._model_path or "",
                 "stream_mode": "1" if self._bar_stream is not None else "0",
                 "fetch_circuit_tripped": "1" if self._fetch_circuit_tripped else "0",

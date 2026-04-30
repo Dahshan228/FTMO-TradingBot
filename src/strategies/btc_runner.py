@@ -76,6 +76,7 @@ class BTCTrendRunner:
         ftmo_compliance: "FTMOCompliance | None" = None,
         ftmo_store: "FTMOStateStore | None" = None,
         control_bus: "ControlBus | None" = None,
+        news_gate: "NewsGate | None" = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -84,6 +85,11 @@ class BTCTrendRunner:
         self._ftmo = ftmo_compliance
         self._ftmo_store = ftmo_store
         self._control_bus = control_bus
+        # News gate — blocks entries near high-impact macro events (FOMC,
+        # CPI, NFP, BoJ, BoE, ECB rate decisions). Audit found that prior
+        # to this wiring the BTC bot traded BoJ/Fed days unaware. Existing
+        # entries are not affected; only fresh entries are gated.
+        self._news_gate = news_gate
 
         btc_cfg = config["broker"]["btc"]
         self._symbol: str = btc_cfg["symbol"]
@@ -169,12 +175,17 @@ class BTCTrendRunner:
             misfire_grace_time=3600,
         )
 
-        # HIGH-bonus-1: FTMO daily baseline reset at 17:00 Europe/Prague.
+        # FTMO daily baseline sync at 17:01 Europe/Prague — 1 minute after
+        # the equity bot's canonical reset (17:00) so the saved value is
+        # available when BTC reads it. With this offset BTC reads the
+        # equity bot's value via FTMOStateStore.load_prev_day_close()
+        # instead of calling get_account independently. Falls back to
+        # direct get_account if the equity bot baseline isn't present.
         scheduler.add_job(
             self._ftmo_daily_baseline_reset,
             "cron",
             hour=17,
-            minute=0,
+            minute=1,
             timezone=ZoneInfo("Europe/Prague"),
             id="btc_ftmo_daily_baseline_reset",
             misfire_grace_time=3600,
@@ -477,7 +488,23 @@ class BTCTrendRunner:
         H4: checks combined account-level exposure before entering.
         H5: broker I/O (get_account, submit_order) happens outside the lock.
         Lock is acquired only to write the new _position after the fill.
+        News gate: blocks entries within ±block_minutes of high-impact
+        events. Existing positions are not affected — exits stay armed.
         """
+        # News gate FIRST — cheaper than fetching equity, and an entry
+        # blocked by the gate doesn't need any further work. Fail-closed
+        # behavior is inside should_block (returns blocked=True with
+        # event_name="calendar_unavailable" on missing/corrupt calendar).
+        if self._news_gate is not None:
+            now = datetime.now(timezone.utc)
+            blocked, event = self._news_gate.should_block(now)
+            if blocked:
+                logger.info(
+                    "BTCTrendRunner: news gate active (%s) — entry skipped",
+                    event,
+                )
+                return
+
         try:
             account = self._broker.get_account()
             equity = float(account.equity)
@@ -1121,23 +1148,55 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _ftmo_daily_baseline_reset(self) -> None:
-        """Capture broker equity at 17:00 Europe/Prague as the FTMO daily baseline.
+        """Sync FTMO daily baseline at 17:00 Europe/Prague.
 
-        Mirrors the equity bot's _ftmo_daily_baseline_reset in live_loop.py.
-        Without this call the BTC bot's daily loss baseline never advances past
-        the initial balance, making the daily-loss gate more permissive than
-        FTMO's actual rule after a winning streak.
+        Reads the equity bot's canonical baseline (provider="mt5") rather
+        than calling get_account() independently. Three independent
+        get_account reads at the same instant can return slightly
+        different values due to intervening fills — and persisting three
+        diverging baselines means each bot's daily-loss gate is on a
+        different reference, which can let one bot keep trading while
+        another has already tripped. Single source of truth fixes that.
+
+        Falls back to a direct get_account() read if the equity-bot
+        baseline isn't available yet (cold-start, equity bot offline).
         """
         if self._ftmo is None or self._ftmo_store is None:
             return
+        # Try the canonical equity-bot baseline first. Build a transient
+        # FTMOStateStore scoped to provider="mt5" (the equity bot's
+        # provider) to read its persisted value.
+        equity: float | None = None
         try:
-            equity = self._broker.get_account().equity
+            from src.risk.ftmo_compliance import FTMOStateStore as _Store
+            equity_store = _Store(self._state._db, provider="mt5")
+            equity = equity_store.load_prev_day_close()
         except Exception as exc:
-            logger.error("BTCTrendRunner: FTMO baseline reset: get_account failed: %s", exc)
-            return
+            logger.warning(
+                "BTCTrendRunner: could not read equity-bot baseline: %s — "
+                "falling back to direct get_account()", exc,
+            )
+        if equity is None:
+            # Equity bot hasn't run its reset yet (or is offline).
+            try:
+                equity = float(self._broker.get_account().equity)
+            except Exception as exc:
+                logger.error(
+                    "BTCTrendRunner: FTMO baseline reset: get_account failed: %s",
+                    exc,
+                )
+                return
+            logger.info(
+                "BTCTrendRunner: FTMO baseline reset (direct fallback): "
+                "equity=%.2f", equity,
+            )
+        else:
+            logger.info(
+                "BTCTrendRunner: FTMO baseline reset (synced from equity bot): "
+                "equity=%.2f", equity,
+            )
         self._ftmo_store.save_prev_day_close(equity)
         self._ftmo.update_daily_baseline(equity)
-        logger.info("BTCTrendRunner: FTMO daily baseline reset: equity=%.2f", equity)
 
 
 # ---------------------------------------------------------------------------

@@ -1376,16 +1376,29 @@ def _cached_spy_intraday(period: str = "5d", interval: str = "15m") -> pd.DataFr
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _cached_equity_chart(n_days: int, db_path: str) -> pd.DataFrame:
+def _cached_equity_chart(n_days: int, db_path: str, yf_symbol: str) -> pd.DataFrame:
     """60s cache to match _cached_spy_intraday's pattern. ``db_path`` is
     included in the cache key so different DB paths cache independently
-    (test isolation)."""
+    (test isolation). ``yf_symbol`` keys the cache so MT5 (^GSPC) and
+    Alpaca (SPY) modes don't share cache rows."""
     from src.broker.dashboard_data import load_equity_chart
     db = Database(db_path)
     try:
-        return load_equity_chart(db, n_days=n_days)
+        return load_equity_chart(db, n_days=n_days, yf_symbol=yf_symbol)
     finally:
         db.close()
+
+
+def _equity_chart_yf_symbol(config: dict) -> str:
+    """Pick the right yfinance ticker for the equity-bot chart.
+
+    Alpaca mode → SPY ETF (matches what the bot trades).
+    MT5 mode (US500.sim CFD) → ^GSPC cash index (the primary series the
+    model uses; SPY ETF and US500 CFD diverge intraday around dividends
+    and ETF-arb windows).
+    """
+    provider = config.get("broker", {}).get("provider", "alpaca")
+    return "^GSPC" if provider == "mt5" else "SPY"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -1531,17 +1544,19 @@ def _render_equity_bot_section(db: Database, config: dict) -> None:
     from src.broker.dashboard_data import (
         load_bot_intent, load_equity_trade_markers,
     )
-    with st.expander("Equity Bot (SPY)", expanded=False):
+    yf_symbol = _equity_chart_yf_symbol(config)
+    section_label = "S&P 500 (^GSPC)" if yf_symbol == "^GSPC" else "SPY"
+    with st.expander(f"Equity Bot ({section_label})", expanded=False):
         try:
             intent = load_bot_intent(db, "last_intent")
             _render_bot_intent_pill(intent, "Equity")
             db_path = config.get("data", {}).get("db_path", "data/trading.db")
-            chart_df = _cached_equity_chart(60, db_path)
+            chart_df = _cached_equity_chart(60, db_path, yf_symbol)
             markers = load_equity_trade_markers(db)
             overlays = [("signal_score", "signal score")] if "signal_score" in chart_df.columns else None
             _make_price_chart(
                 chart_df,
-                title="SPY -- daily",
+                title=f"{section_label} -- daily",
                 overlays=overlays,
                 markers=markers,
             )

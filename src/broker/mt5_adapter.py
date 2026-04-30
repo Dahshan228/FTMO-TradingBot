@@ -769,14 +769,25 @@ class MT5Adapter(BrokerAdapter):
             (p for p in positions_list if getattr(p, "ticket", None) == ticket),
             positions_list[0],
         )
-        # Only check for explicit zero — a missing attribute means the broker
-        # response format is unusual; warn but don't trigger defensive modify.
+        # When SL/TP was REQUESTED, treat both an explicit-zero AND a
+        # missing/None attribute on the broker side as "stop missing".
+        # The previous "only check explicit zero" logic let a degraded
+        # MT5 response that returned positions without an ``sl`` attribute
+        # silently pass through — leaving the bot believing the SL is
+        # attached when there is no broker-side stop. Defensive modify
+        # is the safer default; if the attribute is genuinely missing
+        # because of an unusual broker response, modify_stops will be
+        # idempotent (no-op when stops are already correct).
         sl_on_broker = getattr(pos, "sl", None)
         tp_on_broker = getattr(pos, "tp", None)
-        sl_missing = sl is not None and sl_on_broker is not None and float(sl_on_broker) == 0.0
-        tp_missing = tp is not None and tp_on_broker is not None and float(tp_on_broker) == 0.0
+        sl_missing = sl is not None and (
+            sl_on_broker is None or float(sl_on_broker) == 0.0
+        )
+        tp_missing = tp is not None and (
+            tp_on_broker is None or float(tp_on_broker) == 0.0
+        )
         if not sl_missing and not tp_missing:
-            return  # stops attached correctly (or not inspectable)
+            return  # stops attached correctly
 
         logger.error(
             f"MT5 silently dropped SL/TP after fill: ticket={ticket} "

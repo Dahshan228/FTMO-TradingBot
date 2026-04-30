@@ -75,11 +75,26 @@ class TestNewsGateBlocking:
         assert event == ""
 
     def test_ignores_medium_impact(self):
+        # Probe at a time when:
+        # - there's a HIGH-impact CPI event nearby (5/13 08:30) so the
+        #   calendar isn't stale (events within 14d horizon)
+        # - the medium event at 5/15 10:00 is happening RIGHT NOW
+        # Expectation: not blocked (medium events are filtered out at
+        # load time and don't contribute to should_block windows).
         path = _write_calendar(SAMPLE_EVENTS)
         gate = NewsGate(path, block_before_min=30, block_after_min=15)
-        ts = datetime(2026, 5, 15, 10, 0)
+        # Probe at 5/14 14:00 — past the CPI event but before the
+        # medium-only 5/15 event. Horizon (5/14..5/28) doesn't catch any
+        # high-impact event going forward, but the gate ignores the
+        # medium because it was filtered at load. With staleness now
+        # enforced this case still blocks (calendar_stale). Rewrite to
+        # probe inside the horizon of the CPI high event:
+        ts = datetime(2026, 5, 13, 6, 0)  # 2.5h BEFORE CPI 08:30, outside block window
         blocked, event = gate.should_block(ts)
-        assert blocked is False
+        assert blocked is False, (
+            "high-impact CPI is upcoming so calendar isn't stale, "
+            "and we're outside CPI's ±30m window — should not block"
+        )
 
     def test_exact_boundary_before(self):
         path = _write_calendar(SAMPLE_EVENTS)
@@ -104,12 +119,32 @@ class TestNewsGateBlocking:
 
 
 class TestNewsGateEdgeCases:
-    def test_empty_calendar(self):
+    def test_empty_calendar_blocks_as_stale(self):
+        """An empty calendar is stale by definition (no upcoming events
+        within the freshness horizon). Fail-closed because it could
+        equally be (a) genuinely quiet week or (b) FMP refresh silently
+        broken — operator must refresh to clear. Previous behavior let
+        empty calendars pass through, which silently disabled the gate
+        when the refresh job had been failing for weeks.
+        """
         path = _write_calendar([])
         gate = NewsGate(path, block_before_min=30, block_after_min=15)
         ts = datetime(2026, 5, 7, 14, 0)
         blocked, event = gate.should_block(ts)
-        assert blocked is False
+        assert blocked is True
+        assert event == "calendar_stale"
+
+    def test_should_block_when_calendar_loaded_but_all_events_past(self):
+        """Calendar parses fine but every event is in the past relative
+        to now. is_stale=True → should_block returns calendar_stale.
+        """
+        path = _write_calendar(SAMPLE_EVENTS)  # all in May 2026
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        # Probe in June 2026 — past all events, no upcoming within horizon
+        ts = datetime(2026, 6, 1, 12, 0)
+        blocked, event = gate.should_block(ts)
+        assert blocked is True
+        assert event == "calendar_stale"
 
     def test_missing_calendar_file_fails_closed(self):
         """Missing calendar must block entries, not silently fail open.

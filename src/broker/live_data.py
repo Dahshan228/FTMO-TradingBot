@@ -255,7 +255,23 @@ class MultiTickerFetcher:
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"Could not read ticker cache index {index_path}: {e}")
             return
+        # Reject cached tickers that aren't in the CURRENT fetcher's
+        # ticker list. Without this filter, switching providers (alpaca
+        # → mt5) leaves a stale SPY.parquet from a prior run sitting in
+        # the cache dir; index.json's dict iterator would rehydrate it
+        # alongside the new US500.sim, polluting downstream code that
+        # iterates self._cache (e.g. _compute_regime, _check_stale_tickers).
+        # The filter is a set membership check on self.tickers — the
+        # source of truth for "what should be in the cache right now".
+        configured = set(self.tickers)
         for ticker, iso_date in meta.items():
+            if ticker not in configured:
+                logger.info(
+                    "Skipping stale cache entry for %r — not in current "
+                    "fetcher tickers (likely left over from a prior provider)",
+                    ticker,
+                )
+                continue
             df_path = root / f"{_safe_ticker_filename(ticker)}.parquet"
             if not df_path.exists():
                 continue

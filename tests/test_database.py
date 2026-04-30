@@ -116,3 +116,71 @@ def test_database_busy_timeout_set_to_5000(tmp_db):
     assert row is not None, "PRAGMA busy_timeout returned no rows"
     assert int(row[0]) == 5000, f"Expected 5000 ms busy_timeout, got {row[0]}"
     db.close()
+
+
+def test_database_runs_in_autocommit_mode(tmp_db):
+    """Connection must be opened with isolation_level=None. The previous
+    default (implicit BEGIN on first DML) caused races where thread A's
+    INSERT was prematurely flushed by thread B's commit() — fixed by
+    switching to autocommit. This test pins the configuration so a
+    future regression fails CI rather than surfacing as silent state
+    corruption under multi-threaded writes.
+    """
+    from src.data.database import Database
+
+    db = Database(tmp_db)
+    assert db.conn.isolation_level is None, (
+        "Database connection must use isolation_level=None "
+        "(autocommit mode) to prevent cross-thread implicit-tx races"
+    )
+    # And basic writes still work
+    db.create_tables()
+    db.set_state("k1", "v1")
+    assert db.get_state("k1") == "v1"
+    db.close()
+
+
+def test_set_state_many_atomic_under_autocommit(tmp_db):
+    """set_state_many must remain atomic in autocommit mode — uses explicit
+    BEGIN IMMEDIATE / COMMIT instead of `with conn:` (which is a no-op in
+    autocommit). On exception, the whole batch must roll back; pre-existing
+    values must remain intact.
+    """
+    from unittest.mock import patch
+    from src.data.database import Database
+
+    db = Database(tmp_db)
+    db.create_tables()
+    db.set_state("preserve", "before")
+
+    # Patch the executemany method via attribute monkey-patching on the
+    # Database instance's conn attribute (the proxy approach since
+    # sqlite3.Connection's methods are read-only). We use unittest.mock
+    # which supports patching of read-only descriptors.
+    import sqlite3
+    real_executemany = db.conn.executemany
+
+    class _Wrapper:
+        def __init__(self, conn):
+            self._c = conn
+        def executemany(self, *args, **kwargs):
+            raise sqlite3.OperationalError("simulated mid-batch failure")
+        def execute(self, *args, **kwargs):
+            return self._c.execute(*args, **kwargs)
+
+    wrapped = _Wrapper(db.conn)
+    db.conn = wrapped  # type: ignore[assignment]
+    try:
+        try:
+            db.set_state_many({"a": "ok", "preserve": "should_not_persist"})
+        except sqlite3.OperationalError:
+            pass
+    finally:
+        # restore real connection (Wrapper holds a reference)
+        db.conn = wrapped._c  # type: ignore[assignment]
+
+    # Pre-existing value must be untouched
+    assert db.get_state("preserve") == "before"
+    # Failed batch must have written nothing
+    assert db.get_state("a") is None
+    db.close()

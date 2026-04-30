@@ -823,3 +823,66 @@ def test_submit_order_falls_back_to_result_price_when_position_not_found(mock_mt
         side="buy", qty=0.10, symbol="US500", sl=None, tp=None,
     )
     assert order.filled_avg_price == 5500.0  # falls back to result.price
+
+
+def test_verify_sl_attached_treats_missing_attr_as_missing(mock_mt5, monkeypatch):
+    """When SL is requested but the broker-side position object lacks an
+    `sl` attribute (or `sl=None`), defensive modify_stops MUST fire. The
+    previous logic only flagged explicit zero, letting a degraded MT5
+    response with stripped attributes silently pass — leaving the bot
+    convinced its SL is attached when there is no broker-side stop.
+    """
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    # Position object missing the sl attribute entirely.
+    pos_without_sl = SimpleNamespace(
+        ticket=12345, symbol="US500", volume=0.10, price_open=5500.0,
+        # no sl, no tp
+    )
+    mock_mt5.positions_get.return_value = (pos_without_sl,)
+
+    # Track modify_stops invocations on the adapter
+    modify_calls = []
+    original_modify = a.modify_stops
+
+    def _spy_modify(*args, **kwargs):
+        modify_calls.append((args, kwargs))
+        return original_modify(*args, **kwargs)
+
+    a.modify_stops = _spy_modify  # type: ignore[assignment]
+    # Prevent the spy's underlying call from doing real work — mock out
+    # mt5.order_send so a defensive modify is a no-op.
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_DONE,
+    )
+
+    # Call the verifier with sl requested.
+    a._verify_sl_attached(ticket=12345, symbol="US500", sl=5400.0, tp=None)
+
+    # Defensive modify must have been attempted because sl was missing
+    assert len(modify_calls) == 1, (
+        "modify_stops must fire when broker-side position has no sl attribute"
+    )
+
+
+def test_verify_sl_attached_skips_when_no_sl_was_requested(mock_mt5, monkeypatch):
+    """If the caller didn't request a SL, missing attribute is fine —
+    no defensive modify needed. Pins the contract: the verifier only
+    fails-closed when there's a request to verify against.
+    """
+    a = _make_adapter(mock_mt5, monkeypatch)
+    pos_without_sl = SimpleNamespace(
+        ticket=99, symbol="US500", volume=0.10, price_open=5500.0,
+    )
+    mock_mt5.positions_get.return_value = (pos_without_sl,)
+
+    modify_calls = []
+    original_modify = a.modify_stops
+    def _spy(*args, **kwargs):
+        modify_calls.append(args)
+        return original_modify(*args, **kwargs)
+    a.modify_stops = _spy  # type: ignore[assignment]
+
+    # No SL or TP requested — verifier should not flag anything.
+    a._verify_sl_attached(ticket=99, symbol="US500", sl=None, tp=None)
+    assert modify_calls == []

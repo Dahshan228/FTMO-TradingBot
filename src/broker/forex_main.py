@@ -159,6 +159,21 @@ def main() -> None:
     notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))
     control_bus = ControlBus(db)
 
+    # News gate — primary defense for forex pairs against BoJ/BoE/ECB
+    # rate decisions. Same calendar file the equity + BTC bots use; the
+    # country expansion to JP/GB/UK/EU events is what makes this useful
+    # for forex.
+    news_gate = None
+    news_cfg = config.get("news", {})
+    if news_cfg.get("enabled", False):
+        from src.broker.news_gate import NewsGate
+        news_gate = NewsGate(
+            calendar_path=news_cfg.get("calendar_path", "config/economic_calendar.json"),
+            block_before_min=int(news_cfg.get("block_minutes_before", 30)),
+            block_after_min=int(news_cfg.get("block_minutes_after", 15)),
+        )
+        logger.info("News gate enabled (%d events loaded)", len(news_gate._events))
+
     notifier.send_startup(
         f"Forex Trend Bot | {display_mode} | {','.join(symbols)}"
     )
@@ -171,6 +186,7 @@ def main() -> None:
         ftmo_compliance=ftmo_compliance,
         ftmo_store=ftmo_store,
         control_bus=control_bus,
+        news_gate=news_gate,
     )
 
     # Per-pair startup reconciliation. A halt on ONE pair must not take

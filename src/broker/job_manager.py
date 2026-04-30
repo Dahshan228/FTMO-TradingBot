@@ -289,6 +289,14 @@ def _close_console_ancestor(pid: int) -> None:
     Stops at the first console ancestor — won't touch grandparent shells.
     No-op when the bot was launched detached (no console in the chain),
     which is what dashboard's `_spawn_detached` produces.
+
+    SAFETY: skip closing a console that is ALSO an ancestor of the calling
+    process. This prevents the case where streamlit was launched from a
+    cmd.exe and a separately-launched bot happens to be a child of the
+    SAME cmd.exe (e.g. operator opened both in one terminal). Walking
+    ancestors blindly would terminate cmd.exe and take the dashboard
+    down with it. The "shared console" check uses ancestor-of-self as
+    the allow-list.
     """
     try:
         import psutil
@@ -298,6 +306,18 @@ def _close_console_ancestor(pid: int) -> None:
         proc = psutil.Process(pid)
     except psutil.NoSuchProcess:
         return
+    # Compute the calling process's ancestor PIDs once. If a candidate
+    # console is in this set, it's a shared host — don't touch it.
+    self_ancestor_pids: set[int] = set()
+    try:
+        self_proc = psutil.Process(os.getpid())
+        for ap in self_proc.parents():
+            try:
+                self_ancestor_pids.add(ap.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
     try:
         ancestors = proc.parents()
     except psutil.NoSuchProcess:
@@ -308,6 +328,14 @@ def _close_console_ancestor(pid: int) -> None:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
         if name in _CONSOLE_PROCESS_NAMES:
+            if a.pid in self_ancestor_pids:
+                logger.info(
+                    "_close_console_ancestor: skipping %s (pid=%d) — "
+                    "shared with the calling process; closing it would "
+                    "kill the dashboard",
+                    name, a.pid,
+                )
+                return
             try:
                 a.terminate()
             except psutil.NoSuchProcess:

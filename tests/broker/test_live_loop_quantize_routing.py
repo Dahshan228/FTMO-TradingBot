@@ -26,6 +26,14 @@ def _make_loop_with_broker(quantize_return: float):
     loop._cancel_grace_s = 0.1
     loop._metrics = None
     loop._last_signal_score = 0.0
+    # Real dict (not auto-mock) so the combined-exposure provider check
+    # in _execute_action can call .get("broker", {}).get(...). Use
+    # provider="alpaca" to bypass the MT5-only combined exposure check;
+    # this test focuses on the quantize_size routing, not exposure logic.
+    loop._config = {
+        "broker": {"provider": "alpaca"},
+        "risk": {},
+    }
 
     # Guard checks that must pass
     loop._entry_allowed_by_freshness_guard = MagicMock(return_value=True)

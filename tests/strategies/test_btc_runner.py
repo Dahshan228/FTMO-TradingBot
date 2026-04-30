@@ -99,6 +99,7 @@ def _make_runner(
     ftmo=None,
     bars=None,
     position=None,
+    news_gate=None,
 ):
     from src.broker.mock_mt5_adapter import MockMT5Adapter
     from src.broker.state import StateManager
@@ -128,6 +129,7 @@ def _make_runner(
         state_manager=state,
         notifier=notifier,
         ftmo_compliance=ftmo,
+        news_gate=news_gate,
     )
     if bars is not None:
         runner._fetch_daily_bars = lambda: bars
@@ -538,6 +540,56 @@ def test_enter_long_skipped_when_min_lot_not_reached(tmp_db_path):
     assert runner._position is None
     # No trade notification should have been sent.
     notifier.send_trade.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# News gate
+# ---------------------------------------------------------------------------
+
+
+def test_enter_long_blocked_by_news_gate(tmp_db_path):
+    """When the news gate says block, _enter_long must not call submit_order.
+    Audit found BTC bot was unprotected against Fed/CPI/NFP days; this test
+    pins the protection in place so a future regression fails CI.
+    """
+    notifier = MagicMock()
+    broker = MagicMock()
+    # Mock a calendar-loaded gate that blocks the entry.
+    gate = MagicMock()
+    gate.should_block.return_value = (True, "FOMC Decision")
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier, news_gate=gate,
+    )
+    runner._enter_long(price=50_000.0, atr_price=1_000.0)
+
+    # Gate was consulted, broker was NOT called.
+    gate.should_block.assert_called_once()
+    broker.get_account.assert_not_called()
+    broker.submit_order.assert_not_called()
+    assert runner._position is None
+
+
+def test_enter_long_proceeds_when_news_gate_clear(tmp_db_path):
+    """When the gate is clear, entry proceeds normally (regression: ensure
+    we don't accidentally early-return when no event is firing)."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    broker = MockMT5Adapter(
+        symbol="BTCUSD.sim", initial_equity=100_000.0, price=50_000.0,
+        volume_min=0.01, volume_step=0.01, contract_size_per_lot=1.0,
+    )
+    notifier = MagicMock()
+    gate = MagicMock()
+    gate.should_block.return_value = (False, "")
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier, news_gate=gate,
+    )
+    runner._enter_long(price=50_000.0, atr_price=1_000.0)
+
+    gate.should_block.assert_called_once()
+    # Position was opened (broker accepted the order)
+    assert runner._position is not None
 
 
 # ---------------------------------------------------------------------------

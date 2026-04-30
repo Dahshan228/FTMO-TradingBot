@@ -73,11 +73,17 @@ class NewsGate:
 
         Returns (blocked, event_name). event_name is '' if not blocked.
 
-        Fail-closed on load failure: if the calendar file is missing or
-        corrupt, ``should_block`` returns ``(True, "calendar_unavailable")``
-        so the bot does not silently trade through CPI/FOMC when news
-        gating is enabled. Operator must refresh the calendar (via dashboard
-        or ``calendar_updater``) to unblock entries.
+        Fail-closed on TWO failure modes:
+          1. Load failure: file missing or corrupt → ``"calendar_unavailable"``.
+          2. Stale calendar: file loaded but no events within
+             ``STALE_HORIZON_DAYS`` of ``timestamp`` → ``"calendar_stale"``.
+             A successfully-parsed-but-months-old file (FMP refresh
+             silently failing for weeks) used to slip through the
+             load check and let the bot trade through CPI/FOMC because
+             the events weren't in the file. Stale-not-closed bug fixed.
+
+        Operator clears the block by refreshing the calendar (dashboard
+        button or ``calendar_updater``).
 
         Handles both tz-aware and naive timestamps by normalising to the
         configured trading timezone.
@@ -89,6 +95,13 @@ class NewsGate:
             ts = timestamp.replace(tzinfo=self._tz)
         else:
             ts = timestamp.astimezone(self._tz)
+
+        # Stale check: if no events fall within the freshness horizon of
+        # the given timestamp, the file is too old to trust. This is the
+        # silent-failure mode where FMP's weekly refresh has been broken
+        # for weeks but the file itself still loads.
+        if self.is_stale(now=ts):
+            return True, "calendar_stale"
 
         for event_time, event_name in self._events:
             window_start = event_time - self._block_before

@@ -10,7 +10,22 @@ class Database:
     def __init__(self, db_path: str):
         self.db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        # ``isolation_level=None`` puts the connection into autocommit mode:
+        # every statement commits immediately. Default Python sqlite3 mode
+        # (``isolation_level=""``) opens an implicit transaction on the
+        # first DML and only commits on explicit ``conn.commit()``. With
+        # ``check_same_thread=False`` and a connection shared across the
+        # APScheduler thread, websocket bar handler, order-stream daemon,
+        # heartbeat writer, and position saver, this caused races where
+        # thread A's INSERT (implicit BEGIN) was prematurely flushed by
+        # thread B's commit() — and rollbacks couldn't undo it.
+        # Autocommit eliminates the implicit-tx state entirely; each
+        # write is its own atomic statement. Multi-statement atomic
+        # batches must use explicit ``BEGIN IMMEDIATE`` / ``COMMIT``
+        # (see ``set_state_many`` and ``ControlBus.claim_pending``).
+        self.conn = sqlite3.connect(
+            db_path, check_same_thread=False, isolation_level=None,
+        )
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
@@ -148,15 +163,23 @@ class Database:
             except (TypeError, ValueError):
                 return 0
 
-        self.conn.executemany(
-            "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(_norm_ts(r.timestamp), r.ticker, float(r.open), float(r.high),
-              float(r.low), float(r.close), _norm_volume(r.volume),
-              float(r.vwap) if pd.notna(r.vwap) else None)
-             for r in records],
-        )
-        self.conn.commit()
+        # Wrap the bulk insert in an explicit transaction so we don't
+        # commit per-row under autocommit. Backfill of 252 daily bars
+        # × 11 tickers used to be ~2700 individual commits otherwise.
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(_norm_ts(r.timestamp), r.ticker, float(r.open), float(r.high),
+                  float(r.low), float(r.close), _norm_volume(r.volume),
+                  float(r.vwap) if pd.notna(r.vwap) else None)
+                 for r in records],
+            )
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
 
     def get_bars(self, ticker: str, limit: int | None = None) -> pd.DataFrame:
         if limit:
@@ -208,19 +231,24 @@ class Database:
         this so a crash mid-batch can't leave half-written state on restart.
         On any error the whole batch rolls back; pre-existing keys are
         unaffected.
+
+        Uses explicit ``BEGIN IMMEDIATE`` / ``COMMIT`` because the connection
+        runs in autocommit mode (``isolation_level=None``) — ``with conn:``
+        no longer provides automatic transaction wrapping in that mode.
         """
         if not items:
             return
+        self.conn.execute("BEGIN IMMEDIATE")
         try:
-            with self.conn:  # implicit BEGIN/COMMIT, ROLLBACK on exception
-                self.conn.executemany(
-                    "INSERT INTO state (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    list(items.items()),
-                )
+            self.conn.executemany(
+                "INSERT INTO state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                list(items.items()),
+            )
         except Exception:
-            # `with self.conn` rolled back; re-raise so caller sees the failure.
+            self.conn.execute("ROLLBACK")
             raise
+        self.conn.execute("COMMIT")
 
     def get_state(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()

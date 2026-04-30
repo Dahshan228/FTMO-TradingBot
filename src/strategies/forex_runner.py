@@ -96,6 +96,7 @@ class ForexTrendRunner:
         ftmo_compliance: "FTMOCompliance | None" = None,
         ftmo_store: "FTMOStateStore | None" = None,
         control_bus: "ControlBus | None" = None,
+        news_gate: "NewsGate | None" = None,
     ) -> None:
         self._config = config
         self._broker = broker
@@ -104,6 +105,10 @@ class ForexTrendRunner:
         self._ftmo = ftmo_compliance
         self._ftmo_store = ftmo_store
         self._control_bus = control_bus
+        # News gate — blocks entries near high-impact macro events. With
+        # the BoJ/BoE/ECB country expansion this is the primary defense
+        # against forex pairs trading through central-bank decisions.
+        self._news_gate = news_gate
 
         fx_cfg = config["broker"]["forex"]
         pairs_cfg = fx_cfg["pairs"]
@@ -183,9 +188,12 @@ class ForexTrendRunner:
             id="forex_daily_signal",
             misfire_grace_time=3600,
         )
+        # FTMO baseline sync at 17:02 Europe/Prague — 2 min after equity
+        # bot's canonical reset (17:00). Reads the equity bot's saved
+        # value rather than fetching independently to avoid read-skew.
         scheduler.add_job(
             self._ftmo_daily_baseline_reset, "cron",
-            hour=17, minute=0, timezone=ZoneInfo("Europe/Prague"),
+            hour=17, minute=2, timezone=ZoneInfo("Europe/Prague"),
             id="forex_ftmo_daily_baseline_reset", misfire_grace_time=3600,
         )
         if self._control_bus is not None:
@@ -471,6 +479,19 @@ class ForexTrendRunner:
     def _enter_long(
         self, symbol: str, price: float, atr_price: float, atr_stop_mult: float
     ) -> None:
+        # News gate FIRST — blocks new entries near high-impact events.
+        # JPY pairs are sensitive to BoJ; GBP pairs to BoE; both to FOMC.
+        # Existing positions are unaffected — exits remain armed.
+        if self._news_gate is not None:
+            now = datetime.now(timezone.utc)
+            blocked, event = self._news_gate.should_block(now)
+            if blocked:
+                logger.info(
+                    "ForexTrendRunner: news gate active (%s) — %s entry skipped",
+                    event, symbol,
+                )
+                return
+
         try:
             account = self._broker.get_account()
             equity = float(account.equity)
@@ -914,18 +935,43 @@ class ForexTrendRunner:
             logger.error("ForexTrendRunner: could not persist halt flag: %s", exc)
 
     def _ftmo_daily_baseline_reset(self) -> None:
+        """Sync FTMO daily baseline. Same single-source pattern as BTC bot:
+        read the equity-bot's canonical baseline rather than calling
+        get_account independently — three concurrent reads can diverge
+        and leave each bot's daily-loss gate on a different reference.
+        """
         if self._ftmo is None or self._ftmo_store is None:
             return
+        equity: float | None = None
         try:
-            equity = self._broker.get_account().equity
+            from src.risk.ftmo_compliance import FTMOStateStore as _Store
+            equity_store = _Store(self._state._db, provider="mt5")
+            equity = equity_store.load_prev_day_close()
         except Exception as exc:
-            logger.error(
-                "ForexTrendRunner: FTMO baseline reset: get_account failed: %s", exc
+            logger.warning(
+                "ForexTrendRunner: could not read equity-bot baseline: %s — "
+                "falling back to direct get_account()", exc,
             )
-            return
+        if equity is None:
+            try:
+                equity = float(self._broker.get_account().equity)
+            except Exception as exc:
+                logger.error(
+                    "ForexTrendRunner: FTMO baseline reset: get_account failed: %s",
+                    exc,
+                )
+                return
+            logger.info(
+                "ForexTrendRunner: FTMO baseline reset (direct fallback): "
+                "equity=%.2f", equity,
+            )
+        else:
+            logger.info(
+                "ForexTrendRunner: FTMO baseline reset (synced from equity bot): "
+                "equity=%.2f", equity,
+            )
         self._ftmo_store.save_prev_day_close(equity)
         self._ftmo.update_daily_baseline(equity)
-        logger.info("ForexTrendRunner: FTMO daily baseline reset: equity=%.2f", equity)
 
     # ------------------------------------------------------------------
     # Bar / price fetching (per symbol)

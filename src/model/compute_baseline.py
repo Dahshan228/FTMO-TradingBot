@@ -58,7 +58,19 @@ def main() -> int:
 
     primary_symbol = "SPY"
     if args.primary:
-        primary_symbol = args.primary if args.primary.startswith("^") else f"^{args.primary}"
+        # Pass through symbols that already carry yfinance / non-yfinance
+        # markers: ``^`` (cash indices like ^GSPC, ^VIX), ``=`` (FX pairs
+        # like DXY=F), ``.`` (FTMO MT5 symbols like US500.sim, BTCUSD.sim).
+        # Otherwise prefix ``^`` for cash-index style. Previous code did
+        # ``f"^{primary}"`` for any input not starting with ``^``, which
+        # produced ``^US500.sim`` from ``US500.sim`` — yfinance can't
+        # resolve that and the baseline was silently computed against
+        # whatever fallback symbol was in the bars dict.
+        p = args.primary
+        if p.startswith("^") or "=" in p or "." in p:
+            primary_symbol = p
+        else:
+            primary_symbol = f"^{p}"
     log.info(f"Primary instrument: {primary_symbol}")
 
     db = Database(config["data"]["db_path"])

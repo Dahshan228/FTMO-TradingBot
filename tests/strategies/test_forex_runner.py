@@ -237,6 +237,7 @@ def _make_runner(
     bars=None,
     position=None,
     position_symbol=None,
+    news_gate=None,
 ):
     from src.broker.state import StateManager
     from src.data.database import Database
@@ -263,6 +264,7 @@ def _make_runner(
         state_manager=state,
         notifier=notifier,
         ftmo_compliance=ftmo,
+        news_gate=news_gate,
     )
     if bars is not None:
         runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
@@ -1114,6 +1116,60 @@ def test_enter_long_quiet_on_market_closed_error(tmp_db_path):
     assert runner._positions["EURUSD.sim"] is None
     notifier.send_error.assert_not_called()
     notifier.send_trade.assert_not_called()
+
+
+def test_enter_long_blocked_by_news_gate(tmp_db_path):
+    """Forex bot must consult the news gate before opening a position.
+    JPY pairs around BoJ, GBP pairs around BoE, all pairs around FOMC.
+    """
+    broker = MagicMock()
+    notifier = MagicMock()
+    gate = MagicMock()
+    gate.should_block.return_value = (True, "BoJ Rate Decision")
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier,
+        news_gate=gate,
+        pairs=[{"symbol": "USDJPY.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+                "atr_stop_mult": 2.0, "position_size_pct": 0.05}],
+    )
+    runner._enter_long(
+        symbol="USDJPY.sim", price=159.42, atr_price=0.85, atr_stop_mult=2.0,
+    )
+
+    gate.should_block.assert_called_once()
+    broker.get_account.assert_not_called()
+    broker.submit_order.assert_not_called()
+    assert runner._positions["USDJPY.sim"] is None
+
+
+def test_enter_long_proceeds_when_news_gate_clear_forex(tmp_db_path):
+    """When the gate is clear, control proceeds past the gate check.
+    Verified by observing that broker.get_account() was reached — the
+    next step after the gate. Whether the order actually fills is
+    incidental; the regression we want to pin is that a clear gate
+    doesn't accidentally early-return.
+    """
+    broker = MagicMock()
+    broker.get_account.side_effect = RuntimeError("intentional stop after gate")
+    notifier = MagicMock()
+    gate = MagicMock()
+    gate.should_block.return_value = (False, "")
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier,
+        news_gate=gate,
+        pairs=[{"symbol": "USDJPY.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+                "atr_stop_mult": 2.0, "position_size_pct": 0.05}],
+    )
+    runner._enter_long(
+        symbol="USDJPY.sim", price=159.42, atr_price=0.85, atr_stop_mult=2.0,
+    )
+
+    # Gate was consulted AND we reached the next step (get_account).
+    # The RuntimeError after that proves we got past the gate.
+    gate.should_block.assert_called_once()
+    broker.get_account.assert_called_once()
 
 
 def test_close_position_quiet_on_market_closed_error(tmp_db_path):

@@ -85,6 +85,31 @@ def test_load_skips_missing_parquet(tmp_path):
     assert "SPY" not in f._cache
 
 
+def test_load_skips_tickers_not_in_current_config(tmp_path):
+    """Switching providers (alpaca→mt5) leaves stale SPY.parquet in the
+    cache dir alongside index.json's SPY entry. The new fetcher is
+    configured with US500.sim, not SPY. Loading must skip SPY rather
+    than rehydrate it (which would pollute self._cache and confuse
+    downstream code that iterates over all cached tickers).
+    """
+    # Persist a SPY entry as if from a prior alpaca-mode run.
+    spy_df = _sample_df("SPY")
+    sample_date = pd.Timestamp(spy_df["timestamp"].max()).date()
+    f_old = MultiTickerFetcher(tickers=["SPY"], cache_dir=str(tmp_path))
+    f_old._cache = {"SPY": spy_df}
+    f_old._cache_dates = {"SPY": sample_date}
+    f_old._persist_cache()
+
+    # Now create a fetcher in MT5-style config: SPY is NOT in tickers.
+    f_new = MultiTickerFetcher(
+        tickers=["US500.sim", "^VIX"], cache_dir=str(tmp_path),
+    )
+    assert "SPY" not in f_new._cache, (
+        "stale SPY parquet from prior provider must NOT rehydrate when "
+        "current fetcher's tickers list doesn't include SPY"
+    )
+
+
 def test_cache_dir_none_disables_persistence(tmp_path):
     f = MultiTickerFetcher(tickers=["SPY"], cache_dir=None)
     f._cache = {"SPY": _sample_df("SPY")}
