@@ -232,6 +232,15 @@ class LiveTradingLoop:
         # engine.commit doesn't nil out a position the broker still holds.
         self._pending_close_fill_fraction: float | None = None
 
+        # Broker-side ticket of the most recent entry order. Stashed during
+        # _execute_action's entry path and stamped onto engine.position
+        # right after engine.commit, so the close path can pass position_ref
+        # for hedging-mode close-by-ticket routing. Without this, the
+        # equity bot's engine.position.broker_ref stays None and
+        # MT5Adapter.submit_order falls back to the legacy positions_get
+        # scan — the same code path that previously created phantom shorts.
+        self._last_entry_broker_ref: str | None = None
+
         # Actual share count that cleared on the last close order. Feeds
         # TradeProposal.close_qty so engine.Position.qty decrements exactly
         # match the broker — keeps startup reconciliation stable across
@@ -788,6 +797,18 @@ class LiveTradingLoop:
                     if fill_price is not None:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
+                        # Stamp the broker-side ticket onto the freshly
+                        # committed position so the next close (and the
+                        # soft-stop modify_stops loop) can identify it.
+                        if (
+                            self._engine.position is not None
+                            and self._engine.position.broker_ref is None
+                            and self._last_entry_broker_ref is not None
+                        ):
+                            self._engine.position.broker_ref = (
+                                self._last_entry_broker_ref
+                            )
+                        self._last_entry_broker_ref = None
 
                 # Persist durable trade state FIRST (position + risk).
                 # _persist_last_intent has no try/except by design, so a
@@ -1215,6 +1236,15 @@ class LiveTradingLoop:
                     if fill_price is not None:
                         self._adjust_proposal_to_fill(p, fill_price, atr)
                         self._engine.commit(p)
+                        if (
+                            self._engine.position is not None
+                            and self._engine.position.broker_ref is None
+                            and self._last_entry_broker_ref is not None
+                        ):
+                            self._engine.position.broker_ref = (
+                                self._last_entry_broker_ref
+                            )
+                        self._last_entry_broker_ref = None
 
                 # Durable trade state first; intent (dashboard-only) last
                 # so a programmer error in intent construction can't
@@ -2074,6 +2104,10 @@ class LiveTradingLoop:
                 # the executed notional, not the requested Kelly fraction.
                 self._last_fill_qty = float(final.filled_qty) if final.filled_qty else float(qty)
                 self._last_fill_equity = equity
+                # Stash broker ticket for the post-commit stamping below.
+                self._last_entry_broker_ref = (
+                    str(order.id) if order.id is not None else None
+                )
                 self._notifier.send_trade({
                     "side": action.action,
                     "entry_price": fill_price,
