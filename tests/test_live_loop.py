@@ -2233,6 +2233,169 @@ class TestNewsGateAllowsExits:
         assert action.reason == "stop_loss"
 
 
+class TestPreCloseEntryGate:
+    """FTMO forbidden-practices rule: no new entries within N minutes of a
+    close that lasts 2+ hours. NYSE closes 16:00 ET and reopens 09:30 ET next
+    day (~17.5h gap), so the guard fires every weekday's last 2 hours by default.
+    The guard blocks ONLY entries; stop-loss / TP / trailing exits remain armed.
+    """
+
+    def _make_loop(self, config, engine_mock):
+        import tempfile as _tf
+        tmp = _tf.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        config["news"]["enabled"] = False
+        bars = _make_bars()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000, fill_price=470.0, bars=bars),
+            engine=engine_mock,
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def _make_engine_mock(self, proposals):
+        engine_mock = MagicMock()
+        engine_mock.decide.return_value = proposals
+        engine_mock.position = None
+        engine_mock._last_trade_time = None
+        rm = MagicMock()
+        rm._cumulative_pnl = 0.0
+        rm._daily_pnl = 0.0
+        rm._unrealized_pnl = 0.0
+        rm._stop_loss_times = []
+        rm._circuit_breaker_until = None
+        rm.can_trade.return_value = (True, "")
+        engine_mock._risk_manager = rm
+        engine_mock.trade_log = []
+        return engine_mock
+
+    def test_pre_close_blocked_suppresses_entry(self):
+        """Bar at 14:30 ET (90 min before 16:00 ET close) — a buy proposal
+        from the engine must NOT execute when buffer = 120 min."""
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction, TradeProposal
+
+        config = _make_config()
+        config["live"]["pre_close_entry_buffer_minutes"] = 120
+        # Use force_close_eod=False so the bar at 14:30 ET (90 min to close)
+        # isn't intercepted by EOD-flatten before reaching the entry gate.
+        config["live"]["force_close_eod"] = False
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
+                kind="enter_long",
+            ),
+        ])
+        loop = self._make_loop(config, engine_mock)
+        loop._execute_action = MagicMock()
+
+        # 18:30 UTC during DST = 14:30 EDT, 90 min before 16:00 ET close.
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 16, 18, 30, tzinfo=timezone.utc),
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_not_called()
+        engine_mock.commit.assert_not_called()
+
+    def test_pre_close_allows_close_action(self):
+        """Pre-close gate must NOT block exits (stop_loss / TP / trailing).
+        Same time-of-day that blocks entries — a close proposal still fires.
+        """
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction, TradeProposal
+
+        config = _make_config()
+        config["live"]["pre_close_entry_buffer_minutes"] = 120
+        config["live"]["force_close_eod"] = False
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="close", size=1.0, reason="stop_loss", price=468.0),
+                kind="exit",
+            ),
+        ])
+        loop = self._make_loop(config, engine_mock)
+        loop._execute_action = MagicMock(return_value=469.5)
+
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 16, 18, 30, tzinfo=timezone.utc),  # 14:30 EDT
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_called_once()
+        action = loop._execute_action.call_args[0][0]
+        assert action.action == "close"
+        assert action.reason == "stop_loss"
+
+    def test_pre_close_disabled_when_buffer_zero(self):
+        """Buffer of 0 disables the gate entirely — entry fires even at the
+        time-of-day that would have been blocked under the default 120m setting.
+        """
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction, TradeProposal
+
+        config = _make_config()
+        config["live"]["pre_close_entry_buffer_minutes"] = 0
+        config["live"]["force_close_eod"] = False
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
+                kind="enter_long",
+            ),
+        ])
+        loop = self._make_loop(config, engine_mock)
+        loop._execute_action = MagicMock(return_value=471.0)
+        loop._adjust_proposal_to_fill = MagicMock()  # bypass new_position assertion
+
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 16, 18, 30, tzinfo=timezone.utc),  # 14:30 EDT
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_called_once()
+        assert loop._execute_action.call_args[0][0].action == "buy"
+
+    def test_pre_close_no_block_outside_buffer(self):
+        """Bar at 12:00 ET (240 min before close) is well outside the 120m
+        buffer — entry must fire normally."""
+        from src.broker.stream import StreamBar
+        from src.execution.engine import TradeAction, TradeProposal
+
+        config = _make_config()
+        config["live"]["pre_close_entry_buffer_minutes"] = 120
+        config["live"]["force_close_eod"] = False
+        engine_mock = self._make_engine_mock([
+            TradeProposal(
+                action=TradeAction(action="buy", size=0.08, reason="signal_long", price=471.0),
+                kind="enter_long",
+            ),
+        ])
+        loop = self._make_loop(config, engine_mock)
+        loop._execute_action = MagicMock(return_value=471.0)
+        loop._adjust_proposal_to_fill = MagicMock()
+
+        # 16:00 UTC during DST = 12:00 EDT, 240 min before 16:00 ET close.
+        bar = StreamBar(
+            symbol="SPY",
+            timestamp=datetime(2026, 4, 16, 16, 0, tzinfo=timezone.utc),
+            open=470.0, high=472.0, low=469.5, close=471.0, volume=1_000_000,
+        )
+        loop._on_stream_bar(bar)
+
+        loop._execute_action.assert_called_once()
+        assert loop._execute_action.call_args[0][0].action == "buy"
+
+
 def _train_tiny_model(tmp_path: Path, n_features: int = 22) -> Path:
     """Train a throwaway 3-class LightGBM for live_loop predict-path tests.
 

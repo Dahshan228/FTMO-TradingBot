@@ -74,6 +74,26 @@ def _is_forex_market_open(now: datetime | None = None) -> bool:
     return True
 
 
+def _within_pre_close_buffer(now_utc: datetime, buffer_minutes: int) -> bool:
+    """True if forex closes within ``buffer_minutes`` minutes of ``now_utc``.
+
+    Forex closes Friday 17:00 ET → Sunday 17:00 ET (~65h gap), satisfying the
+    FTMO "close lasts >=2 hours" trigger. Other weekday transitions are
+    continuous (no >=2h close), so only the Friday afternoon window matters.
+    A buffer of 0 disables the check.
+    """
+    from zoneinfo import ZoneInfo
+    if buffer_minutes <= 0:
+        return False
+    et = now_utc.astimezone(ZoneInfo("America/New_York"))
+    if et.weekday() != 4:           # Only Friday has a >=2h close ahead
+        return False
+    if et.hour >= 17:                # Already at/past close
+        return False
+    minutes_to_close = (17 * 60) - (et.hour * 60 + et.minute)
+    return minutes_to_close <= buffer_minutes
+
+
 def _to_yfinance_symbol(broker_symbol: str) -> str:
     """Map an MT5 broker symbol to the yfinance ticker for fallback bars.
 
@@ -125,6 +145,12 @@ class ForexTrendRunner:
         self._signal_hour: int = int(fx_cfg.get("signal_check_hour_utc", 0))
         self._signal_minute: int = int(fx_cfg.get("signal_check_minute_utc", 20))
         self._inner_kill_pct: float = float(fx_cfg.get("inner_kill_pct", 0.04))
+        # FTMO forbidden-practices gate: no new entries within this many
+        # minutes of the Friday 17:00 ET close. Default 0 (disabled in code);
+        # production settings.yaml sets 120 to satisfy the 2-hour rule.
+        self._pre_close_buffer_minutes: int = int(
+            fx_cfg.get("pre_close_entry_buffer_minutes", 0)
+        )
 
         self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
         self._position_lock = threading.Lock()
@@ -476,14 +502,20 @@ class ForexTrendRunner:
         # Persist the bot's current per-symbol intent for the dashboard.
         self._persist_last_intent(symbol, bars, current_signal, position_snapshot)
 
+    def _now_utc(self) -> datetime:
+        """Wall-clock indirection so tests can pin time without patching the
+        shared ``datetime`` class globally."""
+        return datetime.now(timezone.utc)
+
     def _enter_long(
         self, symbol: str, price: float, atr_price: float, atr_stop_mult: float
     ) -> None:
+        now = self._now_utc()
+
         # News gate FIRST — blocks new entries near high-impact events.
         # JPY pairs are sensitive to BoJ; GBP pairs to BoE; both to FOMC.
         # Existing positions are unaffected — exits remain armed.
         if self._news_gate is not None:
-            now = datetime.now(timezone.utc)
             blocked, event = self._news_gate.should_block(now)
             if blocked:
                 logger.info(
@@ -491,6 +523,16 @@ class ForexTrendRunner:
                     event, symbol,
                 )
                 return
+
+        # Pre-close gate SECOND — FTMO forbidden-practices rule. Forex closes
+        # Friday 17:00 ET → Sunday 17:00 ET (~65h), so entries within the
+        # buffer window before Friday close violate the 2-hour rule.
+        if _within_pre_close_buffer(now, self._pre_close_buffer_minutes):
+            logger.info(
+                "ForexTrendRunner: pre-close gate active (buffer=%dm) — %s entry skipped",
+                self._pre_close_buffer_minutes, symbol,
+            )
+            return
 
         try:
             account = self._broker.get_account()

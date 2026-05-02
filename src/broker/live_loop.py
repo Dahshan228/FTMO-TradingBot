@@ -766,6 +766,14 @@ class LiveTradingLoop:
                     if news_blocked:
                         logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
+                # FTMO forbidden-practices gate: NYSE close (16:00 ET) is followed
+                # by a ~17.5h overnight gap, which qualifies as a "close that lasts
+                # 2+ hours". Block new entries within pre_close_buffer minutes of
+                # the bell. Existing positions, stops, and exits are unaffected.
+                # Buffer of 0 disables the gate (used by tests that pre-date this).
+                pre_close_buffer = int(self._config.get("live", {}).get("pre_close_entry_buffer_minutes", 0))
+                pre_close_blocked = pre_close_buffer > 0 and minutes_to_close <= pre_close_buffer
+
                 self._bar_count += 1
                 regime = self._compute_regime()
                 proposals = self._engine.decide(
@@ -786,6 +794,12 @@ class LiveTradingLoop:
                         continue
                     if mtm_halted and p.action.action in ("buy", "sell"):
                         logger.info(f"MTM halt suppressed entry: {p.action.action}")
+                        continue
+                    if pre_close_blocked and p.action.action in ("buy", "sell"):
+                        logger.info(
+                            f"Pre-close gate suppressed entry: {p.action.action} "
+                            f"({minutes_to_close}m to close, buffer={pre_close_buffer}m)"
+                        )
                         continue
                     # Final halt re-check before each individual order — the
                     # iteration could span multiple submit calls and a halt
@@ -1208,6 +1222,14 @@ class LiveTradingLoop:
                     if news_blocked:
                         logger.info(f"News gate active: {event_name} — entries blocked, exits still armed")
 
+                # FTMO forbidden-practices gate: NYSE close (16:00 ET) is followed
+                # by a ~17.5h overnight gap, which qualifies as a "close that lasts
+                # 2+ hours". Block new entries within pre_close_buffer minutes of
+                # the bell. Existing positions, stops, and exits are unaffected.
+                # Buffer of 0 disables the gate (used by tests that pre-date this).
+                pre_close_buffer = int(self._config.get("live", {}).get("pre_close_entry_buffer_minutes", 0))
+                pre_close_blocked = pre_close_buffer > 0 and minutes_to_close <= pre_close_buffer
+
                 self._bar_count += 1
                 regime = self._compute_regime()
                 proposals = self._engine.decide(
@@ -1228,6 +1250,12 @@ class LiveTradingLoop:
                         continue
                     if mtm_halted and p.action.action in ("buy", "sell"):
                         logger.info(f"MTM halt suppressed entry: {p.action.action}")
+                        continue
+                    if pre_close_blocked and p.action.action in ("buy", "sell"):
+                        logger.info(
+                            f"Pre-close gate suppressed entry: {p.action.action} "
+                            f"({minutes_to_close}m to close, buffer={pre_close_buffer}m)"
+                        )
                         continue
                     if self._killed or self._paused:
                         logger.info(f"Halt activated mid-iteration: skipping {p.action.action}")

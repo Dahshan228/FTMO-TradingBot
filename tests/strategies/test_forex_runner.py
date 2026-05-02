@@ -1173,6 +1173,90 @@ def test_enter_long_proceeds_when_news_gate_clear_forex(tmp_db_path):
     broker.get_account.assert_called_once()
 
 
+def test_enter_long_blocked_in_pre_close_buffer(tmp_db_path):
+    """FTMO forbidden-practices rule: no entries within buffer_minutes of the
+    Friday 17:00 ET forex close. At Friday 16:00 ET (60 min before close,
+    inside the 120 min buffer), _enter_long must short-circuit before any
+    broker call. Mirrors the news-gate-blocked pattern.
+    """
+    broker = MagicMock()
+    # If the gate fails to block, control reaches get_account first; raising
+    # here makes the un-gated failure mode loud and unambiguous.
+    broker.get_account.side_effect = RuntimeError("gate must short-circuit before this")
+    notifier = MagicMock()
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier,
+        pairs=[{"symbol": "USDJPY.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+                "atr_stop_mult": 2.0, "position_size_pct": 0.05}],
+    )
+    runner._pre_close_buffer_minutes = 120
+    # Friday 2026-04-24, 16:00 ET = 20:00 UTC during EDT (April is DST).
+    fri_pre_close = datetime(2026, 4, 24, 20, 0, tzinfo=timezone.utc)
+    runner._now_utc = MagicMock(return_value=fri_pre_close)
+
+    runner._enter_long(
+        symbol="USDJPY.sim", price=159.42, atr_price=0.85, atr_stop_mult=2.0,
+    )
+
+    broker.get_account.assert_not_called()
+    broker.submit_order.assert_not_called()
+    assert runner._positions.get("USDJPY.sim") is None
+
+
+def test_enter_long_allowed_outside_pre_close_buffer(tmp_db_path):
+    """A non-Friday timestamp must NOT trip the pre-close gate. Verified by
+    observing that broker.get_account() was reached — the next step after the
+    gate. Mirrors the news-gate-clear pattern.
+    """
+    broker = MagicMock()
+    broker.get_account.side_effect = RuntimeError("intentional stop after gate")
+    notifier = MagicMock()
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier,
+        pairs=[{"symbol": "USDJPY.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+                "atr_stop_mult": 2.0, "position_size_pct": 0.05}],
+    )
+    runner._pre_close_buffer_minutes = 120
+    # Tuesday 2026-04-21, 16:00 ET = 20:00 UTC during EDT.  weekday() == 1.
+    tue_4pm_et = datetime(2026, 4, 21, 20, 0, tzinfo=timezone.utc)
+    runner._now_utc = MagicMock(return_value=tue_4pm_et)
+
+    runner._enter_long(
+        symbol="USDJPY.sim", price=159.42, atr_price=0.85, atr_stop_mult=2.0,
+    )
+
+    # Gate fell through → reached the next step.
+    broker.get_account.assert_called_once()
+
+
+def test_enter_long_allowed_friday_well_before_close(tmp_db_path):
+    """Friday entries are only blocked within ``buffer_minutes`` of the 17:00 ET
+    close. Friday 09:00 ET is 480 min before close — well outside the 120 min
+    default buffer, so the gate must NOT block.
+    """
+    broker = MagicMock()
+    broker.get_account.side_effect = RuntimeError("intentional stop after gate")
+    notifier = MagicMock()
+
+    runner = _make_runner(
+        tmp_db_path, broker=broker, notifier=notifier,
+        pairs=[{"symbol": "USDJPY.sim", "fast_ma_window": 5, "slow_ma_window": 20,
+                "atr_stop_mult": 2.0, "position_size_pct": 0.05}],
+    )
+    runner._pre_close_buffer_minutes = 120
+    # Friday 2026-04-24, 09:00 ET = 13:00 UTC during EDT. 480 min before close.
+    fri_morning = datetime(2026, 4, 24, 13, 0, tzinfo=timezone.utc)
+    runner._now_utc = MagicMock(return_value=fri_morning)
+
+    runner._enter_long(
+        symbol="USDJPY.sim", price=159.42, atr_price=0.85, atr_stop_mult=2.0,
+    )
+
+    broker.get_account.assert_called_once()
+
+
 def test_close_position_quiet_on_market_closed_error(tmp_db_path):
     """A close that fails with MarketClosedError keeps the position open and
     does NOT spam Discord."""

@@ -82,6 +82,11 @@ broker:
     signal_check_minute_utc: 20
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
     inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
+    # FTMO forbidden-practices rule: no new entries within this many minutes
+    # of the Friday 17:00 ET forex close. Forex closes ~65h over the weekend,
+    # which qualifies as a "close that lasts >=2 hours". Existing positions
+    # and stops are unaffected. Set 0 to disable.
+    pre_close_entry_buffer_minutes: 120
 
 data:
   # Tickers to fetch historical data for
@@ -311,6 +316,12 @@ live:
   # produced 0 trades across 13 folds — daily macro features lack edge at
   # 1-day horizon over costs.
   force_close_eod: false
+  # FTMO forbidden-practices rule: no new entries within this many minutes
+  # of a market close that lasts 2+ hours. NYSE closes 16:00 ET → 09:30 ET
+  # next day = ~17.5h gap, so the buffer fires every weekday's last 2 hours.
+  # Existing positions, stops, and TP exits are unaffected — only new entries
+  # are blocked. Set 0 to disable (e.g., for backtests). Default 120 (2h).
+  pre_close_entry_buffer_minutes: 120
   websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
   websocket_feed: "iex"         # "iex" (free) or "sip" (paid)
   # Daily ATR older than this is rejected rather than reused — a week-old
