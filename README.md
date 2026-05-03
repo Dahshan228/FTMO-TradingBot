@@ -405,6 +405,69 @@ The dashboard's Bots panel will reflect the running PIDs even though it didn't s
 
 ---
 
+## Manual maintenance (what the bots do NOT do for you)
+
+The bots automate the trading loop and most operational hygiene (heartbeat, daily snapshot, DB backup, weekly calendar refresh if `FMP_API_KEY` is set, FTMO baseline reset, drift check, auto-reconcile, stream watchdog). Everything below is **on the operator** — they will not happen automatically.
+
+### Every session (Sunday-night launch + after any reboot)
+
+| Task | Why it's manual |
+|---|---|
+| Open MT5 terminal, log into FTMO account | Bots connect to a running terminal; they don't launch MT5 |
+| Verify `Algo Trading` toolbar button is GREEN | If red, MT5 silently rejects every order — bots think they sent it |
+| Verify all symbols are in Market Watch (`US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim`) | MT5 returns 0 bars for unsubscribed symbols, bot enters degraded mode |
+| Launch the 3 supervisors (dashboard "Start All" or 3 terminals) | No auto-start on OS boot — by design, so unsupervised crashes can't relaunch into a broken state |
+| Confirm Discord "Bot Started" notifications fire (one per bot) | Silent startup = bot isn't connected to webhook |
+| Confirm dashboard shows green heartbeat for all 3 bots | Stale heartbeat = bot crashed during init |
+
+### Daily check (~30 seconds)
+
+| Task | Where |
+|---|---|
+| Glance at dashboard heartbeat (all 3 green) | Dashboard header |
+| Check FTMO drawdown band pill (green/yellow/orange/red) | Dashboard Performance section |
+| Check inactivity pill (green/yellow/red — 30-day rule) | Dashboard Performance section |
+| Skim Discord channel for alerts | Discord |
+
+### Weekly / event-driven
+
+| Task | When | How |
+|---|---|---|
+| **FTMO Demo renewal** | Every 14 days from your first trade (current account expires 2026-05-11) | Re-register a fresh Free Trial in FTMO client area, update `.env` with new credentials, restart bots |
+| **Clear halt flag** after a kill switch / inner-kill / MT5-disconnect trip | When bot is paused and dashboard shows halted | Dashboard "Resume" button (equity) OR `sqlite3 data/trading.db "DELETE FROM state WHERE key = 'mt5_btc:halted'"` (BTC) / same with `'mt5_forex:halted'` (forex). Investigate WHY it tripped before clearing. |
+| **Request FTMO Evaluation** when profit target hits | Dashboard shows balance ≥ initial × (1 + target_pct) | Dashboard → Danger Zone → "Request FTMO Evaluation" → type YES → wait for all positions flat → submit phase evaluation in FTMO client area |
+| **Profit withdrawal** (Funded only) | Whenever you want to take money out | FTMO client area → Withdrawal request. Bots don't touch your money flow |
+
+### Quarterly / rare
+
+| Task | Trigger | Command |
+|---|---|---|
+| **Model retraining** | Every 3 months OR after a `signal drift detected` Discord alert | `python -m scripts.retrain_scheduler` — runs full training, applies promotion gate, swaps artifacts atomically, refreshes baseline, sends `reload_model` to live loop |
+| **Signal baseline recomputation** | After any manual retrain (auto-done by `retrain_scheduler`) | `python -m src.model.compute_baseline --primary GSPC --model models_gspc_full_kelly/production.lgb --out config/signal_baseline.json` |
+| **Demo → Funded symbol migration** | When you fund a Challenge | Strip `.sim` from every `broker.*.symbol` in `settings.yaml`, set `broker.mt5.mode: funded`, update `.env` and `broker.mt5.server`. Run `python -m scripts.preflight` to catch any leftover `.sim`. See **migration checklist** above. |
+| **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
+| **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
+| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1272+ passing |
+| **`.env` credential rotation** | When FTMO / Discord / FMP credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
+
+### What you do NOT need to touch
+
+These run themselves — leaving them alone is the right answer:
+
+- Daily MT5 account snapshot (17:00 ET) — feeds dashboard performance + drawdown tracker
+- Daily SQLite backup to `data/backups/` (17:30 ET, 14-day retention)
+- Weekly economic calendar refresh from FMP (Sunday 18:00 ET, only if `FMP_API_KEY` set)
+- FTMO daily baseline reset (17:00 Europe/Prague — broker EOD)
+- Heartbeat (every 10s)
+- Drift detection (every 60 min)
+- Engine ↔ broker reconcile (every 30 min)
+- Stream-stall watchdog (every 60s, streaming mode only)
+- BTC stop monitor (every 5 min)
+- Forex per-pair stop monitor (every 5 min)
+- Weekly Discord summary (Friday 16:15 ET)
+
+---
+
 ## Project structure
 
 ```
