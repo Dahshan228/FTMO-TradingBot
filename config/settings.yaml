@@ -41,7 +41,13 @@ broker:
     # smoother is the right call. Mature BTC (post-institutional) is unlikely
     # to reproduce 2017-magnitude blowoffs anyway. Re-run the comparison via
     # `python -m scripts.scenario_backtest`.
-    position_size_pct: 0.12        # 12% of equity per trade — unchanged
+    # Bumped 0.12 -> 0.15 on 2026-05-03 after the FX_DBL_BTC15 redeploy
+    # backtest. Together with forex 5% -> 10% (positive carry offsets BTC's
+    # extra swap drag, net swap impact +0.05%/yr), adds ~$1.1K/yr live income
+    # on $100K. Worst-case 2018 chop max DD goes 4.95% -> 6.47% — leaves a
+    # 1.5pp margin under FTMO 8% stagnation alarm. Re-validate via
+    # `python -m scripts.forex_redeploy_backtest`.
+    position_size_pct: 0.15        # 15% of equity per trade
     atr_stop_mult: 2.0             # tight stop; matches the fast MA cadence
     fast_ma_window: 5              # 1-week MA
     slow_ma_window: 75             # ~3.5-month MA
@@ -62,21 +68,29 @@ broker:
     # without raising risk — DD per pair stays under 1.5% in 13-year backtest.
     # Re-tested via `python -m scripts.forex_frequency_diagnostic`.
     pairs:
+      # Per-pair sizing bumped 0.05 -> 0.10 on 2026-05-03 (FX_DBL_BTC15
+      # redeploy). Long-only on USDJPY/GBPJPY/GBPUSD earns positive overnight
+      # carry from rate differentials (~+0.005-0.008%/day on JPY pairs); at
+      # 10% size the carry contribution roughly offsets the extra BTC swap
+      # drag from BTC 12% -> 15%. Hedge value vs equity-crypto correlated
+      # drawdowns also doubles: 2022 backtest goes -2.86% -> -1.85%.
+      # Combined exposure 30% + 15% + 30% = 75% — still 2.5% margin used at
+      # FTMO 1:30 forex leverage, well within FTMO leverage rules.
       - symbol: GBPJPY.sim
         fast_ma_window: 5
         slow_ma_window: 20
         atr_stop_mult: 2.0
-        position_size_pct: 0.05
+        position_size_pct: 0.10
       - symbol: USDJPY.sim
         fast_ma_window: 5
         slow_ma_window: 20
         atr_stop_mult: 2.0
-        position_size_pct: 0.05
+        position_size_pct: 0.10
       - symbol: GBPUSD.sim
         fast_ma_window: 20
         slow_ma_window: 75
         atr_stop_mult: 2.0
-        position_size_pct: 0.05
+        position_size_pct: 0.10
     timeframe: D1
     signal_check_hour_utc: 0       # daily fresh signal at 00:20 UTC (5 min offset from BTC at 00:15)
     signal_check_minute_utc: 20
@@ -268,12 +282,15 @@ risk:
   daily_loss_limit_pct: 0.03
   # H4: combined notional exposure cap across all three bots (equity + BTC + forex).
   # Each bot independently checks before entry; if combined would exceed this,
-  # the entering bot skips. Bumped 0.40 -> 0.60 to fit the third bot:
-  #   30% equity (max_position_pct) + 12% BTC + 15% forex (3 pairs * 5%) = 57%
-  # 60% leaves a 3% margin under that worst-case stack and is still well below
-  # FTMO's 1:5 leverage cap. The combined-exposure check now also sums every
-  # open mt5_forex:position:{symbol} key (not just BTC + equity).
-  combined_exposure_cap_pct: 0.60
+  # the entering bot skips. Bumped 0.60 -> 0.75 on 2026-05-03 for the
+  # FX_DBL_BTC15 redeploy:
+  #   30% equity (max_position_pct) + 15% BTC + 30% forex (3 pairs * 10%) = 75%
+  # FTMO Swing 1:30 forex leverage means 75% notional uses just $2.5K/$100K
+  # margin (2.5%), so this is FTMO-safe by a wide margin. The combined-
+  # exposure check sums equity + BTC + every open mt5_forex:position:{symbol}
+  # key. Worst-case all-stops-on-same-day = ~2.1% account loss (well under
+  # FTMO 5% daily floor).
+  combined_exposure_cap_pct: 0.75
   # When a halt trips on mark-to-market (kill switch or daily-loss), also
   # submit a market close so gap risk can't push drawdown past the configured
   # cap before a stop fires. False: leave the position running; stops still fire.

@@ -9,7 +9,7 @@ Three strategies run side-by-side:
 2. **BTC Trend** — rule-based fast golden cross with ATR stops, trades **BTCUSD** on FTMO
 3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY / GBPUSD** on FTMO
 
-Backtest portfolio (2015-2025, FTMO-safe sizing): **+24.6% gross CAGR / +14.8% live**, worst year -5.3%, best year +118% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha.
+Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03): **+12.1% gross CAGR / +7.3% live**, worst year -5.8%, best year +41.2% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
 
 ---
 
@@ -52,9 +52,9 @@ streamlit run src/broker/dashboard.py # Terminal 4: dashboard
     |   EQUITY BOT      |  |     BTC BOT        |  |    FOREX BOT           |
     |   src.broker.main |  | src.broker.btc_main|  | src.broker.forex_main  |
     ├───────────────────┤  ├────────────────────┤  ├────────────────────────┤
-    | LightGBM ^GSPC    |  | Rule-based 30/150  |  | Multi-pair 20-50/100-  |
-    | Full Kelly 30%    |  | Long-only, 12%     |  |   200 trend, long-only |
-    | NYSE cash hours   |  | 24/7 daily check   |  | 5% per pair, 24/5 dly  |
+    | LightGBM ^GSPC    |  | Rule-based 5/75    |  | Multi-pair fast trend  |
+    | Full Kelly 30%    |  | Long-only, 15%     |  |   long-only, 24/5 dly  |
+    | NYSE cash hours   |  | 24/7 daily check   |  | 10% per pair (3 pairs) |
     | News-gated        |  | ATR 4x stop        |  | ATR 3-5x per-pair stop |
     | provider="mt5"    |  | provider="mt5_btc" |  | provider="mt5_forex"   |
     └─────────┬─────────┘  └─────────┬──────────┘  └────────────┬───────────┘
@@ -69,7 +69,7 @@ streamlit run src/broker/dashboard.py # Terminal 4: dashboard
                           | SQLite (provider-    |
                           |   scoped state)      |
                           | Combined exposure    |
-                          |   cap (60%)          |
+                          |   cap (75%)          |
                           | Discord webhook      |
                           | Streamlit dashboard  |
                           └──────────────────────┘
@@ -81,7 +81,7 @@ All three bots:
 - Maintain independent state (`provider="mt5"` / `"mt5_btc"` / `"mt5_forex"` in SQLite)
 - Independently enforce FTMO 5% daily / 10% overall loss limits
 - Send notifications to the same Discord webhook (clear bot tags)
-- Combined max exposure: ~57% of equity (30% equity + 12% BTC + 15% forex) — under the 60% cap and well below FTMO 1:5 leverage
+- Combined max exposure: ~75% of equity (30% equity + 15% BTC + 30% forex) — under the 75% cap; FTMO Swing 1:30 forex leverage means just $2.5K/$100K margin used (2.5%), so well below FTMO leverage limit
 
 ---
 
@@ -113,8 +113,8 @@ Model artifacts: `models_gspc_full_kelly/production.lgb` + sidecar JSONs (sizing
 | Entry | Long when **30d MA > 150d MA** on BTC daily bars |
 | Exit | Death cross (30d < 150d) OR ATR stop hit |
 | Direction | Long-only (BTC short squeezes are vicious) |
-| Position size | **12% of equity per trade** (optimized — under FTMO 10% DD with margin) |
-| Stop loss | **4× 14-day ATR**, attached at order entry (wider than 3x to hold through chop) |
+| Position size | **15% of equity per trade** (FX_DBL_BTC15 redeploy 2026-05-03; was 12%) |
+| Stop loss | **2× 14-day ATR**, attached at order entry (matches the fast 5/75 cadence) |
 | Bar source | MT5 D1 with yfinance fallback if <200 bars |
 | Signal cadence | Daily at 00:15 UTC + hourly check |
 | Stop monitoring | Every 5 minutes |
@@ -133,37 +133,47 @@ Worst single year ever: -1.8% (2022 bear, death cross protected). Best single ye
 
 ## Combined portfolio backtest (2015-2025)
 
-Re-run end-to-end via `python -m scripts.combined_backtest` after the **A+B3 config switch on 2026-04-26** (fast forex + fast BTC; chose smoother income over parabolic upside).
+Re-run end-to-end via `python -m scripts.forex_redeploy_backtest` after the **FX_DBL_BTC15 redeploy on 2026-05-03** (BTC 12 → 15%, forex 5 → 10% per pair, combined cap 60 → 75%). The redeploy was driven by swap-aware analysis: forex JPY pairs earn ~+0.005-0.008%/day positive carry, which offsets the extra BTC swap drag from the size bump (net swap impact +0.05%/yr). Hedge value also doubles — 2022 backtest goes from -2.75% (old PROD) to -1.85% (FX_DBL_BTC15).
 
-| Year | Equity (LightGBM) | BTC (5/75/2x @ 12%) | Forex fast (15%) | **Combined gross** | Max DD |
-|---|---|---|---|---|---|
-| 2015 | +2.67% | +7.38% | +0.62% | **+10.94%** | -4.18% |
-| 2016 | +2.75% | +19.24% | -0.88% | **+21.44%** | -4.04% |
-| 2017 | +0.40% | +114.92% | +1.16% | **+118.28%** ← BTC bull (smoother capture) | -5.54% |
-| 2018 | +0.06% | -5.47% | +0.10% | **-5.32%** ← BTC chop year, FTMO-safe | -5.84% |
-| 2019 | +4.55% | +30.19% | +0.84% | **+37.25%** ← fast captures slow bulls | -3.04% |
-| 2020 | -3.48% | +28.92% | +0.22% | **+24.72%** ← BTC offsets equity bear | -3.19% |
-| 2021 | +3.68% | +44.69% | +1.05% | **+51.60%** ← fast captures 2021 bull | -2.76% |
-| 2022 | -3.36% | -0.68% | +2.48% | **-1.64%** ← forex offsets equity weakness | -4.65% |
-| 2023 | +3.64% | +16.58% | +2.43% | **+23.74%** | -1.37% |
-| 2024 | +5.12% | +13.57% | +2.17% | **+21.97%** | -2.41% |
-| 2025 | +3.95% | +3.82% | +0.76% | **+8.74%** | -1.27% |
+| Year | Combined gross | Max DD |
+|---|---|---|
+| 2015 | **+5.27%** | -4.09% |
+| 2016 | **+17.81%** | -5.35% |
+| 2017 | **+41.17%** ← BTC bull | -6.88% |
+| 2018 | **-5.76%** ← BTC chop year, worst on record | -6.47% |
+| 2019 | **+19.44%** | -4.17% |
+| 2020 | **+29.14%** ← BTC offsets equity bear | -3.82% |
+| 2021 | **+3.57%** | -4.69% |
+| 2022 | **-1.85%** ← forex hedge saves the year | -4.42% |
+| 2023 | **+19.80%** | -2.54% |
+| 2024 | **+9.45%** | -2.45% |
+| 2025 | **+5.32%** | -2.16% |
 
-**Aggregate (2015-2025):** **24.60% gross CAGR, 14.76% live** (40% degradation factor). **10/12 profitable years**, two slightly down (2018 -5.32%, 2022 -1.64%) — both well under FTMO 10%. Worst single day -2.25% (FTMO 5% daily floor never hit). Max DD 5.86% peak-to-trough — half the prior config's 10.1%, leaving 4pp of headroom under FTMO's 10% floor.
+**Aggregate (2015-2025):** **+12.09% gross CAGR, +7.28% live** (60% live multiplier captures slippage + spread + swap drag). **9/11 profitable years**, two slightly down (2018 -5.76%, 2022 -1.85%) — both well under FTMO 10%. Worst single day -2.81% (FTMO 5% daily floor untouched). Max DD 12.35% peak-to-trough on a built-up account — first-year max DD from a fresh start is -6.47% (2018 chop scenario), leaving 1.5pp under FTMO 8% stagnation alarm.
 
 | Metric | Gross (theoretical) | Live (60% mult) |
 |---|---|---|
-| CAGR | +24.60% | +14.76% |
-| Average annual income (80% split, $100K) | $19,683 | $11,810 |
-| **Median year income (80% split, $100K)** | $17,366 | **$10,420** |
-| Sharpe (annualized) | — | **1.00** |
-| Max drawdown | — | 5.86% |
+| CAGR | +12.09% | +7.28% |
+| Average annual income (80% split, $100K) | $9,672 | $5,803 |
+| **Median year income (80% split, $100K)** | $7,381 | **$3,543** |
+| Sharpe (annualized) | — | **1.29** |
+| Max drawdown | — | 12.35% |
 
-**Median ≈ mean now** — the prior config had $17K mean / $5K median (one 2017 trade dominating). New config has $12K mean / $10K median, meaning year-to-year experience matches the headline number.
+**Why FX_DBL_BTC15 over the prior PROD (BTC 12% + fx 5%):**
 
-**Why the trade-off:** Switched from slow trend (30/150 BTC, 50/200 forex) to fast trend (5/75 BTC, 5/20 forex) on 2026-04-26 after a frequency diagnostic exposed a Sharpe gap. The slow config caught BTC's 2017 parabolic (+620% combined that year — multiplying the account 7×) but had Sharpe 0.34 and max DD 10.1%. Fast config is half the headline income but triple the risk-adjusted return and half the drawdown. For an FTMO funded account where staying funded matters more than peak earnings, smoother is correct. Re-validate via `python -m scripts.scenario_backtest` to see the side-by-side.
+| Metric | OLD PROD (12/5) | **FX_DBL_BTC15** | Delta |
+|---|---|---|---|
+| Live income/yr | $4,724 | **$5,803** | **+$1,079 (+23%)** |
+| Sharpe | 1.34 | 1.29 | -0.05 (small) |
+| 2017 BTC bull | +31.6% | **+41.2%** | +9.6pp |
+| 2020 BTC bull | +21.9% | **+29.1%** | +7.2pp |
+| 2022 hedge year | -2.75% | **-1.85%** | +0.9pp BETTER |
+| 2018 chop year | -4.43% | -5.76% | -1.3pp worse |
+| Swap drag | (baseline) | **+0.05%/yr** | net positive |
 
-**Combined exposure cap (60%) NEVER bound** across 4,686 trading days. Max simultaneous stack 57% (12% BTC + 15% forex + 30% equity). The 3-percentage-point headroom proved right — large enough to never block a legitimate entry, small enough to forbid 4-bot expansion without re-sizing.
+The configuration was selected over 8 alternatives (see `scripts/forex_redeploy_backtest.py`). Bumping BTC alone (NO_FX_BTC18) gave more income but pushed 2018 max DD to -6.84% — eating the FTMO 8-10% stagnation buffer. Doubling forex alone (FX_DOUBLED) preserved hedge but only added +$117/yr. Combining both is the only path that materially improves both income AND hedge while staying inside FTMO buffers.
+
+**Combined exposure cap (75%) leaves headroom under FTMO leverage.** Max simultaneous stack 30% equity + 15% BTC + 30% forex (3 pairs × 10%) = 75%. At FTMO Swing 1:30 forex leverage, that's $2.5K margin used / $100K equity = **2.5% margin used**, well below FTMO's leverage ceiling. The 75% cap is self-imposed risk discipline, not an FTMO-mandated limit.
 
 ---
 
@@ -393,7 +403,7 @@ The dashboard's Bots panel will reflect the running PIDs even though it didn't s
 | SL attached | `_verify_sl_attached` log | `OK` not `defensive modify_stops` |
 | Discord notifications | webhook channel | one `Bot Started` per bot, then per-trade only |
 | Forex symbol routing | first forex order in `forex_trading.log` | `symbol=GBPJPY.sim` (NOT `US500.sim`) |
-| Combined exposure | dashboard FTMO panel | usually 0%; spikes to ≤ 57% under maximum-positions stack |
+| Combined exposure | dashboard FTMO panel | usually 0%; spikes to ≤ 75% under maximum-positions stack |
 
 ### Critical: do NOT do these
 
@@ -571,7 +581,7 @@ docs/
 | `broker.mt5.challenge_initial_balance` | Account starting balance for FTMO accounting |
 | `broker.mt5.profit_target_pct` | 0.10 (Phase 1), 0.05 (Phase 2), 0 (Funded) |
 | `broker.btc.symbol` | `BTCUSD.sim` (Demo) or `BTCUSD` (Funded) |
-| `broker.btc.position_size_pct` | 0.12 (12% of equity per BTC trade — optimized) |
+| `broker.btc.position_size_pct` | 0.15 (15% of equity per BTC trade — FX_DBL_BTC15 redeploy 2026-05-03) |
 | `broker.btc.atr_stop_mult` | 4.0 (wider than 3x to hold through chop) |
 | `broker.btc.fast_ma_window` | 30 |
 | `broker.btc.slow_ma_window` | 150 |
@@ -580,7 +590,7 @@ docs/
 | `broker.forex.timeframe` | `D1` (daily bars) |
 | `broker.forex.signal_check_minute_utc` | 20 (5 min offset from BTC at 00:15 to space out daily-bar fetches) |
 | `broker.forex.inner_kill_pct` | 0.04 |
-| `risk.combined_exposure_cap_pct` | 0.60 (cap across all 3 bots — bumped from 0.40 for forex) |
+| `risk.combined_exposure_cap_pct` | 0.75 (cap across all 3 bots — bumped from 0.60 for FX_DBL_BTC15 redeploy 2026-05-03) |
 | `data.tickers` | List of yfinance symbols to backfill (SPY + macros) |
 | `data.history_start` | Backfill start date |
 | `model.path` | Active model file (currently `models_gspc_full_kelly/production.lgb`) |
@@ -602,7 +612,7 @@ docs/
 3. **FTMO daily loss** — 5% from prev-day close → bot halts
 4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
 
-Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **60%** — bumped from 40% to fit forex), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack: 30% equity + 12% BTC + 15% forex (3 pairs × 5%) = 57%.
+Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **75%** — bumped from 60% on 2026-05-03 for the FX_DBL_BTC15 redeploy), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack: 30% equity + 15% BTC + 30% forex (3 pairs × 10%) = 75%. Worst-case all-stops-fire-same-day: ~2.1% account loss, well inside FTMO 5% daily floor.
 
 Two-ring detail:
 
@@ -646,7 +656,7 @@ Once per day at 00:15 UTC + hourly:
    - Otherwise check ATR stop (every 5 min): if low < entry − 4×ATR, close
    - Otherwise check inner kill (every 5 min): if unrealized loss ≥ 4% of position notional, close
 4. **Flat?**
-   - Golden cross active (30 > 150) → enter long at 12% size with SL at entry − 4×ATR
+   - Golden cross active (5 > 75) → enter long at 15% size with SL at entry − 2×ATR
    - Otherwise stay flat
 
 ### Forex bot (rule-based, multi-pair)
@@ -655,16 +665,16 @@ Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 3 pair
 
 | Pair | fast / slow MA | size | ATR stop |
 |---|---|---|---|
-| GBPJPY.sim | 50 / 200 | 5% | 3× |
-| USDJPY.sim | 50 / 150 | 5% | 4× |
-| GBPUSD.sim | 20 / 100 | 5% | 5× |
+| GBPJPY.sim | 5 / 20 | 10% | 2× |
+| USDJPY.sim | 5 / 20 | 10% | 2× |
+| GBPUSD.sim | 20 / 75 | 10% | 2× |
 
 For each pair independently:
 1. Fetch daily bars (MT5 with yfinance fallback)
 2. **In a position?** Death cross → close. ATR stop / inner kill (every 5 min) → close.
 3. **Flat?** Golden cross → enter long at the per-pair size with per-pair ATR-stop multiplier. Combined-exposure check before submitting.
 
-Configs picked via 4-D parameter sweep on 13y of yfinance daily bars; see `scripts/forex_param_sweep.py` to re-run.
+Strategy windows picked via the 4-D `forex_param_sweep` (slow set 2026-04-26) and the `forex_frequency_diagnostic` (fast switch 2026-04-26). Per-pair sizing bumped 5% → 10% on 2026-05-03 (FX_DBL_BTC15 redeploy) — re-validate via `python -m scripts.forex_redeploy_backtest`.
 
 ---
 
@@ -809,7 +819,7 @@ Either (a) the equity bot hasn't run a full 17:00 ET cycle yet, or (b) MT5 wasn'
 | Three bots, not one multi-strategy bot | Cleaner state isolation, independent failure domains, simpler reasoning. All share FTMO account naturally via account-level equity. |
 | Full Kelly sizing (was tenth-Kelly) | Tenth-Kelly produced ~0.27% annual — too small for FTMO economics. Full Kelly is mathematically optimal for compounding. Worst-fold backtest DD 4.28% stays under FTMO 5% daily limit. |
 | BTC long-only, not long-short | BTC short squeezes are vicious; documented historical losses on shorts during bull runs. Long-only with death-cross exit captures the asymmetric upside without short-side blowups. |
-| BTC at 12% size, equity at 30% (full Kelly), forex at 5% per pair × 3 pairs | Combined max exposure 57% under the bumped 60% cap, well below FTMO 1:5 (500%) leverage. Worst combined backtest year -2.50% (FTMO 10% safe). |
+| BTC at 15% size, equity at 30% (full Kelly), forex at 10% per pair × 3 pairs | Combined max exposure 75% (FX_DBL_BTC15 redeploy 2026-05-03). Forex JPY positive carry offsets BTC's extra swap drag (net swap +0.05%/yr). FTMO Swing 1:30 forex leverage means just 2.5% margin used at 75% notional. Worst-case backtest year -5.76% (2018 chop), still well under FTMO 10%. |
 | Forex: 3 pairs not more | Operational complexity grows non-linearly. 3 pairs caps daemon-thread / MT5-poll load and keeps combined exposure manageable. Pair selection (GBPJPY, USDJPY, GBPUSD) was top-3 by Sharpe with FTMO-safe DD on a 13-year sweep. |
 | Forex strategy reuses BTC primitives | `golden_cross_signals` and `_atr_pct` from `btc_trend.py` are generic. No separate forex strategy module — DRY win, less surface area. |
 | Per-symbol `_resolve_symbol` cache in MT5Adapter | Original adapter was hardcoded single-symbol; multi-pair forex required per-call routing. Cache prevents `mt5.symbols_get` on every order. |
@@ -827,16 +837,18 @@ Either (a) the equity bot hasn't run a full 17:00 ET cycle yet, or (b) MT5 wasn'
 
 This is **not a get-rich-quick bot.** What it is:
 
-- **Real backtest alpha**: 25.6% gross CAGR / 15.4% live across 11 years. Worst year -2.5%.
-- **Asymmetric upside**: BTC bull years (2017, 2020) deliver +50% to +269% portfolio returns. These trigger FTMO scaling cascades.
-- **Modest baseline**: in flat-equity / flat-crypto years, expect 1-5% annual. The big years carry the average.
+- **Real backtest alpha**: 12.1% gross CAGR / 7.3% live across 11 years (FX_DBL_BTC15 config, 2026-05-03). Worst year -5.8% (2018 BTC chop).
+- **Asymmetric upside**: BTC bull years (2017, 2020) deliver +29% to +41% portfolio returns. These trigger FTMO scaling cascades.
+- **Modest baseline**: in flat-equity / flat-crypto years, expect 5-9% annual. The bull years carry the average.
+- **Hedge value**: forex sized 10% per pair earns ~+0.005-0.008%/day positive carry on JPY pairs; in 2022-style correlated equity-crypto drawdowns, forex's positive carry + trend signal is the only positive contributor.
 
-On a $100K FTMO funded account at 80% trader split (with optimized BTC config):
-- Average year: **$16,697/year**
-- Bull year (2017-style): **$130K-260K** in one year
-- After multiple FTMO scalings to $1M funded: **~$170K/year** at average pace
+On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config):
+- Average year (live): **$5,803/year** ($9,672 gross)
+- Median year (live): **$3,543/year**
+- Bull year (2017-style, +41% gross): **~$33K/year** in one year
+- After multiple FTMO scalings to $1M funded: **~$58K/year** at average pace, **~$330K** in a 2017-style year
 
-**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time.
+**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) on a $100K account by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag.
 
 ---
 

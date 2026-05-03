@@ -160,8 +160,8 @@ def main():
                         float(p.get("position_size_pct", 0)) for p in pairs
                     )
                     check(
-                        "broker.forex total size_pct in (0, 0.30]",
-                        0 < total_size <= 0.30,
+                        "broker.forex total size_pct in (0, 0.40]",
+                        0 < total_size <= 0.40 + 1e-9,
                         f"sum={total_size:.2f} ({len(pairs)} pair(s))",
                     )
                     for p in pairs:

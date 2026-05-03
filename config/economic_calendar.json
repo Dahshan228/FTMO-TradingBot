@@ -208,7 +208,7 @@
   {
     "date": "2026-05-08",
     "time": "08:30",
-    "event": "NFP",
+    "event": "Unemployment Rate (Apr)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -216,7 +216,7 @@
   {
     "date": "2026-05-08",
     "time": "08:30",
-    "event": "Unemployment Rate (Apr)",
+    "event": "NFP",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -248,7 +248,15 @@
   {
     "date": "2026-05-12",
     "time": "08:30",
-    "event": "Core Inflation Rate MoM (Apr)",
+    "event": "CPI",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-05-12",
+    "time": "08:30",
+    "event": "Inflation Rate MoM (Apr)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -264,15 +272,7 @@
   {
     "date": "2026-05-12",
     "time": "08:30",
-    "event": "CPI",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
-    "date": "2026-05-12",
-    "time": "08:30",
-    "event": "Inflation Rate MoM (Apr)",
+    "event": "Core Inflation Rate MoM (Apr)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -294,14 +294,6 @@
     "country": "UK"
   },
   {
-    "date": "2026-05-14",
-    "time": "08:30",
-    "event": "Retail Sales",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
     "date": "2026-05-18",
     "time": "19:50",
     "event": "GDP",
@@ -313,14 +305,6 @@
     "date": "2026-05-19",
     "time": "02:00",
     "event": "Unemployment Rate (Mar)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "UK"
-  },
-  {
-    "date": "2026-05-20",
-    "time": "02:00",
-    "event": "CPI",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "UK"
@@ -348,14 +332,6 @@
     "impact": "high",
     "timezone": "America/New_York",
     "country": "JP"
-  },
-  {
-    "date": "2026-05-21",
-    "time": "04:30",
-    "event": "S&P Global Manufacturing PMI (May)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "UK"
   },
   {
     "date": "2026-05-21",
@@ -400,6 +376,14 @@
   {
     "date": "2026-05-28",
     "time": "08:30",
+    "event": "Personal Spending MoM (Apr)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-05-28",
+    "time": "08:30",
     "event": "PCE",
     "impact": "high",
     "timezone": "America/New_York",
@@ -409,14 +393,6 @@
     "date": "2026-05-28",
     "time": "08:30",
     "event": "Durable Goods Orders MoM (Apr)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
-    "date": "2026-05-28",
-    "time": "08:30",
-    "event": "Personal Spending MoM (Apr)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -472,7 +448,7 @@
   {
     "date": "2026-06-05",
     "time": "08:30",
-    "event": "NFP",
+    "event": "Unemployment Rate (May)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -480,7 +456,7 @@
   {
     "date": "2026-06-05",
     "time": "08:30",
-    "event": "Unemployment Rate (May)",
+    "event": "NFP",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -496,14 +472,6 @@
   {
     "date": "2026-06-10",
     "time": "08:30",
-    "event": "Inflation Rate YoY (May)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
-    "date": "2026-06-10",
-    "time": "08:30",
     "event": "Core Inflation Rate MoM (May)",
     "impact": "high",
     "timezone": "America/New_York",
@@ -512,7 +480,7 @@
   {
     "date": "2026-06-10",
     "time": "08:30",
-    "event": "Inflation Rate MoM (May)",
+    "event": "Inflation Rate YoY (May)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -521,6 +489,14 @@
     "date": "2026-06-10",
     "time": "08:30",
     "event": "Core Inflation Rate YoY (May)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-06-10",
+    "time": "08:30",
+    "event": "Inflation Rate MoM (May)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -616,7 +592,7 @@
   {
     "date": "2026-06-17",
     "time": "14:00",
-    "event": "FOMC Economic Projections",
+    "event": "FOMC Decision",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -624,7 +600,7 @@
   {
     "date": "2026-06-17",
     "time": "14:00",
-    "event": "FOMC Decision",
+    "event": "FOMC Economic Projections",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -672,7 +648,7 @@
   {
     "date": "2026-06-23",
     "time": "04:30",
-    "event": "S&P Global Manufacturing PMI (Jun)",
+    "event": "S&P Global Services PMI (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "UK"
@@ -680,7 +656,7 @@
   {
     "date": "2026-06-23",
     "time": "04:30",
-    "event": "S&P Global Services PMI (Jun)",
+    "event": "S&P Global Manufacturing PMI (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "UK"
@@ -688,7 +664,7 @@
   {
     "date": "2026-06-25",
     "time": "08:30",
-    "event": "Durable Goods Orders MoM (May)",
+    "event": "Personal Income MoM (May)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -704,15 +680,7 @@
   {
     "date": "2026-06-25",
     "time": "08:30",
-    "event": "Personal Spending MoM (May)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
-    "date": "2026-06-25",
-    "time": "08:30",
-    "event": "Personal Income MoM (May)",
+    "event": "Durable Goods Orders MoM (May)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -743,6 +711,14 @@
   },
   {
     "date": "2026-07-01",
+    "time": "05:00",
+    "event": "Inflation Rate YoY (Jun)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "EU"
+  },
+  {
+    "date": "2026-07-01",
     "time": "10:00",
     "event": "ISM",
     "impact": "high",
@@ -752,7 +728,7 @@
   {
     "date": "2026-07-02",
     "time": "08:30",
-    "event": "NFP",
+    "event": "Unemployment Rate (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -760,7 +736,7 @@
   {
     "date": "2026-07-02",
     "time": "08:30",
-    "event": "Unemployment Rate (Jun)",
+    "event": "NFP",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -792,14 +768,6 @@
   {
     "date": "2026-07-14",
     "time": "08:30",
-    "event": "Inflation Rate YoY (Jun)",
-    "impact": "high",
-    "timezone": "America/New_York",
-    "country": "US"
-  },
-  {
-    "date": "2026-07-14",
-    "time": "08:30",
     "event": "Core Inflation Rate YoY (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
@@ -808,7 +776,7 @@
   {
     "date": "2026-07-14",
     "time": "08:30",
-    "event": "Core Inflation Rate MoM (Jun)",
+    "event": "Inflation Rate YoY (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -817,6 +785,14 @@
     "date": "2026-07-14",
     "time": "08:30",
     "event": "Inflation Rate MoM (Jun)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-07-14",
+    "time": "08:30",
+    "event": "Core Inflation Rate MoM (Jun)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
@@ -936,7 +912,7 @@
   {
     "date": "2026-07-24",
     "time": "04:30",
-    "event": "S&P Global Services PMI (Jul)",
+    "event": "S&P Global Manufacturing PMI (Jul)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "UK"
@@ -944,7 +920,7 @@
   {
     "date": "2026-07-24",
     "time": "04:30",
-    "event": "S&P Global Manufacturing PMI (Jul)",
+    "event": "S&P Global Services PMI (Jul)",
     "impact": "high",
     "timezone": "America/New_York",
     "country": "UK"
@@ -972,5 +948,77 @@
     "impact": "high",
     "timezone": "America/New_York",
     "country": "US"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "01:00",
+    "event": "Consumer Confidence (Jul)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "JP"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "05:00",
+    "event": "GDP",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "EU"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "07:00",
+    "event": "BoE Interest Rate Decision",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "UK"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "08:30",
+    "event": "Personal Spending MoM (Jun)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "08:30",
+    "event": "PCE",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "08:30",
+    "event": "Personal Income MoM (Jun)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "08:30",
+    "event": "GDP",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "US"
+  },
+  {
+    "date": "2026-07-30",
+    "time": "23:00",
+    "event": "BoJ Interest Rate Decision",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "JP"
+  },
+  {
+    "date": "2026-07-31",
+    "time": "05:00",
+    "event": "Inflation Rate YoY (Jul)",
+    "impact": "high",
+    "timezone": "America/New_York",
+    "country": "EU"
   }
 ]
