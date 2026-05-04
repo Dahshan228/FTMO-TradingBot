@@ -159,3 +159,5 @@ mt5_smoke.log
 trading.log.1
 btc_trading.log.1
 forex_trading.log.1
+scripts/readme_to_pdf.py
+README.pdf
