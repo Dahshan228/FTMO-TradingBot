@@ -81,6 +81,7 @@ def mock_mt5():
     mt5.TRADE_RETCODE_LIMIT_ORDERS = 10027
     mt5.TRADE_RETCODE_LIMIT_VOLUME = 10028
     mt5.TRADE_RETCODE_REJECT = 10006
+    mt5.TRADE_RETCODE_NO_CHANGES = 10025
 
     # Default order_calc_profit: assume contract_size=1 (PnL = volume * dprice).
     # Forex/index tests can override with side_effect for symbol-specific math.

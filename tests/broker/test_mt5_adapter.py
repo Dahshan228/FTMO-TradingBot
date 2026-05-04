@@ -298,6 +298,22 @@ def test_modify_stops_sends_sltp_action(mock_mt5, monkeypatch):
     assert sent["tp"] == 5610.0
 
 
+def test_modify_stops_treats_no_changes_as_success(mock_mt5, monkeypatch):
+    """retcode 10025 means SL/TP already match what we sent — no-op success.
+
+    Without this guard, the adapter raises BrokerAPIError every bar where
+    the trailing SL hasn't moved enough to exceed the modify-min-delta
+    threshold but the live_loop still pushes the same value, causing 100+
+    spurious WARNING log lines per trading day.
+    """
+    a = _make_adapter(mock_mt5, monkeypatch)
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=mock_mt5.TRADE_RETCODE_NO_CHANGES, comment="no changes",
+    )
+    # Must not raise — NO_CHANGES is success: stop already at the requested level.
+    a.modify_stops(position_ref="12345", sl=5470.0, tp=5610.0)
+
+
 # ------------------------------------------------------------------ #
 # Hedging-mode tests                                                   #
 # ------------------------------------------------------------------ #

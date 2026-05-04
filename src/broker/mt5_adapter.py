@@ -675,6 +675,13 @@ class MT5Adapter(BrokerAdapter):
         if result is None or result.retcode != m.TRADE_RETCODE_DONE:
             last_err = m.last_error()
             retcode = result.retcode if result else -1
+            # NO_CHANGES (10025) is MT5 saying "the SL/TP you sent already
+            # matches what's on the position." That's a no-op success, not a
+            # failure — silently return so live_loop can update its
+            # _last_pushed_sl tracker and stop re-trying every bar.
+            no_changes = getattr(m, "TRADE_RETCODE_NO_CHANGES", 10025)
+            if result is not None and retcode == no_changes:
+                return
             # MARKET_CLOSED needs the dedicated subclass so callers (notably
             # _verify_sl_attached) can suppress the (expected) weekend case
             # rather than reporting a "naked position".
@@ -933,6 +940,7 @@ class MT5Adapter(BrokerAdapter):
             getattr(m, "TRADE_RETCODE_INVALID_STOPS", 10016): "INVALID_STOPS",
             getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017): "TRADE_DISABLED",
             getattr(m, "TRADE_RETCODE_REJECT", 10006): "REJECT",
+            getattr(m, "TRADE_RETCODE_NO_CHANGES", 10025): "NO_CHANGES",
         }.get(retcode, f"UNKNOWN({retcode})")
 
     def _post_fill_avg_entry_price(
