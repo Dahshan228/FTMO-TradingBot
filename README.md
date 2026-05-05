@@ -7,7 +7,7 @@ Originally built as a single-symbol SPY swing bot via Alpaca paper; extended int
 Three strategies run side-by-side:
 1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades **US500 CFD** on FTMO
 2. **BTC Trend** — rule-based fast golden cross with ATR stops, trades **BTCUSD** on FTMO
-3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY / GBPUSD** on FTMO
+3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY** on FTMO (GBPUSD removed 2026-05-05 after 16-year walk-forward showed essentially flat contribution)
 
 Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03): **+12.1% gross CAGR / +7.3% live**, worst year -5.8%, best year +41.2% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
 
@@ -54,7 +54,7 @@ streamlit run src/broker/dashboard.py # Terminal 4: dashboard
     ├───────────────────┤  ├────────────────────┤  ├────────────────────────┤
     | LightGBM ^GSPC    |  | Rule-based 5/75    |  | Multi-pair fast trend  |
     | Full Kelly 30%    |  | Long-only, 15%     |  |   long-only, 24/5 dly  |
-    | NYSE cash hours   |  | 24/7 daily check   |  | 10% per pair (3 pairs) |
+    | NYSE cash hours   |  | 24/7 daily check   |  | 10% per pair (2 pairs) |
     | News-gated        |  | ATR 4x stop        |  | ATR 3-5x per-pair stop |
     | provider="mt5"    |  | provider="mt5_btc" |  | provider="mt5_forex"   |
     └─────────┬─────────┘  └─────────┬──────────┘  └────────────┬───────────┘
@@ -81,7 +81,7 @@ All three bots:
 - Maintain independent state (`provider="mt5"` / `"mt5_btc"` / `"mt5_forex"` in SQLite)
 - Independently enforce FTMO 5% daily / 10% overall loss limits
 - Send notifications to the same Discord webhook (clear bot tags)
-- Combined max exposure: ~75% of equity (30% equity + 15% BTC + 30% forex) — under the 75% cap; FTMO Swing 1:30 forex leverage means just $2.5K/$100K margin used (2.5%), so well below FTMO leverage limit
+- Combined max exposure: ~65% of equity (30% equity + 15% BTC + 20% forex / 2 pairs × 10%) — well under the 75% cap with 10pp headroom; FTMO Swing 1:30 forex leverage means ~$2.2K/$100K margin used (2.2%), so well below FTMO leverage limit
 
 ---
 
@@ -173,7 +173,7 @@ Re-run end-to-end via `python -m scripts.forex_redeploy_backtest` after the **FX
 
 The configuration was selected over 8 alternatives (see `scripts/forex_redeploy_backtest.py`). Bumping BTC alone (NO_FX_BTC18) gave more income but pushed 2018 max DD to -6.84% — eating the FTMO 8-10% stagnation buffer. Doubling forex alone (FX_DOUBLED) preserved hedge but only added +$117/yr. Combining both is the only path that materially improves both income AND hedge while staying inside FTMO buffers.
 
-**Combined exposure cap (75%) leaves headroom under FTMO leverage.** Max simultaneous stack 30% equity + 15% BTC + 30% forex (3 pairs × 10%) = 75%. At FTMO Swing 1:30 forex leverage, that's $2.5K margin used / $100K equity = **2.5% margin used**, well below FTMO's leverage ceiling. The 75% cap is self-imposed risk discipline, not an FTMO-mandated limit.
+**Combined exposure cap (75%) leaves headroom under FTMO leverage.** Max simultaneous stack 30% equity + 15% BTC + 20% forex (2 pairs × 10%) = **65%** (was 75% before GBPUSD removal on 2026-05-05). At FTMO Swing 1:30 forex leverage, that's ~$2.2K margin used / $100K equity = **2.2% margin used**, well below FTMO's leverage ceiling. The 75% cap stays as headroom — self-imposed risk discipline, not an FTMO-mandated limit.
 
 ---
 
@@ -325,7 +325,7 @@ grep -oE '^[A-Z_]+' .env | sort
 - MT5 GUI open, logged into FTMO Demo (account 1600126449, server OANDA-Demo-1)
 - Toolbar `Algo Trading` button is GREEN (not red)
 - `Tools → Options → Expert Advisors`: "Allow algo trading" checked
-- Right-click each symbol in Market Watch → Show: `US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim`
+- Right-click each symbol in Market Watch → Show: `US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`
 
 **2. Launch dashboard:**
 ```bash
@@ -381,7 +381,7 @@ python -m src.broker.forex_main 2>&1 | tee forex_trading.log
 ```
 
 Watch for:
-- `ForexTrendRunner starting: pairs=GBPJPY.sim,USDJPY.sim,GBPUSD.sim ...`
+- `ForexTrendRunner starting: pairs=GBPJPY.sim,USDJPY.sim ...`
 - One per-pair config line
 - First daily signal check at next 00:20 UTC
 - Discord: `[FOREX] Bot Started`
@@ -425,7 +425,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 |---|---|
 | Open MT5 terminal, log into FTMO account | Bots connect to a running terminal; they don't launch MT5 |
 | Verify `Algo Trading` toolbar button is GREEN | If red, MT5 silently rejects every order — bots think they sent it |
-| Verify all symbols are in Market Watch (`US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim`) | MT5 returns 0 bars for unsubscribed symbols, bot enters degraded mode |
+| Verify all symbols are in Market Watch (`US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`) | MT5 returns 0 bars for unsubscribed symbols, bot enters degraded mode |
 | Launch the 3 supervisors (dashboard "Start All" or 3 terminals) | No auto-start on OS boot — by design, so unsupervised crashes can't relaunch into a broken state |
 | Confirm Discord "Bot Started" notifications fire (one per bot) | Silent startup = bot isn't connected to webhook |
 | Confirm dashboard shows green heartbeat for all 3 bots | Stale heartbeat = bot crashed during init |
@@ -612,7 +612,7 @@ docs/
 3. **FTMO daily loss** — 5% from prev-day close → bot halts
 4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
 
-Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **75%** — bumped from 60% on 2026-05-03 for the FX_DBL_BTC15 redeploy), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack: 30% equity + 15% BTC + 30% forex (3 pairs × 10%) = 75%. Worst-case all-stops-fire-same-day: ~2.1% account loss, well inside FTMO 5% daily floor.
+Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **75%**), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack post-2026-05-05 (GBPUSD removal): 30% equity + 15% BTC + 20% forex (2 pairs × 10%) = **65%**, with 10pp headroom under the cap. Worst-case all-stops-fire-same-day: ~1.7% account loss, well inside FTMO 5% daily floor.
 
 Two-ring detail:
 
@@ -661,13 +661,12 @@ Once per day at 00:15 UTC + hourly:
 
 ### Forex bot (rule-based, multi-pair)
 
-Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 3 pairs and runs them in parallel under one scheduler:
+Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 2 pairs (GBPUSD removed 2026-05-05) running in parallel under one scheduler:
 
 | Pair | fast / slow MA | size | ATR stop |
 |---|---|---|---|
 | GBPJPY.sim | 5 / 20 | 10% | 2× |
 | USDJPY.sim | 5 / 20 | 10% | 2× |
-| GBPUSD.sim | 20 / 75 | 10% | 2× |
 
 For each pair independently:
 1. Fetch daily bars (MT5 with yfinance fallback)
@@ -819,8 +818,8 @@ Either (a) the equity bot hasn't run a full 17:00 ET cycle yet, or (b) MT5 wasn'
 | Three bots, not one multi-strategy bot | Cleaner state isolation, independent failure domains, simpler reasoning. All share FTMO account naturally via account-level equity. |
 | Full Kelly sizing (was tenth-Kelly) | Tenth-Kelly produced ~0.27% annual — too small for FTMO economics. Full Kelly is mathematically optimal for compounding. Worst-fold backtest DD 4.28% stays under FTMO 5% daily limit. |
 | BTC long-only, not long-short | BTC short squeezes are vicious; documented historical losses on shorts during bull runs. Long-only with death-cross exit captures the asymmetric upside without short-side blowups. |
-| BTC at 15% size, equity at 30% (full Kelly), forex at 10% per pair × 3 pairs | Combined max exposure 75% (FX_DBL_BTC15 redeploy 2026-05-03). Forex JPY positive carry offsets BTC's extra swap drag (net swap +0.05%/yr). FTMO Swing 1:30 forex leverage means just 2.5% margin used at 75% notional. Worst-case backtest year -5.76% (2018 chop), still well under FTMO 10%. |
-| Forex: 3 pairs not more | Operational complexity grows non-linearly. 3 pairs caps daemon-thread / MT5-poll load and keeps combined exposure manageable. Pair selection (GBPJPY, USDJPY, GBPUSD) was top-3 by Sharpe with FTMO-safe DD on a 13-year sweep. |
+| BTC at 15% size, equity at 30% (full Kelly), forex at 10% per pair × 2 pairs | Combined max exposure 65% (FX_DBL_BTC15 redeploy 2026-05-03; GBPUSD removed 2026-05-05). FTMO Swing 1:30 forex leverage means ~2.2% margin used at 65% notional. Worst-case backtest year -5.76% (2018 chop), still well under FTMO 10%. |
+| Forex: 2 pairs (GBPJPY + USDJPY) | GBPUSD was removed 2026-05-05 after walk-forward analysis showed it produced essentially zero net contribution across 16 years (-0.08% CAGR 2010-2017, +0.08% 2018-2025). The hedge value of forex is concentrated in the JPY pairs (USDJPY contributed +$1,030 of the +$1,101 2022 hedge year). Cutting GBPUSD costs ~$40/yr live but reduces concentration. See `scripts/forex_deep.py` for analysis. |
 | Forex strategy reuses BTC primitives | `golden_cross_signals` and `_atr_pct` from `btc_trend.py` are generic. No separate forex strategy module — DRY win, less surface area. |
 | Per-symbol `_resolve_symbol` cache in MT5Adapter | Original adapter was hardcoded single-symbol; multi-pair forex required per-call routing. Cache prevents `mt5.symbols_get` on every order. |
 | Train on `^GSPC` not SPY for MT5 path | `^GSPC` is the cash index US500 CFD references. ETF arb / dividend lag absent. yfinance has 50+ years free data. |

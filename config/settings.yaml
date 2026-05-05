@@ -68,14 +68,15 @@ broker:
     # without raising risk — DD per pair stays under 1.5% in 13-year backtest.
     # Re-tested via `python -m scripts.forex_frequency_diagnostic`.
     pairs:
-      # Per-pair sizing bumped 0.05 -> 0.10 on 2026-05-03 (FX_DBL_BTC15
-      # redeploy). Long-only on USDJPY/GBPJPY/GBPUSD earns positive overnight
-      # carry from rate differentials (~+0.005-0.008%/day on JPY pairs); at
-      # 10% size the carry contribution roughly offsets the extra BTC swap
-      # drag from BTC 12% -> 15%. Hedge value vs equity-crypto correlated
-      # drawdowns also doubles: 2022 backtest goes -2.86% -> -1.85%.
-      # Combined exposure 30% + 15% + 30% = 75% — still 2.5% margin used at
-      # FTMO 1:30 forex leverage, well within FTMO leverage rules.
+      # Per-pair sizing 0.10 (was 0.05 pre-2026-05-03 redeploy).
+      # GBPUSD removed 2026-05-05 after deeper swap-aware walk-forward
+      # analysis: GBPUSD was essentially flat across 16 years (-0.08% CAGR
+      # 2010-2017, +0.08% 2018-2025) and CONTRIBUTED -$117 to the 2022 hedge
+      # year (vs +$1,030 USDJPY and +$73 GBPJPY). The hedge value is
+      # concentrated in the JPY pairs. Cutting GBPUSD costs ~$40/yr live but
+      # reduces concentration risk and frees 10% of the exposure budget as
+      # cap headroom. See scripts/forex_deep.py for the analysis.
+      # Combined exposure: 30% + 15% + 20% = 65% (was 75%); cap stays at 75%.
       - symbol: GBPJPY.sim
         fast_ma_window: 5
         slow_ma_window: 20
@@ -84,11 +85,6 @@ broker:
       - symbol: USDJPY.sim
         fast_ma_window: 5
         slow_ma_window: 20
-        atr_stop_mult: 2.0
-        position_size_pct: 0.10
-      - symbol: GBPUSD.sim
-        fast_ma_window: 20
-        slow_ma_window: 75
         atr_stop_mult: 2.0
         position_size_pct: 0.10
     timeframe: D1
