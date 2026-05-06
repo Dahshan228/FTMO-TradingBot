@@ -278,7 +278,7 @@ FTMO Demo uses a `.sim` suffix on every symbol; funded accounts drop the suffix.
 |---|---|---|
 | Equity | `US500.sim` | `US500` |
 | BTC | `BTCUSD.sim` | `BTCUSD` |
-| Forex pairs | `EURUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`, `GBPUSD.sim` | `EURUSD`, `GBPJPY`, `USDJPY`, `GBPUSD` |
+| Forex pairs | `GBPJPY.sim`, `USDJPY.sim` | `GBPJPY`, `USDJPY` |
 
 **Migration steps when you fund:**
 1. Edit `config/settings.yaml` — strip `.sim` from `broker.mt5.symbol`, `broker.btc.symbol`, every `broker.forex.pairs[].symbol`
@@ -309,7 +309,7 @@ If anything FAILs, fix it before launch. WARNs are advisory (e.g., a missing opt
 
 # Run full test suite
 pytest tests/ -q
-# Expected: 1100+ passed
+# Expected: 1253+ passed
 
 # Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
@@ -457,7 +457,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 | **Demo → Funded symbol migration** | When you fund a Challenge | Strip `.sim` from every `broker.*.symbol` in `settings.yaml`, set `broker.mt5.mode: funded`, update `.env` and `broker.mt5.server`. Run `python -m scripts.preflight` to catch any leftover `.sim`. See **migration checklist** above. |
 | **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
 | **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
-| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1272+ passing |
+| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1253+ passing |
 | **`.env` credential rotation** | When FTMO / Discord / FMP credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
 
 ### What you do NOT need to touch
@@ -549,17 +549,27 @@ scripts/
   run_forever_btc.py                 # BTC supervisor
   run_forever_forex.py               # Forex supervisor
   _supervisor_common.py              # Shared MT5-health / restart helpers
-  preflight.py                       # 56 launch-readiness checks
-  health_check.py                    # 14 operational checks (CLI: python -m scripts.health_check)
-  daily_snapshot.py                  # MT5 account + closed-trade snapshot (runs daily at 17:00 ET; redundant from BTC + forex bots at 22:05/22:10 UTC)
+  preflight.py                       # Launch-readiness checks
+  health_check.py                    # Operational checks (CLI: python -m scripts.health_check)
+  daily_snapshot.py                  # MT5 account + closed-trade snapshot (runs daily at 17:00 ET)
   backup_state_db.py                 # Daily SQLite backup to data/backups/, 14-day retention (runs at 17:30 ET)
-  forex_param_sweep.py               # One-off: re-run the forex 4-D parameter sweep
+  combined_backtest.py               # 3-bot portfolio backtest (real strategy engines)
+  scenario_backtest.py               # Config-variant comparison (PROD vs A/B variants)
+  forex_param_sweep.py               # 4-D forex parameter sweep
+  forex_frequency_diagnostic.py      # Forex slow-vs-fast Sharpe diagnostic
+  forex_redeploy_backtest.py         # FX_DBL_BTC15 sizing analysis (2026-05-03 redeploy)
+  forex_deep.py                      # Per-pair walk-forward + swap-aware (drove 2026-05-05 GBPUSD removal)
+  oil_trend_sweep.py                 # Oil trend research (FAILED — see memory)
+  mean_rev_backtest.py               # RSI(2) mean-reversion sweep
+  mean_rev_deep.py                   # MR with proper FTMO swap (income too small to deploy)
+  walk_forward_validation.py         # Walk-forward validation harness
   retrain_scheduler.py               # Scheduled retraining
+  readme_to_pdf.py                   # Generate README.pdf via headless Chrome
 config/
   settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 1272 tests across all modules
+tests/                               # 1253 tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
   superpowers/plans/                 # Implementation plans (incl. forex bot)
@@ -697,7 +707,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1272 tests
+pytest tests/                       # all 1253 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests
