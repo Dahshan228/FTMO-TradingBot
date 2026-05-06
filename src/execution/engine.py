@@ -567,7 +567,12 @@ class ExecutionEngine:
         else:
             if p.new_stop_state is not None:
                 pos.stop_state = p.new_stop_state
-            pos.size -= p.close_equity_frac
+            # Floor pos.size at 0 to mirror pos.qty's guard below. Without
+            # this, an oversized close_equity_frac (e.g. from a stale
+            # proposal that wasn't fully rescaled by _adjust_proposal_to_fill)
+            # would push pos.size negative and propagate to subsequent
+            # sizing decisions silently.
+            pos.size = max(0.0, pos.size - p.close_equity_frac)
             # Mirror the broker's share-count decrement. Prefer the
             # authoritative close_qty set by the live loop (exact fill count);
             # otherwise derive from partial_fraction using the same rounding

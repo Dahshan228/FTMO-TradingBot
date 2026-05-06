@@ -153,7 +153,12 @@ def check_stops(
             # being placed for the first time this bar.
             ref_high = state.highest_price if not was_active else prior_highest
             trail_price = ref_high * (1.0 - state.trailing_stop_pct)
-            state.trailing_stop_price = state.highest_price * (1.0 - state.trailing_stop_pct)
+            # Persist the SAME level we fire-check against. Computing
+            # trailing_stop_price from state.highest_price (the post-update
+            # peak) while firing against ref_high (the pre-update peak)
+            # would leave the dashboard display and any state-restore round-
+            # trip showing a looser level than the engine actually exits at.
+            state.trailing_stop_price = trail_price
             # Daily-bar mode: don't fire on the bar where activation happened.
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
@@ -176,7 +181,8 @@ def check_stops(
             # trail to avoid intrabar lookahead.
             ref_low = state.lowest_price if not was_active else prior_lowest
             trail_price = ref_low * (1.0 + state.trailing_stop_pct)
-            state.trailing_stop_price = state.lowest_price * (1.0 + state.trailing_stop_pct)
+            # Persist same level we fire-check against (see long-side note).
+            state.trailing_stop_price = trail_price
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
                 if open_ is not None and open_ >= trail_price:

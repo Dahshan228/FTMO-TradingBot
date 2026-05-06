@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """MT5 historical bar fetcher — mirrors src/data/fetcher.py interface."""
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 
@@ -28,7 +28,11 @@ def fetch_historical_mt5(
         raise ValueError(f"Unsupported timeframe: {timeframe}")
 
     start_dt = datetime.combine(start, time(0, 0), tzinfo=timezone.utc)
-    end_dt = datetime.combine(end, time(23, 59, 59), tzinfo=timezone.utc)
+    # Use start-of-next-day as the upper bound rather than 23:59:59. MT5 D1
+    # bars are timestamped at midnight UTC of the bar's open day; brokers
+    # that use the next-day midnight would see today's bar excluded by a
+    # 23:59:59 ceiling, so the bot would silently trade on yesterday's signal.
+    end_dt = datetime.combine(end + timedelta(days=1), time(0, 0), tzinfo=timezone.utc)
     rates = mt5.copy_rates_range(symbol, tf, start_dt, end_dt)
     if rates is None or len(rates) == 0:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])

@@ -5,10 +5,19 @@ from __future__ import annotations
 from unittest.mock import MagicMock, call
 
 
+def _stub_decision_lock(loop):
+    """Attach a context-manager-capable lock stub. MagicMock(spec=) doesn't
+    surface instance attributes set in __init__ so _decision_lock is missing
+    by default; the production _on_bar wraps its body in `with self._decision_lock:`."""
+    import threading
+    loop._decision_lock = threading.RLock()
+
+
 def test_off_cash_session_skips_signal_eval_but_runs_stops():
     from src.broker.live_loop import LiveTradingLoop
 
     loop = MagicMock(spec=LiveTradingLoop)
+    _stub_decision_lock(loop)
     # 22:00 ET on a weekday -- CFD open, NYSE closed
     loop._is_cfd_session_open = MagicMock(return_value=True)
     loop._is_cash_session_open = MagicMock(return_value=False)
@@ -40,6 +49,7 @@ def test_cash_session_runs_both():
     from src.broker.live_loop import LiveTradingLoop
 
     loop = MagicMock(spec=LiveTradingLoop)
+    _stub_decision_lock(loop)
     loop._is_cfd_session_open = MagicMock(return_value=True)
     loop._is_cash_session_open = MagicMock(return_value=True)
     loop._update_mtm_and_stops = MagicMock()
@@ -169,6 +179,7 @@ def test_ftmo_gates_fire_during_off_cash_session():
     from src.broker.live_loop import LiveTradingLoop
 
     loop = MagicMock(spec=LiveTradingLoop)
+    _stub_decision_lock(loop)
     loop._is_cfd_session_open = MagicMock(return_value=True)
     loop._is_cash_session_open = MagicMock(return_value=False)
     loop._update_mtm_and_stops = MagicMock()

@@ -488,7 +488,15 @@ class MT5Adapter(BrokerAdapter):
                     f"{self._mt5.last_error()}"
                 )
 
-            if result.retcode == m.TRADE_RETCODE_DONE:
+            # DONE_PARTIAL: broker accepted only part of the volume. Treating
+            # it as a retryable error would re-submit and risk double-filling
+            # on top of the existing partial. Funnel both DONE and DONE_PARTIAL
+            # through the same success branch — let the broker's actual filled
+            # qty (resolved via positions_get) dictate ``filled_qty``.
+            done_partial = getattr(m, "TRADE_RETCODE_DONE_PARTIAL", None)
+            is_done = result.retcode == m.TRADE_RETCODE_DONE
+            is_done_partial = done_partial is not None and result.retcode == done_partial
+            if is_done or is_done_partial:
                 # ``result.price`` can disagree with the broker's recorded
                 # avg_entry_price when there's slippage between the request
                 # and the fill (e.g. BTC drifted 1.2% overnight while the
@@ -504,12 +512,32 @@ class MT5Adapter(BrokerAdapter):
                     broker_price if broker_price is not None
                     else float(result.price)
                 )
+                # On DONE_PARTIAL the broker recorded a smaller volume than
+                # requested. Pull the actual filled qty from positions_get;
+                # fall back to result.volume (the deal's filled amount) if
+                # the position-scan can't resolve it.
+                actual_filled = float(qty)
+                if is_done_partial:
+                    existing = self._find_position_by_magic(magic, resolved, comment)
+                    if existing is not None:
+                        actual_filled = float(existing.volume)
+                    else:
+                        actual_filled = float(getattr(result, "volume", qty))
                 filled_order = Order(
                     id=str(result.order), symbol=symbol, side=side,
-                    qty=float(qty), filled_qty=float(qty),
-                    status="filled",
+                    qty=float(qty), filled_qty=actual_filled,
+                    status=(
+                        "partially_filled"
+                        if actual_filled < float(qty)
+                        else "filled"
+                    ),
                     filled_avg_price=fill_price,
                 )
+                if is_done_partial:
+                    logger.warning(
+                        f"order_send DONE_PARTIAL: requested {qty}, "
+                        f"filled {actual_filled} ({result.comment})"
+                    )
                 # Verify the broker actually attached the requested SL.
                 # MT5 can silently drop SL/TP (e.g. on netting-mode close
                 # trades, or when the level violates stop-level restrictions).

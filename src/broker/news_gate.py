@@ -129,12 +129,15 @@ class NewsGate:
 
         events = []
         skipped: list[str] = []
-        # If too many rows fail to parse the calendar is silently degraded
-        # (e.g., FMP schema drift, file corruption). Tolerate up to 10% of
-        # the entries (with a floor of 20) — keeps routine schema-drift
-        # from halting all trading while still catching gross corruption.
-        # Earlier hard limit of 5 fired on every minor FMP field rename.
-        SKIP_TOLERANCE = max(20, int(0.1 * len(raw)))
+        # Tolerate up to 10% of HIGH-IMPACT entries failing to parse (with a
+        # floor of 20) before declaring the calendar untrustworthy. Computing
+        # the threshold off ``len(raw)`` would inflate the budget by every
+        # low/medium-impact entry the loop skips, letting 100% of high-impact
+        # rows fail silently when the calendar is mostly low-impact noise —
+        # exactly the scenario where FMP schema drift breaks the rows we
+        # actually trade against.
+        high_impact_count = sum(1 for e in raw if e.get("impact") == "high")
+        SKIP_TOLERANCE = max(20, int(0.1 * high_impact_count))
         for entry in raw:
             if entry.get("impact") != "high":
                 continue

@@ -258,6 +258,44 @@ def test_submit_order_idempotent_on_retry_finds_existing_position(mock_mt5, monk
     assert mock_mt5.order_send.call_count == 1
 
 
+def test_submit_order_done_partial_returns_partial_without_retry(mock_mt5, monkeypatch):
+    """MT5's DONE_PARTIAL retcode (10010) means the broker accepted only part
+    of the volume. Treating it as a retryable error and re-issuing the order
+    risks double-filling on top of the existing partial fill. The success
+    path must be entered with the broker's confirmed partial volume."""
+    a = _make_adapter(mock_mt5, monkeypatch)
+
+    captured_magic = []
+    def order_send(req):
+        captured_magic.append(req["magic"])
+        return SimpleNamespace(
+            retcode=mock_mt5.TRADE_RETCODE_DONE_PARTIAL,
+            order=88, deal=89,
+            volume=0.05, price=5500.0,
+            comment="partial fill",
+        )
+
+    def positions_get(symbol=None):
+        magic = captured_magic[0] if captured_magic else 0
+        return (SimpleNamespace(
+            ticket=99, symbol="US500", volume=0.05,
+            type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+            price_current=5500.0, profit=0.0, magic=magic,
+        ),)
+
+    mock_mt5.order_send.side_effect = order_send
+    mock_mt5.positions_get.side_effect = positions_get
+
+    order = a.submit_order(side="buy", qty=0.10, symbol="US500", sl=5450.0, tp=5600.0)
+    # ``order.id`` is the MT5 deal/order id (matching the DONE path); the
+    # position ticket (99) is reachable via positions_get for SL modify ops.
+    assert order.id == "88"
+    assert order.filled_qty == pytest.approx(0.05)
+    assert order.status == "partially_filled"
+    # Critical: order_send called exactly ONCE — DONE_PARTIAL must not retry.
+    assert mock_mt5.order_send.call_count == 1
+
+
 def test_submit_order_raises_on_no_money(mock_mt5, monkeypatch):
     a = _make_adapter(mock_mt5, monkeypatch)
     mock_mt5.order_send.return_value = SimpleNamespace(

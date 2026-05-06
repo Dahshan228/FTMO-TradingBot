@@ -74,11 +74,21 @@ class StateManager:
     # ------------------------------------------------------------------
 
     def set_state(self, key: str, value: str) -> None:
-        """Write an arbitrary key-value pair to the state table."""
+        """Write an arbitrary key-value pair to the state table.
+
+        WARNING: this method writes the raw ``key`` AS-IS — it does NOT apply
+        the StateManager's provider prefix. Callers must pass already-scoped
+        keys (e.g. ``"mt5_btc:halted"``) or use ``_set_scoped`` / a typed
+        helper. A bare key like ``"halted"`` would be written into a global
+        slot that other providers also see, leaking state across bots.
+        """
+        self._warn_if_unscoped(key, "set_state")
         self._db.set_state(key, value)
 
     def set_state_many(self, items: dict[str, str]) -> None:
         """Batch-write multiple key-value pairs in one transaction.
+
+        Same scoping caveat as ``set_state``: keys are written as-is.
 
         Heartbeat-style writers should prefer this over many set_state calls
         because each individual call commits its own transaction; on a busy
@@ -86,11 +96,34 @@ class StateManager:
         (websocket bar handler, control bus). Batching ~20 keys cuts the
         write-lock contention window proportionally.
         """
+        for k in items:
+            self._warn_if_unscoped(k, "set_state_many")
         self._db.set_state_many(items)
 
     def get_state(self, key: str) -> str | None:
-        """Read an arbitrary key-value pair from the state table."""
+        """Read an arbitrary key-value pair from the state table.
+
+        Same scoping caveat as ``set_state``: ``key`` is used as-is.
+        """
+        self._warn_if_unscoped(key, "get_state")
         return self._db.get_state(key)
+
+    def _warn_if_unscoped(self, key: str, method: str) -> None:
+        """Log a warning if ``key`` doesn't carry a provider prefix.
+
+        A scoped key contains a colon and starts with one of the known
+        providers (mt5 / mt5_btc / mt5_forex / alpaca). A bare key is
+        almost certainly a bug — bots sharing the same DB file would
+        overwrite each other's halt flags / position rows / signal
+        baselines. Warning rather than raising preserves backwards
+        compatibility for any external caller still on the old API.
+        """
+        if ":" not in key:
+            logger.warning(
+                f"StateManager.{method} called with unscoped key {key!r} "
+                "— callers should use provider-scoped keys "
+                "(e.g. 'mt5_btc:halted') to avoid cross-bot collisions."
+            )
 
     # ------------------------------------------------------------------
     # Provider-prefixed KV helpers (internal).

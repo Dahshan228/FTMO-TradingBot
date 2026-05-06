@@ -410,6 +410,7 @@ class JobManager:
     sentinel_dir: Path = SENTINEL_DIR
 
     def __post_init__(self) -> None:
+        import threading
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.sentinel_dir.mkdir(parents=True, exist_ok=True)
         self.db.conn.executescript(
@@ -431,6 +432,12 @@ class JobManager:
             """
         )
         self.db.conn.commit()
+        # Serialize concurrent supervisor lifecycle ops. Streamlit re-renders
+        # and dashboard double-clicks could otherwise pass the running-check
+        # before the PID is recorded and spawn duplicate supervisors. The
+        # lock covers start/stop/restart so the check-then-spawn (or
+        # check-then-kill) sequence is atomic per process.
+        self._supervisor_lock = threading.Lock()
 
     # -- supervisor ------------------------------------------------------
 
@@ -484,25 +491,29 @@ class JobManager:
 
         Returns the ``supervisor_status(kind)`` dict after the operation.
         When already running the spawn is skipped — the dashboard surfaces
-        "already running" without raising."""
+        "already running" without raising. Held under ``_supervisor_lock`` so
+        a Streamlit double-click cannot pass the running-check before the
+        PID is recorded and spawn a duplicate supervisor.
+        """
         cfg = self._kind_cfg(kind)
-        status = self.supervisor_status(kind=kind)
-        if status["running"]:
-            return status
+        with self._supervisor_lock:
+            status = self.supervisor_status(kind=kind)
+            if status["running"]:
+                return status
 
-        cmd = [sys.executable, "-m", cfg["module"]]
-        if live:
-            cmd.append("--live")
-        try:
-            proc = _spawn_detached(cmd)
-        except Exception as exc:
-            logger.exception(f"Failed to spawn {kind} supervisor")
-            raise RuntimeError(f"{kind} supervisor spawn failed: {exc}") from exc
+            cmd = [sys.executable, "-m", cfg["module"]]
+            if live:
+                cmd.append("--live")
+            try:
+                proc = _spawn_detached(cmd)
+            except Exception as exc:
+                logger.exception(f"Failed to spawn {kind} supervisor")
+                raise RuntimeError(f"{kind} supervisor spawn failed: {exc}") from exc
 
-        self.db.set_state(cfg["pid_key"], str(proc.pid))
-        self.db.set_state(cfg["started_at_key"], _utcnow_iso())
-        logger.info(f"{cfg['label']} supervisor started pid={proc.pid}")
-        return self.supervisor_status(kind=kind)
+            self.db.set_state(cfg["pid_key"], str(proc.pid))
+            self.db.set_state(cfg["started_at_key"], _utcnow_iso())
+            logger.info(f"{cfg['label']} supervisor started pid={proc.pid}")
+            return self.supervisor_status(kind=kind)
 
     def stop_supervisor(
         self, grace_s: float = 15.0, kind: str = "equity"

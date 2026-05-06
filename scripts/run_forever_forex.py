@@ -182,7 +182,11 @@ def main() -> int:
             )
             return 2
 
-        if elapsed > 300:
+        # Don't reset backoff on broker-disconnect failures even after a long
+        # child uptime -- MT5 maintenance windows drop the connection after
+        # several minutes of operation, and a reset would hammer the broker.
+        is_broker_disconnect = (code == -2)
+        if elapsed > 300 and not is_broker_disconnect:
             backoff = MIN_BACKOFF_S
         else:
             backoff = min(backoff * 2, MAX_BACKOFF_S)

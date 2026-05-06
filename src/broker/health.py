@@ -66,7 +66,7 @@ _BOT_KINDS: dict[str, dict[str, str]] = {
     },
 }
 
-_FOREX_PAIRS_DEFAULT = ("GBPJPY.sim", "USDJPY.sim", "GBPUSD.sim")
+_FOREX_PAIRS_DEFAULT = ("GBPJPY.sim", "USDJPY.sim")
 _BTC_SYMBOL_DEFAULT = "BTCUSD.sim"
 _EQUITY_SYMBOL_DEFAULT = "US500.sim"
 

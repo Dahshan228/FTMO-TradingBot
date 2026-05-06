@@ -273,6 +273,12 @@ class MT5OrderStream:
             elif current[ticket]["volume"] < self._known_positions[ticket]["volume"]:
                 # Volume reduced -> partial close
                 delta = self._known_positions[ticket]["volume"] - current[ticket]["volume"]
+                # Same correctness concern as the close path: ``price_current``
+                # is up to one poll-interval stale and would misreport
+                # realized fractional P&L on every partial close.
+                partial_price = _close_price_from_history(
+                    self._mt5, ticket, fallback=info["price_current"],
+                )
                 self._emit(OrderEvent(
                     order_id=str(ticket),
                     event_type="partial_fill",
@@ -280,7 +286,7 @@ class MT5OrderStream:
                     side=side,
                     qty=delta,
                     filled_qty=delta,
-                    filled_avg_price=info["price_current"],
+                    filled_avg_price=partial_price,
                     status="partially_filled",
                     timestamp=datetime.now(tz=timezone.utc),
                 ))

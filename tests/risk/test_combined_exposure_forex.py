@@ -18,15 +18,16 @@ def _make_db(tmp_path, state_entries: dict | None = None):
 
 
 def test_combined_exposure_includes_forex_positions(tmp_path):
-    """Open EURUSD and GBPJPY forex positions both add to combined exposure."""
+    """Open EURUSD and GBPJPY forex positions both add to combined exposure
+    via the authoritative ``size_pct`` field stored at entry time."""
     from src.risk.combined_exposure import compute_combined_exposure_pct
 
     db = _make_db(tmp_path, {
         "mt5_forex:position:EURUSD.sim": json.dumps({
-            "lots": 0.1, "entry_price": 1.10,
+            "lots": 0.1, "entry_price": 1.10, "size_pct": 0.05,
         }),
         "mt5_forex:position:GBPJPY.sim": json.dumps({
-            "lots": 0.05, "entry_price": 180.0,
+            "lots": 0.05, "entry_price": 180.0, "size_pct": 0.10,
         }),
     })
     # Caller is the equity bot proposing 20%.
@@ -34,10 +35,8 @@ def test_combined_exposure_includes_forex_positions(tmp_path):
         db, equity=100_000.0,
         this_provider="mt5", this_size_pct=0.20,
     )
-    # Equity proposal 0.20 + EURUSD (0.1*1.10/100k = 0.0000011) +
-    # GBPJPY (0.05*180/100k = 0.00009).  Tiny but non-zero.
-    expected = 0.20 + (0.1 * 1.10 + 0.05 * 180.0) / 100_000.0
-    assert pct == pytest.approx(expected)
+    # Equity proposal 0.20 + EURUSD 0.05 + GBPJPY 0.10 = 0.35
+    assert pct == pytest.approx(0.20 + 0.05 + 0.10)
 
 
 def test_combined_exposure_includes_forex_when_called_from_btc(tmp_path):
@@ -46,25 +45,24 @@ def test_combined_exposure_includes_forex_when_called_from_btc(tmp_path):
 
     db = _make_db(tmp_path, {
         "mt5_forex:position:EURUSD.sim": json.dumps({
-            "lots": 1000.0, "entry_price": 1.10,  # 1100 / 100k = 0.011
+            "lots": 1000.0, "entry_price": 1.10, "size_pct": 0.10,
         }),
     })
     pct = compute_combined_exposure_pct(
         db, equity=100_000.0,
         this_provider="mt5_btc", this_size_pct=0.12,
     )
-    expected = 0.12 + (1000.0 * 1.10) / 100_000.0
-    assert pct == pytest.approx(expected)
+    assert pct == pytest.approx(0.12 + 0.10)
 
 
 def test_combined_exposure_includes_forex_when_called_from_forex(tmp_path):
     """A forex pair proposing entry sees other open forex pairs in the total."""
     from src.risk.combined_exposure import compute_combined_exposure_pct
 
-    # GBPJPY already open (notional 9k = 9% of equity).
+    # GBPJPY already open at 9% of equity.
     db = _make_db(tmp_path, {
         "mt5_forex:position:GBPJPY.sim": json.dumps({
-            "lots": 50.0, "entry_price": 180.0,  # 9000 / 100k = 0.09
+            "lots": 50.0, "entry_price": 180.0, "size_pct": 0.09,
         }),
     })
     # EURUSD proposes a new 5% entry. Combined should be 5% + 9% = 14%.
@@ -73,6 +71,29 @@ def test_combined_exposure_includes_forex_when_called_from_forex(tmp_path):
         this_provider="mt5_forex", this_size_pct=0.05,
     )
     assert pct == pytest.approx(0.05 + 0.09)
+
+
+def test_legacy_forex_position_without_size_pct_fails_closed(tmp_path):
+    """A legacy forex position dict without ``size_pct`` cannot be measured
+    accurately (the lots*entry_price formula undercounts notional by 100,000x
+    for forex due to contract_size). The reader must fail-CLOSED by returning
+    +inf so the caller blocks new entries until the legacy row is fixed —
+    silently undercounting would let combined exposure stack 10%+ over the
+    true cap."""
+    import math
+    from src.risk.combined_exposure import compute_combined_exposure_pct
+
+    db = _make_db(tmp_path, {
+        "mt5_forex:position:GBPJPY.sim": json.dumps({
+            # No size_pct field — pre-migration legacy entry.
+            "lots": 50.0, "entry_price": 180.0,
+        }),
+    })
+    pct = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5", this_size_pct=0.20,
+    )
+    assert pct == math.inf
 
 
 def test_combined_exposure_no_forex_keys_returns_baseline(tmp_path):
@@ -94,10 +115,10 @@ def test_check_combined_blocks_when_forex_pushes_over_cap(tmp_path):
     # Two forex pairs at 25% each = 50% forex exposure already.
     db = _make_db(tmp_path, {
         "mt5_forex:position:EURUSD.sim": json.dumps({
-            "lots": 25_000.0, "entry_price": 1.0,  # 25k notional
+            "lots": 25_000.0, "entry_price": 1.0, "size_pct": 0.25,
         }),
         "mt5_forex:position:GBPJPY.sim": json.dumps({
-            "lots": 25_000.0, "entry_price": 1.0,
+            "lots": 25_000.0, "entry_price": 1.0, "size_pct": 0.25,
         }),
     })
     # Equity bot proposes 20%; combined = 50% + 20% = 70% > 60% cap.
@@ -116,16 +137,15 @@ def test_combined_exposure_skips_malformed_forex_keys(tmp_path):
     db = _make_db(tmp_path, {
         "mt5_forex:position:EURUSD.sim": "NOT_JSON",
         "mt5_forex:position:GBPJPY.sim": json.dumps({
-            "lots": 0.05, "entry_price": 180.0,
+            "lots": 0.05, "entry_price": 180.0, "size_pct": 0.10,
         }),
     })
     pct = compute_combined_exposure_pct(
         db, equity=100_000.0,
         this_provider="mt5", this_size_pct=0.20,
     )
-    # GBPJPY counted, EURUSD ignored.
-    expected = 0.20 + (0.05 * 180.0) / 100_000.0
-    assert pct == pytest.approx(expected)
+    # GBPJPY counted (0.10), EURUSD ignored.
+    assert pct == pytest.approx(0.20 + 0.10)
 
 
 def test_database_list_state_keys_filters_by_prefix(tmp_path):

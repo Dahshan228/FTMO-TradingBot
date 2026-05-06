@@ -72,6 +72,33 @@ class TestCircuitBreaker:
         assert allowed is True
         assert reason == ""
 
+    def test_broker_stop_loss_counts_toward_breaker(self):
+        """When MT5 fires a broker-attached SL autonomously, the close handler
+        books the exit with reason=``broker_stop_loss`` (not ``stop_loss``).
+        The circuit breaker MUST count these — otherwise a streak of
+        broker-side stop-outs leaves the counter at zero and never trips,
+        defeating the purpose of the breaker entirely."""
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(-0.01, "broker_stop_loss", t)
+        rm.record_exit(-0.01, "broker_stop_loss", t + timedelta(minutes=10))
+        rm.record_exit(-0.01, "broker_stop_loss", t + timedelta(minutes=20))
+        allowed, reason = rm.can_trade(t + timedelta(minutes=25))
+        assert allowed is False
+        assert reason == "circuit_breaker"
+
+    def test_broker_take_profit_doesnt_trigger_breaker(self):
+        """``broker_take_profit`` is a winning exit (TP hit) — must not count
+        toward the breaker."""
+        rm = make_manager()
+        t = BASE_TIME
+        rm.record_exit(0.02, "broker_take_profit", t)
+        rm.record_exit(0.02, "broker_take_profit", t + timedelta(minutes=10))
+        rm.record_exit(0.02, "broker_take_profit", t + timedelta(minutes=20))
+        allowed, reason = rm.can_trade(t + timedelta(minutes=25))
+        assert allowed is True
+        assert reason == ""
+
 
 # ---------------------------------------------------------------------------
 # TestKillSwitch
@@ -159,6 +186,34 @@ class TestKillSwitch:
         rm.update_unrealized(-0.04)
         # drawdown = (0.10 + -0.04) - 0.10 = -0.04
         assert rm.peak_drawdown() == pytest.approx(-0.04)
+
+
+class TestPctValidation:
+    """Constructor must reject misconfigured pct values to prevent the kill
+    switch becoming unreachable. Fractions are configured as 0.06 / 0.03;
+    a stray 6.0 / 3.0 from a unit migration must surface as an error, not
+    silently make the limits infinite."""
+
+    def test_kill_switch_pct_above_one_raises(self):
+        with pytest.raises(ValueError):
+            RiskManager(
+                circuit_breaker_count=3, circuit_breaker_window_min=60,
+                kill_switch_pct=6.0, daily_loss_limit_pct=0.03,
+            )
+
+    def test_daily_loss_limit_pct_above_one_raises(self):
+        with pytest.raises(ValueError):
+            RiskManager(
+                circuit_breaker_count=3, circuit_breaker_window_min=60,
+                kill_switch_pct=0.06, daily_loss_limit_pct=3.0,
+            )
+
+    def test_legitimate_fractions_accepted(self):
+        # Sanity: production values must still construct cleanly.
+        RiskManager(
+            circuit_breaker_count=3, circuit_breaker_window_min=60,
+            kill_switch_pct=0.06, daily_loss_limit_pct=0.03,
+        )
 
 
 # ---------------------------------------------------------------------------

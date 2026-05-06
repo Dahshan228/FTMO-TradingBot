@@ -225,9 +225,15 @@ def main() -> int:
             _record_restart(db_path, restart_count, f"crash_loop_brake exit={code}")
             return 2
 
-        # Reset backoff if the child was up for >5min — it crashed later, not
-        # immediately, so the retry clock doesn't need to grow.
-        if elapsed > 300:
+        # Reset backoff only when the child ran >5min AND the failure mode
+        # is unrelated to broker connectivity. MT5 maintenance windows drop
+        # the connection after the child has been alive for several minutes
+        # (the health check polls on a delay) -- without this guard the
+        # supervisor would keep resetting backoff each cycle and hammer the
+        # broker during the entire maintenance window. For broker-disconnect
+        # (code -2) we always grow backoff regardless of uptime.
+        is_broker_disconnect = (code == -2)
+        if elapsed > 300 and not is_broker_disconnect:
             backoff = MIN_BACKOFF_S
         else:
             backoff = min(backoff * 2, MAX_BACKOFF_S)

@@ -214,6 +214,7 @@ def test_order_stream_detects_partial_fill(mock_mt5):
     )
     mock_mt5.positions_get.side_effect = [(pos_full,), (pos_reduced,)]
     mock_mt5.history_orders_get.return_value = ()
+    mock_mt5.history_deals_get.return_value = ()
 
     from src.broker.mt5_stream import MT5OrderStream
     stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
@@ -225,6 +226,68 @@ def test_order_stream_detects_partial_fill(mock_mt5):
     pf = next(e for e in events if e.event_type == "partial_fill")
     assert pf.order_id == "888"
     assert pf.qty == pytest.approx(0.10)  # delta: 0.20 - 0.10
+
+
+def test_order_stream_partial_fill_uses_history_deal_price(mock_mt5):
+    """Partial closes (volume reduction without disappearance) must use the
+    actual fill price from mt5.history_deals_get, not the stale price_current
+    cache. Same correctness concern as the full-close path: P&L booking on
+    partial trailing-stop or dashboard partial-close events would otherwise
+    misreport realized fractional P&L."""
+    DEAL_ENTRY_OUT = 1
+    events = []
+    pos_full = SimpleNamespace(
+        ticket=888, symbol="US500", volume=0.20,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5510.0, profit=20.0, magic=99999,
+    )
+    pos_reduced = SimpleNamespace(
+        ticket=888, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5510.0, profit=10.0, magic=99999,
+    )
+    mock_mt5.positions_get.side_effect = [(pos_full,), (pos_reduced,)]
+    out_deal = SimpleNamespace(
+        ticket=2, position_id=888, entry=DEAL_ENTRY_OUT,
+        type=1, price=5525.0, volume=0.10, profit=12.5, time=1714063500,
+    )
+    mock_mt5.history_deals_get.return_value = (out_deal,)
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    pf = next(e for e in events if e.event_type == "partial_fill")
+    assert pf.filled_avg_price == pytest.approx(5525.0)
+
+
+def test_order_stream_partial_fill_falls_back_when_history_empty(mock_mt5):
+    """If no OUT deal is in history yet, fall back to price_current — emit
+    the partial event rather than dropping it."""
+    events = []
+    pos_full = SimpleNamespace(
+        ticket=889, symbol="US500", volume=0.20,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5512.0, profit=24.0, magic=99999,
+    )
+    pos_reduced = SimpleNamespace(
+        ticket=889, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5512.0, profit=12.0, magic=99999,
+    )
+    mock_mt5.positions_get.side_effect = [(pos_full,), (pos_reduced,)]
+    mock_mt5.history_deals_get.return_value = ()
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    pf = next(e for e in events if e.event_type == "partial_fill")
+    assert pf.filled_avg_price == pytest.approx(5512.0)
 
 
 def test_bar_stream_run_returns_when_stopped(mock_mt5):

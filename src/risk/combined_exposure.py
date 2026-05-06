@@ -190,21 +190,25 @@ def _read_forex_exposure_pct(db, equity: float) -> float:
                         key, pair_pct,
                     )
                 continue
-            # Legacy fallback (pre-size_pct positions): lots*entry_price/equity.
-            # Note this WILL undercount forex exposure by ~100,000x.  Logged
-            # at WARNING level so the gap is visible.
+            # Legacy positions (pre-size_pct field) cannot be measured
+            # accurately: ``lots*entry_price/equity`` undercounts forex
+            # notional by ~100,000x because forex contract_size is 100,000
+            # base-currency units per lot. Permitting the legacy path lets
+            # any subsequent entry stack 10%+ over the true cap. Fail-closed
+            # by returning +inf so the caller rejects new entries; the
+            # operator must close the legacy position or backfill size_pct
+            # before forex/BTC/equity can re-enter.
             lots = float(data.get("lots", 0.0))
             entry_price = float(data.get("entry_price", 0.0))
             if lots > 0 and entry_price > 0:
-                notional = lots * entry_price
-                pair_pct = notional / equity
-                total += pair_pct
-                logger.warning(
+                logger.error(
                     "combined_exposure: forex %s missing size_pct field — "
-                    "falling back to lots*price (under-counts forex notional). "
-                    "lots=%.4f entry=%.5f legacy_pct=%.6f",
-                    key, lots, entry_price, pair_pct,
+                    "fail-CLOSED (returning +inf). Legacy position cannot be "
+                    "measured accurately. lots=%.4f entry=%.5f. "
+                    "Operator: close this position or backfill size_pct.",
+                    key, lots, entry_price,
                 )
+                return math.inf
         except Exception as exc:
             logger.warning(
                 "combined_exposure: could not parse forex position %s: %s", key, exc,

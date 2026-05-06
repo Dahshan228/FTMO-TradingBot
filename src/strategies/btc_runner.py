@@ -121,6 +121,15 @@ class BTCTrendRunner:
         # ``mt5_btc:halted`` KV row to resume.
         self._halted: bool = False
 
+        # Counts consecutive equity-fetch failures inside _enforce_ftmo. A
+        # one-shot transient blip (e.g. websocket reconnect) is acceptable to
+        # ride through fail-open, but a sustained outage means we cannot
+        # confirm the FTMO floor is intact — at that point we must fail-closed
+        # rather than keep accepting entries blind. Threshold defaults to 3
+        # consecutive failures (~3 monitor intervals) to give the broker time
+        # to recover from a brief disconnect without halting on every blip.
+        self._ftmo_consecutive_fetch_failures: int = 0
+
         # Scheduler reference stored so _cmd_shutdown can stop it.
         self._scheduler = None
 
@@ -863,15 +872,24 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _check_atr_stop(self, current_price: float) -> None:
-        """Fire ATR stop if price has dropped below the threshold."""
-        if self._position is None:
+        """Fire ATR stop if price has dropped below the threshold.
+
+        Snapshots ``self._position`` under ``_position_lock`` so a concurrent
+        ``_close_position`` (e.g. kill-switch command, death-cross from the
+        signal pass) can't nil the dict between the existence check and the
+        ``.get("sl_price")`` access — which previously could read an entry-
+        price from a dict that was being torn down.
+        """
+        with self._position_lock:
+            pos = dict(self._position) if self._position else None
+        if pos is None:
             return
 
-        sl_price = self._position.get("sl_price")
+        sl_price = pos.get("sl_price")
         if sl_price is None:
             # Compute from ATR if not already stored.
-            atr_price = self._position["entry_atr_price"]
-            sl_price = self._position["entry_price"] - self._atr_stop_mult * atr_price
+            atr_price = pos["entry_atr_price"]
+            sl_price = pos["entry_price"] - self._atr_stop_mult * atr_price
 
         if current_price <= sl_price:
             logger.info(
@@ -897,9 +915,25 @@ class BTCTrendRunner:
 
         try:
             equity = float(self._broker.get_account().equity)
+            self._ftmo_consecutive_fetch_failures = 0
         except Exception as exc:
-            logger.error("BTCTrendRunner: equity fetch failed in FTMO check: %s", exc)
-            return True  # Fail-open on transient fetch errors; do not force-close.
+            self._ftmo_consecutive_fetch_failures += 1
+            logger.error(
+                "BTCTrendRunner: equity fetch failed in FTMO check (%d consecutive): %s",
+                self._ftmo_consecutive_fetch_failures, exc,
+            )
+            # After 3 consecutive failures we cannot confirm the FTMO floor;
+            # fail-closed by halting. Operator clears halt after broker recovers.
+            if self._ftmo_consecutive_fetch_failures >= 3:
+                self._notifier.send_error(
+                    f"BTC FTMO gate: {self._ftmo_consecutive_fetch_failures} "
+                    f"consecutive equity-fetch failures (last: {exc}). "
+                    "Halting to fail-closed — operator must clear halt to resume.",
+                    context="btc_ftmo_fetch_fail",
+                )
+                self._set_halted()
+                return False
+            return True  # Tolerate brief blip; do not force-close.
 
         if not self._ftmo.check_overall_limit(equity):
             logger.error(
@@ -1181,7 +1215,12 @@ class BTCTrendRunner:
                 "falling back to direct get_account()", exc,
             )
         if equity is None:
-            # Equity bot hasn't run its reset yet (or is offline).
+            # Equity bot hasn't run its reset yet (or is offline). Falling
+            # back to a private get_account() means BTC and forex bots may
+            # write a baseline that disagrees with the equity bot's, so the
+            # three bots end up gating against different floors. Surface this
+            # loudly so the operator can investigate why the equity bot
+            # missed its 17:00 reset.
             try:
                 equity = float(self._broker.get_account().equity)
             except Exception as exc:
@@ -1190,10 +1229,22 @@ class BTCTrendRunner:
                     exc,
                 )
                 return
-            logger.info(
-                "BTCTrendRunner: FTMO baseline reset (direct fallback): "
-                "equity=%.2f", equity,
+            logger.error(
+                "BTCTrendRunner: FTMO baseline reset using DIRECT FALLBACK "
+                "(equity=%.2f) — equity bot did not write canonical baseline. "
+                "BTC and forex bots may diverge from equity bot's floor.",
+                equity,
             )
+            try:
+                self._notifier.send_error(
+                    f"BTC FTMO baseline fell back to direct get_account "
+                    f"(equity={equity:.2f}). Equity bot's 17:00 reset was "
+                    "not persisted — bots may now have diverging FTMO "
+                    "floors. Investigate equity bot status.",
+                    context="btc_ftmo_baseline_fallback",
+                )
+            except Exception:
+                logger.exception("notifier failed on baseline fallback")
         else:
             logger.info(
                 "BTCTrendRunner: FTMO baseline reset (synced from equity bot): "

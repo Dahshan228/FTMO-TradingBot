@@ -9,6 +9,7 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -220,7 +221,34 @@ def main():
         check(f"{model_dir.name}/ exists", False,
               "run: python -m src.model.run_training --primary GSPC --tune --save-dir models_gspc_full_kelly")
 
-    check("config/signal_baseline.json exists", Path("config/signal_baseline.json").exists())
+    baseline_path = Path("config/signal_baseline.json")
+    check("config/signal_baseline.json exists", baseline_path.exists())
+
+    # Cross-check: baseline.json's recorded model_path must match the model
+    # the bot is configured to load. After a retrain that writes to a new
+    # path, an out-of-sync baseline silently feeds drift detection a
+    # reference distribution from the wrong model.
+    if baseline_path.exists() and "model" in cfg:
+        try:
+            baseline_data = json.loads(baseline_path.read_text())
+            baseline_model = baseline_data.get("model_path")
+            cfg_model = cfg["model"].get("path")
+            if baseline_model and cfg_model:
+                # Normalize both to forward-slash form so Windows-style \
+                # vs Unix-style / mismatches don't cause spurious failures.
+                same = (
+                    Path(baseline_model).resolve() == Path(cfg_model).resolve()
+                    if Path(baseline_model).exists() and Path(cfg_model).exists()
+                    else baseline_model.replace("\\", "/") == cfg_model.replace("\\", "/")
+                )
+                check(
+                    "signal_baseline.json model_path matches config",
+                    same,
+                    f"baseline={baseline_model}, config={cfg_model} -- "
+                    "regenerate baseline against the configured model",
+                )
+        except (OSError, json.JSONDecodeError) as exc:
+            check("signal_baseline.json parseable", False, str(exc)[:80])
 
     # ------------------------------------------------------------------
     section("Bot entry points importable")

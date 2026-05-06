@@ -71,17 +71,22 @@ class TestClassifyBuckets:
 
 
 class TestClassifyInvalidInputs:
-    def test_zero_vix_falls_to_chop(self):
+    """Invalid inputs (zero/negative VIX, close, or SMA200) must fail-closed
+    by returning ``crisis``. ``crisis`` is in the default ``regime_blocks``
+    config, so the engine pauses entries until the feed recovers — the prior
+    ``chop`` fallback silently disabled the regime filter on degraded feeds."""
+
+    def test_zero_vix_falls_to_crisis(self):
         snap = classify(vix=0.0, close=500.0, sma200=500.0)
-        assert snap.regime == "chop"
+        assert snap.regime == "crisis"
 
-    def test_negative_close_falls_to_chop(self):
+    def test_negative_close_falls_to_crisis(self):
         snap = classify(vix=15.0, close=-1.0, sma200=500.0)
-        assert snap.regime == "chop"
+        assert snap.regime == "crisis"
 
-    def test_zero_sma_falls_to_chop(self):
+    def test_zero_sma_falls_to_crisis(self):
         snap = classify(vix=15.0, close=500.0, sma200=0.0)
-        assert snap.regime == "chop"
+        assert snap.regime == "crisis"
 
 
 class TestIsBlocked:

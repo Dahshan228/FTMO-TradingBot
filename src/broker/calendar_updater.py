@@ -194,6 +194,21 @@ class CalendarUpdater:
             logger.warning("Provider returned no events; leaving calendar untouched")
             return 0
 
+        # Belt-and-braces: even when ``new`` is non-empty, if zero high-impact
+        # entries exist in the requested window, replacing existing events
+        # would silently drop FOMC/CPI/NFP entries the bot trades against.
+        # FMP labelling glitches that flag every event as medium-impact for
+        # a week have been observed historically. Treat this as equivalent
+        # to an empty fetch and keep the prior file in place.
+        new_high_impact = sum(1 for e in new if e.get("impact") == "high")
+        if new_high_impact == 0:
+            logger.warning(
+                f"Provider returned {len(new)} events but ZERO high-impact "
+                f"for {start}..{end}; leaving calendar untouched (would "
+                "otherwise overwrite existing high-impact entries)."
+            )
+            return 0
+
         existing = self._load_existing()
         merged = merge_events(existing, new, start, end)
         self._path.parent.mkdir(parents=True, exist_ok=True)

@@ -155,6 +155,9 @@ class ForexTrendRunner:
         self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
         self._position_lock = threading.Lock()
         self._halted: bool = False
+        # Counts consecutive equity-fetch failures inside _enforce_ftmo.
+        # See btc_runner._ftmo_consecutive_fetch_failures for the rationale.
+        self._ftmo_consecutive_fetch_failures: int = 0
         # Per-pair disabled set: pairs flagged here are skipped by signal
         # checks (no entries) but still flat. Used by startup reconcile when
         # a single pair has dirty state but the rest are healthy. Operator
@@ -903,7 +906,12 @@ class ForexTrendRunner:
         write_intent(self._state, state_key, intent)
 
     def _check_atr_stop(self, symbol: str, current_price: float) -> None:
-        pos = self._positions.get(symbol)
+        # Snapshot under the position lock so a concurrent _close_position
+        # (death-cross / kill-switch) can't nil the dict between the
+        # existence check and the .get("sl_price") access.
+        with self._position_lock:
+            raw = self._positions.get(symbol)
+            pos = dict(raw) if raw else None
         if pos is None:
             return
 
@@ -933,8 +941,24 @@ class ForexTrendRunner:
 
         try:
             equity = float(self._broker.get_account().equity)
+            self._ftmo_consecutive_fetch_failures = 0
         except Exception as exc:
-            logger.error("ForexTrendRunner: equity fetch failed in FTMO check: %s", exc)
+            self._ftmo_consecutive_fetch_failures += 1
+            logger.error(
+                "ForexTrendRunner: equity fetch failed in FTMO check (%d consecutive): %s",
+                self._ftmo_consecutive_fetch_failures, exc,
+            )
+            # After 3 consecutive failures we cannot confirm the FTMO floor;
+            # fail-closed by halting. Operator clears halt after broker recovers.
+            if self._ftmo_consecutive_fetch_failures >= 3:
+                self._notifier.send_error(
+                    f"Forex FTMO gate: {self._ftmo_consecutive_fetch_failures} "
+                    f"consecutive equity-fetch failures (last: {exc}). "
+                    "Halting to fail-closed — operator must clear halt to resume.",
+                    context="forex_ftmo_fetch_fail",
+                )
+                self._set_halted()
+                return False
             return True
 
         if not self._ftmo.check_overall_limit(equity):
@@ -1009,10 +1033,26 @@ class ForexTrendRunner:
                     exc,
                 )
                 return
-            logger.info(
-                "ForexTrendRunner: FTMO baseline reset (direct fallback): "
-                "equity=%.2f", equity,
+            # Direct fallback means the equity bot did not write the canonical
+            # baseline. BTC and forex now use a private equity reading taken
+            # ~1-2 minutes after the equity bot would have written its value;
+            # the three bots' floors can diverge. Alert loudly.
+            logger.error(
+                "ForexTrendRunner: FTMO baseline reset using DIRECT FALLBACK "
+                "(equity=%.2f) — equity bot did not write canonical baseline. "
+                "BTC and forex bots may diverge from equity bot's floor.",
+                equity,
             )
+            try:
+                self._notifier.send_error(
+                    f"Forex FTMO baseline fell back to direct get_account "
+                    f"(equity={equity:.2f}). Equity bot's 17:00 reset was "
+                    "not persisted — bots may now have diverging FTMO "
+                    "floors. Investigate equity bot status.",
+                    context="forex_ftmo_baseline_fallback",
+                )
+            except Exception:
+                logger.exception("notifier failed on baseline fallback")
         else:
             logger.info(
                 "ForexTrendRunner: FTMO baseline reset (synced from equity bot): "

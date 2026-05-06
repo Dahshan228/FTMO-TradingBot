@@ -30,6 +30,16 @@ class RiskManager:
         kill_switch_pct: float,
         daily_loss_limit_pct: float,
     ) -> None:
+        # Catch unit-mistake migrations early. The fractions are compared
+        # against (cumulative_pnl + unrealized_pnl) which is also a fraction,
+        # so a stray 6.0 (i.e. percent-points) makes the kill switch
+        # effectively infinite — silently disabling the FTMO outer ring.
+        if kill_switch_pct >= 1.0 or daily_loss_limit_pct >= 1.0:
+            raise ValueError(
+                f"RiskManager pct values must be fractions in [0, 1); "
+                f"got kill_switch_pct={kill_switch_pct}, "
+                f"daily_loss_limit_pct={daily_loss_limit_pct}"
+            )
         self._cb_count = circuit_breaker_count
         self._cb_window = timedelta(minutes=circuit_breaker_window_min)
         self._kill_switch_pct = kill_switch_pct
@@ -82,12 +92,21 @@ class RiskManager:
 
         return True, ""
 
+    # Reasons that count as a "stop-out" for the rolling-window circuit
+    # breaker. ``stop_loss`` is the engine-driven exit; ``broker_stop_loss``
+    # is the broker-fired SL fill (MT5 fires attached stops autonomously,
+    # the close handler in live_loop maps to this reason). Both must count
+    # — the breaker exists to halt the bot after a streak of stop-outs
+    # regardless of which side detected the level cross.
+    _STOP_OUT_REASONS = frozenset({"stop_loss", "broker_stop_loss"})
+
     def record_exit(self, pnl: float, exit_reason: str, exit_time: datetime) -> None:
         """Update internal state after a trade exit.
 
-        Only "stop_loss" exit_reason counts toward the circuit breaker.
-        Unrealized P&L is cleared — the position that produced it is gone,
-        and the live loop resets it to 0 anyway once engine.position is None.
+        Only stop-out reasons (``stop_loss`` / ``broker_stop_loss``) count
+        toward the circuit breaker. Unrealized P&L is cleared — the position
+        that produced it is gone, and the live loop resets it to 0 anyway
+        once engine.position is None.
 
         The peak realized P&L is updated here (realized-only) so that transient
         intraday unrealized spikes do not falsely ratchet the kill-switch peak.
@@ -97,7 +116,7 @@ class RiskManager:
         self._daily_pnl += pnl
         self._unrealized_pnl = 0.0
 
-        if exit_reason == "stop_loss":
+        if exit_reason in self._STOP_OUT_REASONS:
             self._stop_loss_times.append(exit_time)
 
     def peak_drawdown(self) -> float:

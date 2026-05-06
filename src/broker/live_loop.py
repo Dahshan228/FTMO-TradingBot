@@ -916,21 +916,30 @@ class LiveTradingLoop:
         Subscription wiring: ``LiveTradingLoop.start()`` calls
         ``self._bar_stream.subscribe(self._on_bar)`` when provider=mt5.
         The Alpaca path uses ``subscribe([symbol], self._on_stream_bar)`` instead.
+
+        The body runs under ``_decision_lock`` so MTM/FTMO halt mutations
+        (which can call ``_flatten_on_halt_now`` to clear engine.position)
+        cannot race with the order-stream broker-close handler, control-bus
+        commands, or the FTMO baseline-reset scheduler job — all of which
+        also mutate engine.position / halt flags. The lock is an RLock, so
+        ``_on_stream_bar``'s nested acquisition inside ``_evaluate_signal_and_decide``
+        remains safe.
         """
         if not self._is_cfd_session_open():
             return
-        self._update_mtm_and_stops(bar)
-        if not self._is_cash_session_open():
-            return
-        self._enforce_ftmo_gates()
-        # TODO: _update_mtm_and_stops (above) runs MTM/kill-switch checks, then
-        # _evaluate_signal_and_decide (below) re-runs them internally via
-        # _on_stream_bar. During the NYSE cash session this causes redundant MTM
-        # work. Idempotent in effect (double-fire of already-tripped kill-switch
-        # is harmless), but wasted CPU. Refactoring _evaluate_signal_and_decide
-        # to skip its MTM path when called from _on_bar would be invasive --
-        # deferred until the MT5 path has a full regression suite.
-        self._evaluate_signal_and_decide(bar)
+        with self._decision_lock:
+            self._update_mtm_and_stops(bar)
+            if not self._is_cash_session_open():
+                return
+            self._enforce_ftmo_gates()
+            # TODO: _update_mtm_and_stops (above) runs MTM/kill-switch checks, then
+            # _evaluate_signal_and_decide (below) re-runs them internally via
+            # _on_stream_bar. During the NYSE cash session this causes redundant MTM
+            # work. Idempotent in effect (double-fire of already-tripped kill-switch
+            # is harmless), but wasted CPU. Refactoring _evaluate_signal_and_decide
+            # to skip its MTM path when called from _on_bar would be invasive --
+            # deferred until the MT5 path has a full regression suite.
+            self._evaluate_signal_and_decide(bar)
 
     def _update_mtm_and_stops(self, bar) -> None:
         """Run mark-to-market and stop checks for the current bar.
@@ -974,22 +983,33 @@ class LiveTradingLoop:
 
         Silent no-op when the broker adapter's ``modify_stops`` is the
         default no-op (Alpaca path).
+
+        Snapshots ``broker_ref`` / SL / TP under the decision lock so a
+        concurrent close handler (broker-fired TP/SL → engine.position = None)
+        can't nil out the position between the existence check and the
+        attribute reads — which previously could raise AttributeError on
+        ``pos.broker_ref`` when ``pos`` had been cleared. The broker call
+        itself runs against the snapshot only (no further engine reads),
+        so it's safe outside the lock.
         """
-        pos = self._engine.position
-        if pos is None or pos.broker_ref is None:
-            return
-        if pos.stop_state is None:
-            return
-        new_sl = pos.stop_state.stop_loss_price
-        if new_sl is None or new_sl <= 0:
-            return
-        if not self._should_modify_stop(new_sl):
-            return
+        with self._decision_lock:
+            pos = self._engine.position
+            if pos is None or pos.broker_ref is None:
+                return
+            if pos.stop_state is None:
+                return
+            new_sl = pos.stop_state.stop_loss_price
+            if new_sl is None or new_sl <= 0:
+                return
+            if not self._should_modify_stop(new_sl):
+                return
+            broker_ref = pos.broker_ref
+            tp = pos.stop_state.take_profit_price if pos.stop_state else None
         try:
             self.broker.modify_stops(
-                position_ref=pos.broker_ref,
+                position_ref=broker_ref,
                 sl=new_sl,
-                tp=pos.stop_state.take_profit_price if pos.stop_state else None,
+                tp=tp,
             )
             self._last_pushed_sl = new_sl
         except Exception as e:
@@ -1900,6 +1920,20 @@ class LiveTradingLoop:
         stats = self._metrics.rolling_kelly_stats(n_trades=self._kelly_window_trades)
         self._exits_since_kelly_update = 0
         if stats is None:
+            return
+
+        # Don't recalibrate from a partially-populated window. With the
+        # default kelly_window_trades=60 and kelly_recalibrate_every=20, the
+        # FIRST recalibration fires at exit #20 with only 20 real exits in
+        # the metrics DB — high-variance win_rate/avg_win/avg_loss feeding
+        # full-Kelly sizing at 30% max. Wait until the rolling window is
+        # fully populated before letting Kelly drift from configured stats.
+        if stats["n"] < self._kelly_window_trades:
+            logger.info(
+                f"Kelly recalibration skipped: only {stats['n']} trades in "
+                f"window (need {self._kelly_window_trades}). Will retry next "
+                "recalibration cycle."
+            )
             return
 
         self._engine.update_sizing_stats(
@@ -3189,6 +3223,13 @@ class LiveTradingLoop:
         the pause was an FTMO daily-loss trip and the new baseline brings
         equity comfortably above both FTMO limits. Manual pause / kill
         switch / fetch-circuit / drift-pause are NOT auto-cleared.
+
+        Runs under ``_decision_lock`` so the read-check-write sequence on
+        ``_paused`` / ``_pause_reason`` cannot interleave with the bar
+        handler thread (which also reads/writes those flags). Without the
+        lock, a bar arriving within ~1s of the 17:00 cron job could either
+        leave the bot paused all day or admit an entry the moment after the
+        scheduler clears the pause.
         """
         if self._ftmo_compliance is None or self._ftmo_store is None:
             return
@@ -3197,35 +3238,36 @@ class LiveTradingLoop:
         except Exception as exc:
             logger.error(f"FTMO baseline reset: get_account failed: {exc}")
             return
-        self._ftmo_store.save_prev_day_close(equity)
-        self._ftmo_compliance.update_daily_baseline(equity)
-        logger.info(f"FTMO daily baseline reset: equity={equity:.2f}")
+        with self._decision_lock:
+            self._ftmo_store.save_prev_day_close(equity)
+            self._ftmo_compliance.update_daily_baseline(equity)
+            logger.info(f"FTMO daily baseline reset: equity={equity:.2f}")
 
-        # Auto-clear an FTMO-trip-only pause. The new baseline grants a fresh
-        # 5% daily envelope; if no other halt source is active and both FTMO
-        # gates pass against the new baseline, the bot can resume trading at
-        # the next signal without operator intervention.
-        #
-        # Critical: only auto-clear when the pause's recorded REASON is
-        # "ftmo_daily". Drift / 3-strike-bar-circuit / MTM-daily-loss also
-        # set _paused=True (without _manual_pause) — those must NOT be
-        # silently cleared overnight; operator must investigate first.
-        if (
-            self._paused
-            and self._pause_reason == "ftmo_daily"
-            and not self._killed
-            and not self._manual_pause
-            and not self._fetch_circuit_tripped
-            and self._ftmo_compliance.check_overall_limit(equity)
-            and self._ftmo_compliance.check_daily_limit(equity)
-        ):
-            self._paused = False
-            self._pause_reason = None
-            self._save_halt_flags()
-            logger.info(
-                "FTMO baseline reset: auto-cleared FTMO-daily-trip pause "
-                "(equity above both FTMO floors)"
-            )
+            # Auto-clear an FTMO-trip-only pause. The new baseline grants a fresh
+            # 5% daily envelope; if no other halt source is active and both FTMO
+            # gates pass against the new baseline, the bot can resume trading at
+            # the next signal without operator intervention.
+            #
+            # Critical: only auto-clear when the pause's recorded REASON is
+            # "ftmo_daily". Drift / 3-strike-bar-circuit / MTM-daily-loss also
+            # set _paused=True (without _manual_pause) — those must NOT be
+            # silently cleared overnight; operator must investigate first.
+            if (
+                self._paused
+                and self._pause_reason == "ftmo_daily"
+                and not self._killed
+                and not self._manual_pause
+                and not self._fetch_circuit_tripped
+                and self._ftmo_compliance.check_overall_limit(equity)
+                and self._ftmo_compliance.check_daily_limit(equity)
+            ):
+                self._paused = False
+                self._pause_reason = None
+                self._save_halt_flags()
+                logger.info(
+                    "FTMO baseline reset: auto-cleared FTMO-daily-trip pause "
+                    "(equity above both FTMO floors)"
+                )
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00."""
