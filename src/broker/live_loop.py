@@ -3536,6 +3536,103 @@ class LiveTradingLoop:
             logger.warning(
                 f"Partial fill on {ev.order_id}: {ev.filled_qty}/{ev.qty} @ {ev.filled_avg_price}"
             )
+        elif ev.event_type == "close":
+            self._handle_broker_close(ev)
+
+    def _handle_broker_close(self, ev: OrderEvent) -> None:
+        """Book a broker-initiated close (TP fill, SL fill, manual close).
+
+        MT5 fills broker-attached TP/SL orders autonomously: the position
+        simply vanishes from positions_get without the bot's bar handler ever
+        deciding to close. Without this path the engine keeps a stale
+        position, daily/cumulative P&L diverge from reality, and the auto
+        reconcile job alerts every 30 minutes until manual intervention.
+
+        Idempotent against the bar-driven close path: if the engine has
+        already cleared its position (because its own ``_close_position``
+        ran before the order stream caught up), this is a no-op.
+        """
+        with self._decision_lock:
+            pos = self._engine.position
+            if pos is None:
+                return
+            exit_price = ev.filled_avg_price
+            if exit_price is None or exit_price <= 0:
+                # No usable price — surface as an error so we don't silently
+                # book a fabricated zero-P&L close.
+                self._notifier.send_error(
+                    f"Broker closed position but no fill price reported "
+                    f"(order_id={ev.order_id}). Engine state preserved; "
+                    "reconcile manually.",
+                    context="broker_close",
+                )
+                return
+            reason = self._classify_broker_close(pos, exit_price)
+            try:
+                self._engine._close_position(
+                    self._bar_count, self._now(), float(exit_price), reason,
+                )
+            except Exception:
+                logger.exception("engine._close_position raised on broker_close")
+                self._notifier.send_error(
+                    f"Broker close booking failed for {self._symbol} @ "
+                    f"{exit_price}; engine state may be inconsistent. "
+                    "Reconcile manually.",
+                    context="broker_close",
+                )
+                return
+            self._state.save_position(None)
+            try:
+                self._persist_risk_state()
+            except Exception:
+                logger.exception("persist_risk_state failed after broker_close")
+            # Stops are no longer attached on the broker side after a close.
+            # Pinning _last_pushed_sl to the old level would cause the next
+            # entry's first SL push to be skipped by the delta-bps filter.
+            self._last_pushed_sl = None
+            self._notify_broker_close(reason, pos, float(exit_price))
+
+    def _classify_broker_close(self, pos, exit_price: float) -> str:
+        """Map an exit price to a reason string by comparing to the position's
+        attached TP/SL. Tolerance handles intra-bar slippage between the
+        broker's TP/SL push and the actual fill (10 bps is typical for index
+        CFDs and forex majors).
+        """
+        ss = pos.stop_state
+        if ss is None:
+            return "broker_close"
+        tol_bps = 10.0
+        def _within(target: float, actual: float) -> bool:
+            if target <= 0:
+                return False
+            return abs(actual - target) / target * 10_000.0 <= tol_bps
+        if _within(ss.take_profit_price, exit_price):
+            return "broker_take_profit"
+        if _within(ss.stop_loss_price, exit_price):
+            return "broker_stop_loss"
+        return "broker_close"
+
+    def _notify_broker_close(self, reason: str, pos, exit_price: float) -> None:
+        """Send a trade-record Discord notification for a broker-initiated
+        close, matching the format the engine's own close path uses. Without
+        this, broker-side TP/SL fills land silently while engine closes get
+        properly logged -- exactly the asymmetry that hid today's TP fill."""
+        pnl_pct = (
+            (exit_price - pos.entry_price) / pos.entry_price
+            if pos.side == "long"
+            else (pos.entry_price - exit_price) / pos.entry_price
+        )
+        try:
+            self._notifier.send_trade({
+                "side": pos.side,
+                "entry_price": pos.entry_price,
+                "exit_price": exit_price,
+                "size": pos.qty,
+                "exit_reason": reason,
+                "pnl": pnl_pct,
+            })
+        except Exception:
+            logger.exception("notifier.send_trade failed on broker_close")
 
     def _check_calendar_coverage(self) -> None:
         """Surface NYSE calendar expiry before silent misclassification.

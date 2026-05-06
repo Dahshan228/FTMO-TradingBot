@@ -72,6 +72,7 @@ def test_order_stream_detects_position_close(mock_mt5):
     )
     mock_mt5.positions_get.side_effect = [(pos,), ()]
     mock_mt5.history_orders_get.return_value = ()
+    mock_mt5.history_deals_get.return_value = ()
 
     from src.broker.mt5_stream import MT5OrderStream
     stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
@@ -80,6 +81,123 @@ def test_order_stream_detects_position_close(mock_mt5):
     stream._poll_once()
 
     assert any(e.event_type == "close" for e in events)
+
+
+def test_order_stream_close_uses_history_deal_price(mock_mt5):
+    """When a position disappears, the close event must carry the actual
+    fill price from mt5.history_deals_get(position=<ticket>) -- not the
+    last-polled price_current, which is up to one poll-interval stale.
+
+    Without this, downstream P&L booking picks up a 2-4 second stale price
+    and silently misreports realized P&L on every broker-side TP/SL fill.
+    """
+    DEAL_ENTRY_OUT = 1
+    DEAL_TYPE_SELL = 1  # opposite of opening BUY
+    events = []
+    pos = SimpleNamespace(
+        ticket=999, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5500.0, profit=0.0, magic=12345,
+    )
+    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # The OUT deal that closed the position -- broker actually filled at 5520.0,
+    # which differs from the last-polled price_current of 5500.0.
+    out_deal = SimpleNamespace(
+        ticket=1234567, position_id=999, entry=DEAL_ENTRY_OUT,
+        type=DEAL_TYPE_SELL, price=5520.0, volume=0.10,
+        profit=20.0, time=1714063500,
+    )
+    mock_mt5.history_deals_get.return_value = (out_deal,)
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    close_ev = next(e for e in events if e.event_type == "close")
+    assert close_ev.filled_avg_price == pytest.approx(5520.0)
+    # history_deals_get must be called with position keyword matching the ticket.
+    mock_mt5.history_deals_get.assert_called_with(position=999)
+
+
+def test_order_stream_close_falls_back_when_history_empty(mock_mt5):
+    """If history_deals_get returns nothing (or None), fall back to the
+    last-polled price_current rather than dropping the event."""
+    events = []
+    pos = SimpleNamespace(
+        ticket=777, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5510.0, profit=10.0, magic=12345,
+    )
+    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    mock_mt5.history_deals_get.return_value = ()
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    close_ev = next(e for e in events if e.event_type == "close")
+    assert close_ev.filled_avg_price == pytest.approx(5510.0)
+
+
+def test_order_stream_close_handles_history_none(mock_mt5):
+    """history_deals_get can return None (broker error). Treat as empty."""
+    events = []
+    pos = SimpleNamespace(
+        ticket=778, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=5.0, magic=12345,
+    )
+    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    mock_mt5.history_deals_get.return_value = None
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    close_ev = next(e for e in events if e.event_type == "close")
+    assert close_ev.filled_avg_price == pytest.approx(5505.0)
+
+
+def test_order_stream_close_picks_latest_out_deal_when_multiple(mock_mt5):
+    """Partial closes leave multiple OUT deals. Use the LAST one (most recent)
+    so the price reflects the final close, not an earlier partial fill."""
+    DEAL_ENTRY_IN = 0
+    DEAL_ENTRY_OUT = 1
+    events = []
+    pos = SimpleNamespace(
+        ticket=555, symbol="US500", volume=0.20,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=0.0, magic=12345,
+    )
+    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    in_deal = SimpleNamespace(
+        ticket=1, position_id=555, entry=DEAL_ENTRY_IN,
+        type=0, price=5500.0, volume=0.20, profit=0.0, time=1714060000,
+    )
+    out_partial = SimpleNamespace(
+        ticket=2, position_id=555, entry=DEAL_ENTRY_OUT,
+        type=1, price=5510.0, volume=0.10, profit=10.0, time=1714062000,
+    )
+    out_final = SimpleNamespace(
+        ticket=3, position_id=555, entry=DEAL_ENTRY_OUT,
+        type=1, price=5525.0, volume=0.10, profit=25.0, time=1714063500,
+    )
+    mock_mt5.history_deals_get.return_value = (in_deal, out_partial, out_final)
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()
+    stream._poll_once()
+
+    close_ev = next(e for e in events if e.event_type == "close")
+    assert close_ev.filled_avg_price == pytest.approx(5525.0)
 
 
 def test_order_stream_detects_partial_fill(mock_mt5):

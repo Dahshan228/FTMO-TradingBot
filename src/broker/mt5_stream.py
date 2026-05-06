@@ -18,6 +18,37 @@ from src.broker.order_stream import OrderEvent  # noqa: F401 -- re-exported for 
 logger = logging.getLogger(__name__)
 
 
+# MT5 deal entry types (mt5.DEAL_ENTRY_*). Hard-coded so this module stays
+# importable on machines without MetaTrader5 installed (CI, dev workstations).
+_DEAL_ENTRY_OUT = 1
+
+
+def _close_price_from_history(mt5, ticket: int, fallback: float) -> float:
+    """Look up the actual fill price of the deal that closed ``ticket``.
+
+    MT5 prices each closing fill in ``history_deals_get`` as a deal with
+    ``entry == DEAL_ENTRY_OUT``. We pick the most recent OUT deal so partial
+    closes return the final-leg price, not an earlier partial-fill price.
+
+    Falls back to ``fallback`` (the last polled price_current) if history is
+    unavailable or contains no OUT deals — surfacing *some* close event is
+    better than dropping it, even if the price is up to one poll-interval
+    stale.
+    """
+    try:
+        deals = mt5.history_deals_get(position=ticket)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"history_deals_get(position={ticket}) raised: {exc}")
+        return fallback
+    if not deals:
+        return fallback
+    out_deals = [d for d in deals if getattr(d, "entry", None) == _DEAL_ENTRY_OUT]
+    if not out_deals:
+        return fallback
+    last_out = max(out_deals, key=lambda d: getattr(d, "time", 0))
+    return float(last_out.price)
+
+
 @dataclass
 class StreamBar:
     symbol: str
@@ -259,6 +290,13 @@ class MT5OrderStream:
             if ticket not in current:
                 side = "buy" if info["type"] == 0 else "sell"
                 vol = info["volume"]
+                # Pull the real close price from MT5 history. The poll-based
+                # ``price_current`` we cached can be 2-4 seconds stale -- enough
+                # to misreport realized P&L on every TP/SL fill. The history
+                # deal carries the broker's actual fill price.
+                close_price = _close_price_from_history(
+                    self._mt5, ticket, fallback=info["price_current"],
+                )
                 self._emit(OrderEvent(
                     order_id=str(ticket),
                     event_type="close",
@@ -266,7 +304,7 @@ class MT5OrderStream:
                     side=side,
                     qty=vol,
                     filled_qty=vol,
-                    filled_avg_price=info["price_current"],
+                    filled_avg_price=close_price,
                     status="filled",
                     timestamp=datetime.now(tz=timezone.utc),
                 ))
