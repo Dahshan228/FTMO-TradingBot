@@ -105,6 +105,10 @@ logs/sentinels/
 !logs/.gitkeep
 trading.log
 *_trading.log
+supervisor.log
+*_supervisor.log
+supervisor.log.*
+*_supervisor.log.*
 # Live MT5 smoke test log (operator-driven, transient)
 mt5_smoke.log
 # Training run logs at repo root (e.g., training_gspc.log from

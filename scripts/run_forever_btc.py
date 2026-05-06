@@ -92,9 +92,14 @@ def main() -> int:
     args, unknown = parser.parse_known_args()
     extra = (["--live"] if args.live else []) + unknown
 
+    from logging.handlers import RotatingFileHandler
+    _sup_file_handler = RotatingFileHandler(
+        "btc_supervisor.log", maxBytes=10_000_000, backupCount=10, encoding="utf-8",
+    )
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s btc_supervisor: %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout), _sup_file_handler],
     )
 
     config = load_config()

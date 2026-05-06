@@ -322,7 +322,7 @@ grep -oE '^[A-Z_]+' .env | sort
 **Single terminal, single click.**
 
 **1. Confirm MT5 terminal is running and Algo Trading is enabled:**
-- MT5 GUI open, logged into FTMO Demo (account 1600126449, server OANDA-Demo-1)
+- MT5 GUI open, logged into your FTMO Demo / Challenge / Funded account
 - Toolbar `Algo Trading` button is GREEN (not red)
 - `Tools → Options → Expert Advisors`: "Allow algo trading" checked
 - Right-click each symbol in Market Watch → Show: `US500.sim`, `BTCUSD.sim`, `GBPJPY.sim`, `USDJPY.sim`

@@ -100,8 +100,15 @@ def _send_discord(results, *, status: str) -> None:
     payload = {"content": "\n".join(lines)}
     try:
         import urllib.request
+        # Discord/Cloudflare WAF blocks the default Python-urllib User-Agent
+        # (Cloudflare error 1010); requests-style UA passes. Without this
+        # header, every health-check FAIL alert silently 403s.
         req = urllib.request.Request(
-            url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+            url, data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "SPY-TradingBot/1.0 (FTMO health check)",
+            },
         )
         urllib.request.urlopen(req, timeout=10).read()
     except Exception as exc:
@@ -148,6 +155,9 @@ def main() -> int:
         project_root=project_root,
         initial_balance=float(
             config.get("broker", {}).get("mt5", {}).get("ftmo_initial_balance", 100_000.0)
+        ),
+        combined_cap_pct=float(
+            config.get("risk", {}).get("combined_exposure_cap_pct", 0.60)
         ),
     )
     results = checker.run_all()
