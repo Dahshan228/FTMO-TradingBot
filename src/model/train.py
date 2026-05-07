@@ -358,6 +358,7 @@ def run_walk_forward_exec_engine(
     params: dict | None = None,
     save_dir: str | None = None,
     stride: int = DEFAULT_WALK_FORWARD_STRIDE,
+    regimes: pd.Series | None = None,
 ) -> dict:
     """Walk-forward CV using the real ExecutionEngine (stops, cooldown, sizing).
 
@@ -376,9 +377,18 @@ def run_walk_forward_exec_engine(
         save_dir: Directory to save models + metrics (optional).
         stride: Year step between consecutive test folds (default 1 for
             every-year OOS coverage).
+        regimes: Per-bar regime label series aligned with ohlc_df. When
+            provided, the engine's regime_blocks gate (default ["crisis"])
+            applies during walk-forward — matching live behaviour.  Without
+            this the gate is silently disabled, materially understating the
+            equity bot's expected performance because crisis bars (VIX>=35,
+            e.g. COVID March 2020) get traded in walk-forward but blocked
+            live.
     """
     ohlc_df = ohlc_df.reset_index(drop=True)
     atr = atr.reset_index(drop=True)
+    if regimes is not None:
+        regimes = regimes.reset_index(drop=True)
     folds = walk_forward_splits(features_df, labels, stride=stride)
     ts = pd.to_datetime(features_df["timestamp"])
     valid_labels = labels.notna()
@@ -398,9 +408,15 @@ def run_walk_forward_exec_engine(
         test_mask = (ts.dt.year == fold["test_year"]) & valid_labels
         test_ohlc = ohlc_df.loc[test_mask].reset_index(drop=True)
         test_atr = atr.loc[test_mask].reset_index(drop=True)
+        test_regimes = (
+            regimes.loc[test_mask].reset_index(drop=True)
+            if regimes is not None else None
+        )
         n_rows = min(len(test_ohlc), len(signals))
         test_ohlc = test_ohlc.iloc[:n_rows].reset_index(drop=True)
         test_atr = test_atr.iloc[:n_rows].reset_index(drop=True)
+        if test_regimes is not None:
+            test_regimes = test_regimes.iloc[:n_rows].reset_index(drop=True)
         # Shift to match live T-1 behaviour — see run_walk_forward for rationale.
         signal_series = pd.Series(signals[:n_rows]).shift(1).fillna(0.0)
 
@@ -423,6 +439,7 @@ def run_walk_forward_exec_engine(
             slippage_atr_scale=float(bt_cfg.get("slippage_atr_scale", 1.0)),
             slippage_atr_ref_pct=float(bt_cfg.get("slippage_atr_ref_pct", 0.01)),
             slippage_max_multiplier=float(bt_cfg.get("slippage_max_multiplier", 5.0)),
+            regimes=test_regimes,
         )
 
         metrics = _exec_backtest_to_fold_metrics(result)
@@ -641,6 +658,7 @@ def tune_hyperparameters(
     atr: pd.Series,
     config: dict,
     n_trials: int = 100,
+    regimes: pd.Series | None = None,
 ) -> dict:
     """Find best LightGBM hyperparameters via Optuna.
 
@@ -659,6 +677,10 @@ def tune_hyperparameters(
         atr: ATR values aligned with features_df / ohlc_df.
         config: Full trading config (used by ExecutionEngine during backtest).
         n_trials: Number of Optuna trials.
+        regimes: Per-bar regime label series aligned with ohlc_df. Forwarded
+            to run_walk_forward_exec_engine so Optuna optimizes against the
+            same regime-gated path the promotion gate evaluates and the live
+            bot runs.
 
     Returns:
         Dict of best LightGBM parameters.
@@ -709,6 +731,7 @@ def tune_hyperparameters(
             atr=atr,
             config=trial_config,
             params=params,
+            regimes=regimes,
         )
 
         all_fold_metrics = result["fold_metrics"]

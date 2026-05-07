@@ -15,6 +15,7 @@ import os
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.config import load_config
@@ -183,6 +184,29 @@ def _simple_atr(bars: pd.DataFrame, window: int = 14) -> pd.Series:
     return tr.rolling(window=window, min_periods=window).mean()
 
 
+def _build_regime_series(ohlc_df: pd.DataFrame) -> pd.Series:
+    """Per-bar regime labels (trend_up / trend_down / chop / crisis) for an
+    OHLC slice that already carries a ``vix_close`` column.
+
+    Mirrors what the live engine does on every tick: feed VIX + SPY close +
+    SMA200 ratio into ``classify``. Without this the walk-forward backtest's
+    regime gate is silently disabled and saved fold_metrics diverge from
+    live behaviour.
+    """
+    from src.features.regime import classify
+
+    close = ohlc_df["close"].astype(float).to_numpy()
+    vix_close = ohlc_df["vix_close"].astype(float).to_numpy()
+    sma200 = pd.Series(close).rolling(200, min_periods=200).mean().to_numpy()
+    n = len(close)
+    out = np.empty(n, dtype=object)
+    for i in range(n):
+        v = vix_close[i] if not math.isnan(vix_close[i]) else 0.0
+        s = sma200[i] if not math.isnan(sma200[i]) else 0.0
+        out[i] = classify(vix=float(v), close=float(close[i]), sma200=float(s)).regime
+    return pd.Series(out)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train LightGBM walk-forward pipeline")
     parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning first")
@@ -275,8 +299,17 @@ def main():
     logger.info(f"Label distribution ({label_method}): {label_dist}")
     prices = spy_bars["close"].reset_index(drop=True)
 
-    # OHLC view used by the execution-engine-based promotion backtest
+    # OHLC view used by the execution-engine-based promotion backtest. Merge
+    # in same-day VIX close so the regime classifier has a per-bar VIX feed
+    # — without it the engine's crisis gate is silently disabled during
+    # walk-forward and the saved fold_metrics diverge from live behaviour.
     ohlc_df = spy_bars.reset_index(drop=True)[["timestamp", "open", "high", "low", "close", "volume"]]
+    if "^VIX" in bars:
+        vix_df = bars["^VIX"][["timestamp", "close"]].rename(columns={"close": "vix_close"})
+        ohlc_df = ohlc_df.merge(vix_df, on="timestamp", how="left")
+        ohlc_df["vix_close"] = ohlc_df["vix_close"].ffill()
+    else:
+        ohlc_df["vix_close"] = float("nan")
     atr = _simple_atr(spy_bars, window=14).reset_index(drop=True)
 
     # Align lengths
@@ -299,6 +332,10 @@ def main():
     ohlc_df = ohlc_df.loc[valid].reset_index(drop=True)
     atr = atr.loc[valid].reset_index(drop=True)
 
+    # Per-bar regime labels (VIX + SMA200) — matches live engine behaviour.
+    # Computed here once, sliced per-fold inside run_walk_forward_exec_engine.
+    regime_series = _build_regime_series(ohlc_df)
+
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
 
     # Training/backtest runs on daily bars but settings.yaml carries the live
@@ -318,6 +355,7 @@ def main():
             atr=atr,
             config=backtest_config,
             n_trials=args.n_trials,
+            regimes=regime_series,
         )
         # Optuna search includes LGB params, signal_threshold, and execution
         # rule params (trailing/partial/time-stop, ATR mults). Split each group
@@ -386,6 +424,7 @@ def main():
         params=params,
         save_dir=save_dir,
         stride=wf_stride,
+        regimes=regime_series,
     )
 
     # 5. SHAP audit

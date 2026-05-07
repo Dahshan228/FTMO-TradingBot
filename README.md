@@ -9,7 +9,7 @@ Three strategies run side-by-side:
 2. **BTC Trend** — rule-based fast golden cross with ATR stops, trades **BTCUSD** on FTMO
 3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY** on FTMO (GBPUSD removed 2026-05-05 after 16-year walk-forward showed essentially flat contribution)
 
-Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03): **+12.1% gross CAGR / +7.3% live**, worst year -5.8%, best year +41.2% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
+Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03, regime-gated equity refresh 2026-05-07): **+13.0% gross CAGR / +7.8% live**, worst year -7.0%, best year +41.2% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
 
 ---
 
@@ -92,15 +92,17 @@ Trained on 20 years of S&P 500 cash-index data, walk-forward validated 13 folds.
 | Metric | Value |
 |---|---|
 | Profitable folds | 11/13 |
-| Median Sharpe | 1.27 |
-| Worst single-fold DD | 4.28% (2020 COVID) |
-| EV per trade (gross) | 33.5 bps |
-| Win rate / payoff | 62.7% / 1.06 |
+| Median Sharpe | 0.66 |
+| Worst single-fold DD | 3.83% (2025) |
+| EV per trade (gross) | 40 bps |
+| Win rate / payoff | 63.3% / 1.02 |
 | Profit factor | 1.81 |
 | SHAP-stable features | 16/22 (73%) |
-| Total trades (13 yrs) | 343 |
+| Total trades (13 yrs) | 381 |
 
 Tuned execution: SL 2.63×ATR, TP 2.30×ATR, trail 3.0%, partial 23.4% at 8.2%, time-stop 208 daily-bar-equivalents (~8 trading days). Signal threshold: 0.079.
+
+**Walk-forward fold metrics refreshed 2026-05-07** to include the engine's `crisis` regime gate, which the live engine has always applied but earlier walk-forward runs missed. Refresh flipped the 2020 fold from -3.48% to +5.13% (50 crisis-blocked bars during the COVID March crash) and 2022 from -3.36% to -0.72%, with combined live income up ~$450/yr. The `production.lgb` boosters are unchanged — only the metrics computed against them changed. Production training pipeline (`src/model/run_training.py`) now passes the regime series by default so future retrains stay calibrated to live behaviour.
 
 Model artifacts: `models_gspc_full_kelly/production.lgb` + sidecar JSONs (sizing stats, signal threshold, execution params, baseline).
 
@@ -137,27 +139,27 @@ Re-run end-to-end via `python -m scripts.forex_redeploy_backtest` after the **FX
 
 | Year | Combined gross | Max DD |
 |---|---|---|
-| 2015 | **+5.27%** | -4.09% |
-| 2016 | **+17.81%** | -5.35% |
-| 2017 | **+41.17%** ← BTC bull | -6.88% |
-| 2018 | **-5.76%** ← BTC chop year, worst on record | -6.47% |
-| 2019 | **+19.44%** | -4.17% |
-| 2020 | **+29.14%** ← BTC offsets equity bear | -3.82% |
-| 2021 | **+3.57%** | -4.69% |
-| 2022 | **-1.85%** ← forex hedge saves the year | -4.42% |
-| 2023 | **+19.80%** | -2.54% |
-| 2024 | **+9.45%** | -2.45% |
-| 2025 | **+5.32%** | -2.16% |
+| 2015 | **+5.37%** | -4.08% |
+| 2016 | **+17.91%** | -5.33% |
+| 2017 | **+41.19%** ← BTC bull | -6.88% |
+| 2018 | **-7.04%** ← BTC chop year + larger Kelly post-refresh | -7.69% |
+| 2019 | **+19.62%** | -4.15% |
+| 2020 | **+40.65%** ← BTC bull + equity gate flips fold to positive | -3.39% |
+| 2021 | **+3.69%** | -4.67% |
+| 2022 | **+0.83%** ← regime-gated equity now positive in bear year | -2.99% |
+| 2023 | **+19.94%** | -2.53% |
+| 2024 | **+9.63%** | -2.42% |
+| 2025 | **+3.04%** | -2.50% |
 
-**Aggregate (2015-2025):** **+12.09% gross CAGR, +7.28% live** (60% live multiplier captures slippage + spread + swap drag). **9/11 profitable years**, two slightly down (2018 -5.76%, 2022 -1.85%) — both well under FTMO 10%. Worst single day -2.81% (FTMO 5% daily floor untouched). Max DD 12.35% peak-to-trough on a built-up account — first-year max DD from a fresh start is -6.47% (2018 chop scenario), leaving 1.5pp under FTMO 8% stagnation alarm.
+**Aggregate (2015-2025):** **+12.97% gross CAGR, +7.81% live** (60% live multiplier captures slippage + spread + swap drag). **11/12 profitable years**, only 2018 down (-7.04%) — well under FTMO 10%. Worst single day -2.81% (FTMO 5% daily floor untouched). Max DD 13.50% peak-to-trough on a built-up account — first-year max DD from a fresh start is -7.69% (2018 chop scenario), leaving ~0.3pp under FTMO 8% stagnation alarm. The smaller stagnation buffer is the visible cost of the slightly higher Kelly produced by the regime-gated sizing stats.
 
 | Metric | Gross (theoretical) | Live (60% mult) |
 |---|---|---|
-| CAGR | +12.09% | +7.28% |
-| Average annual income (80% split, $100K) | $9,672 | $5,803 |
-| **Median year income (80% split, $100K)** | $7,381 | **$3,543** |
-| Sharpe (annualized) | — | **1.29** |
-| Max drawdown | — | 12.35% |
+| CAGR | +12.97% | +7.81% |
+| Average annual income (80% split, $100K) | $10,415 | $6,249 |
+| **Median year income (80% split, $100K)** | $6,000 | **$3,600** |
+| Sharpe (annualized) | — | **1.38** |
+| Max drawdown | — | 13.50% |
 
 **Why FX_DBL_BTC15 over the prior PROD (BTC 12% + fx 5%):**
 
@@ -879,18 +881,18 @@ Either (a) the equity bot hasn't run a full 17:00 ET cycle yet, or (b) MT5 wasn'
 
 This is **not a get-rich-quick bot.** What it is:
 
-- **Real backtest alpha**: 12.1% gross CAGR / 7.3% live across 11 years (FX_DBL_BTC15 config, 2026-05-03). Worst year -5.8% (2018 BTC chop).
-- **Asymmetric upside**: BTC bull years (2017, 2020) deliver +29% to +41% portfolio returns. These trigger FTMO scaling cascades.
+- **Real backtest alpha**: 13.0% gross CAGR / 7.8% live across 11 years (FX_DBL_BTC15 + regime-gated equity refresh 2026-05-07). Worst year -7.0% (2018 BTC chop).
+- **Asymmetric upside**: BTC bull years (2017, 2020) deliver +41% portfolio returns each. These trigger FTMO scaling cascades.
 - **Modest baseline**: in flat-equity / flat-crypto years, expect 5-9% annual. The bull years carry the average.
-- **Hedge value**: forex sized 10% per pair earns ~+0.005-0.008%/day positive carry on JPY pairs; in 2022-style correlated equity-crypto drawdowns, forex's positive carry + trend signal is the only positive contributor.
+- **Hedge value**: forex sized 10% per pair earns ~+0.005-0.008%/day positive carry on JPY pairs; in 2022-style correlated equity-crypto drawdowns, forex's positive carry + the regime-gated equity bot together flipped 2022 from -1.85% to **+0.83%** in the latest refresh.
 
-On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config):
-- Average year (live): **$5,803/year** ($9,672 gross)
-- Median year (live): **$3,543/year**
-- Bull year (2017-style, +41% gross): **~$33K/year** in one year
-- After multiple FTMO scalings to $1M funded: **~$58K/year** at average pace, **~$330K** in a 2017-style year
+On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config + regime-gated equity):
+- Average year (live): **$6,249/year** ($10,415 gross)
+- Median year (live): **$3,600/year**
+- Bull year (2017/2020-style, +41% gross): **~$33K/year** in one year
+- After multiple FTMO scalings to $1M funded: **~$62K/year** at average pace, **~$330K** in a 2017-style year
 
-**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) on a $100K account by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag.
+**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag. The 2026-05-07 regime-gate refresh added a further ~$450/yr (+8%) by ensuring saved fold metrics reflect the live engine's crisis-block behaviour.
 
 ---
 
