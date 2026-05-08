@@ -104,7 +104,9 @@ logs/jobs/
 logs/sentinels/
 !logs/.gitkeep
 trading.log
+trading.log.*
 *_trading.log
+*_trading.log.*
 supervisor.log
 *_supervisor.log
 supervisor.log.*
