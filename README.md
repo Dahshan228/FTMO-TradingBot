@@ -306,7 +306,7 @@ The MT5Adapter's `_resolve_symbol` will refuse to launch with `.sim` symbols aga
 | Forex (3 pairs) | 6 closed, 1 open | -$1.42 | -$0.49 | **-$1.91** | Negligible at current size |
 | **Total** | | **-$5.17** | **-$84.60** | **-$89.77** | |
 
-The BTC swap is the dominant fee. At ~$8.67/day on 0.15 lots, a continuously-held position costs ~$3,150/yr (3.2% of account). This is already priced into the FX_DBL_BTC15 backtest via FTMO's published swap rates (see `scripts/forex_deep.py`).
+The BTC swap is the dominant fee. **Live data (2026-05-08, 12-day analysis via `scripts/live_divergence_analysis.py`) shows actual rate is ~-0.072%/day** — about 20% worse than the -0.060%/day modeled in backtests. On 0.15 lots that's ~$10.40/day, ~$3,800/yr if continuously held. The original FX_DBL_BTC15 backtest used the modeled rate; revised projections in the income tables below have been adjusted down accordingly. The rate divergence does NOT trigger weekend-flat reconsideration (which requires +50% deterioration; we're at +20%).
 
 **What matches between demo and funded:**
 - Spreads, commissions, swap rates (real provider feed)
@@ -887,11 +887,12 @@ This is **not a get-rich-quick bot.** What it is:
 - **Modest baseline**: in flat-equity / flat-crypto years, expect 5-9% annual. The bull years carry the average.
 - **Hedge value**: forex sized 10% per pair earns ~+0.005-0.008%/day positive carry on JPY pairs; in 2022-style correlated equity-crypto drawdowns, forex's positive carry + the regime-gated equity bot together flipped 2022 from -1.85% to **+0.83%** in the latest refresh.
 
-On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config + regime-gated equity):
-- Average year (live): **$6,249/year** ($10,415 gross)
-- Median year (live): **$3,600/year**
-- Bull year (2017/2020-style, +41% gross): **~$33K/year** in one year
-- After multiple FTMO scalings to $1M funded: **~$62K/year** at average pace, **~$330K** in a 2017-style year
+On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config + regime-gated equity, after the 2026-05-08 BTC-swap correction):
+- Average year (live, swap-adjusted): **~$5,600/year** ($10,415 gross, then 60% live multiplier × 80% trader split, minus ~$650 extra BTC swap drag)
+- Median year (live, swap-adjusted): **~$3,000/year**
+- Bull year (2017/2020-style, +41% gross): **~$33K/year** in one year (BTC swap drag is small relative to bull-year capture)
+- After multiple FTMO scalings to $400K via FTMO + The5ers to $1M+ multi-firm: **~$50-70K/year** at average pace
+- Note: pre-swap-correction projection was ~$6,249/yr; the discovered BTC swap rate (-0.072%/day vs -0.060% modeled) accounts for the ~$650/yr downward revision
 
 **The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag. The 2026-05-07 regime-gate refresh added a further ~$450/yr (+8%) by ensuring saved fold metrics reflect the live engine's crisis-block behaviour.
 

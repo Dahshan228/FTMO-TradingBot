@@ -1,0 +1,110 @@
+2026-05-08 16:22:17,970 INFO Loading data + computing features...
+2026-05-08 16:22:18,283 INFO Dataset: 3846 rows, 22 features
+2026-05-08 16:22:18,291 INFO Ensemble seeds: [42, 100, 200, 300, 400]
+2026-05-08 16:22:18,291 INFO ========================================================================
+2026-05-08 16:22:18,291 INFO PHASE 1/2: 13-fold walk-forward (ensemble)
+2026-05-08 16:22:18,291 INFO ========================================================================
+2026-05-08 16:22:18,479 INFO   Fold 1 (2013): 38 trades, Sharpe=-0.49, net_return=-0.0201, DD=2.34%
+2026-05-08 16:22:18,754 INFO   Fold 2 (2014): 46 trades, Sharpe=-0.01, net_return=-0.0004, DD=2.25%
+2026-05-08 16:22:19,117 INFO   Fold 3 (2015): 50 trades, Sharpe=-0.40, net_return=-0.0228, DD=3.65%
+2026-05-08 16:22:19,554 INFO   Fold 4 (2016): 46 trades, Sharpe=+0.28, net_return=+0.0136, DD=2.30%
+2026-05-08 16:22:20,064 INFO   Fold 5 (2017): 44 trades, Sharpe=-0.81, net_return=-0.0209, DD=2.22%
+2026-05-08 16:22:20,637 INFO   Fold 6 (2018): 48 trades, Sharpe=+0.46, net_return=+0.0290, DD=2.41%
+2026-05-08 16:22:21,274 INFO   Fold 7 (2019): 47 trades, Sharpe=+1.08, net_return=+0.0534, DD=1.51%
+2026-05-08 16:22:21,989 INFO   Fold 8 (2020): 30 trades, Sharpe=+0.01, net_return=+0.0002, DD=3.45%
+2026-05-08 16:22:22,950 INFO   Fold 9 (2021): 50 trades, Sharpe=-0.00, net_return=-0.0005, DD=2.35%
+2026-05-08 16:22:23,854 INFO   Fold 10 (2022): 15 trades, Sharpe=-0.56, net_return=-0.0340, DD=4.06%
+2026-05-08 16:22:25,022 INFO   Fold 11 (2023): 50 trades, Sharpe=+0.14, net_return=+0.0068, DD=3.11%
+2026-05-08 16:22:26,072 INFO   Fold 12 (2024): 55 trades, Sharpe=-0.55, net_return=-0.0254, DD=3.29%
+2026-05-08 16:22:27,434 INFO   Fold 13 (2025): 46 trades, Sharpe=+0.47, net_return=+0.0272, DD=2.15%
+2026-05-08 16:22:27,440 INFO   Walk-forward complete in 0.2 min
+2026-05-08 16:22:27,440 INFO ========================================================================
+2026-05-08 16:22:27,440 INFO PHASE 2/2: CPCV (N=10, k=2)
+2026-05-08 16:22:27,440 INFO ========================================================================
+2026-05-08 16:22:27,440 INFO   45 CPCV paths, embargo=14 days, label_horizon=4, pool_size=3646 bars
+2026-05-08 16:22:28,568 INFO   Path 1/45 test=(0, 1): Sharpe=+1.27 ret=+0.0992 DD=1.59% trades=145
+2026-05-08 16:22:29,601 INFO   Path 2/45 test=(0, 2): Sharpe=+1.20 ret=+0.1094 DD=2.29% trades=124
+2026-05-08 16:22:30,659 INFO   Path 3/45 test=(0, 3): Sharpe=+1.63 ret=+0.1273 DD=1.73% trades=116
+2026-05-08 16:22:31,793 INFO   Path 4/45 test=(0, 4): Sharpe=+0.82 ret=+0.0691 DD=5.51% trades=134
+2026-05-08 16:22:32,839 INFO   Path 5/45 test=(0, 5): Sharpe=+1.31 ret=+0.1199 DD=3.36% trades=132
+2026-05-08 16:22:33,920 INFO   Path 6/45 test=(0, 6): Sharpe=+1.20 ret=+0.1030 DD=2.98% trades=129
+2026-05-08 16:22:35,002 INFO   Path 7/45 test=(0, 7): Sharpe=+1.24 ret=+0.1481 DD=5.70% trades=114
+2026-05-08 16:22:36,063 INFO   Path 8/45 test=(0, 8): Sharpe=+1.42 ret=+0.1175 DD=2.20% trades=137
+2026-05-08 16:22:37,137 INFO   Path 9/45 test=(0, 9): Sharpe=+1.20 ret=+0.1044 DD=1.96% trades=144
+2026-05-08 16:22:38,155 INFO   Path 10/45 test=(1, 2): Sharpe=-0.06 ret=-0.0057 DD=3.49% trades=141
+2026-05-08 16:22:39,299 INFO   Path 11/45 test=(1, 3): Sharpe=+0.48 ret=+0.0278 DD=2.93% trades=127
+2026-05-08 16:22:40,495 INFO   Path 12/45 test=(1, 4): Sharpe=+0.42 ret=+0.0304 DD=4.36% trades=139
+2026-05-08 16:22:41,677 INFO   Path 13/45 test=(1, 5): Sharpe=+0.63 ret=+0.0466 DD=3.03% trades=134
+2026-05-08 16:22:42,662 INFO   Path 14/45 test=(1, 6): Sharpe=-0.12 ret=-0.0096 DD=3.39% trades=136
+2026-05-08 16:22:43,664 INFO   Path 15/45 test=(1, 7): Sharpe=+0.49 ret=+0.0491 DD=3.77% trades=124
+2026-05-08 16:22:44,699 INFO   Path 16/45 test=(1, 8): Sharpe=+0.88 ret=+0.0592 DD=2.58% trades=150
+2026-05-08 16:22:45,866 INFO   Path 17/45 test=(1, 9): Sharpe=+0.16 ret=+0.0113 DD=2.29% trades=150
+2026-05-08 16:22:47,027 INFO   Path 18/45 test=(2, 3): Sharpe=+0.18 ret=+0.0097 DD=4.40% trades=98
+2026-05-08 16:22:48,258 INFO   Path 19/45 test=(2, 4): Sharpe=+0.37 ret=+0.0319 DD=3.51% trades=144
+2026-05-08 16:22:49,311 INFO   Path 20/45 test=(2, 5): Sharpe=+0.65 ret=+0.0568 DD=3.87% trades=135
+2026-05-08 16:22:50,337 INFO   Path 21/45 test=(2, 6): Sharpe=+0.09 ret=+0.0063 DD=4.45% trades=136
+2026-05-08 16:22:51,439 INFO   Path 22/45 test=(2, 7): Sharpe=+0.05 ret=+0.0034 DD=5.19% trades=119
+2026-05-08 16:22:52,545 INFO   Path 23/45 test=(2, 8): Sharpe=+0.14 ret=+0.0106 DD=3.97% trades=135
+2026-05-08 16:22:53,654 INFO   Path 24/45 test=(2, 9): Sharpe=-0.21 ret=-0.0202 DD=3.91% trades=131
+2026-05-08 16:22:54,665 INFO   Path 25/45 test=(3, 4): Sharpe=-0.13 ret=-0.0087 DD=4.98% trades=132
+2026-05-08 16:22:55,849 INFO   Path 26/45 test=(3, 5): Sharpe=+0.64 ret=+0.0463 DD=3.75% trades=110
+2026-05-08 16:22:56,918 INFO   Path 27/45 test=(3, 6): Sharpe=+0.50 ret=+0.0345 DD=4.76% trades=117
+2026-05-08 16:22:58,108 INFO   Path 28/45 test=(3, 7): Sharpe=+0.90 ret=+0.0909 DD=3.72% trades=111
+2026-05-08 16:22:59,228 INFO   Path 29/45 test=(3, 8): Sharpe=+1.02 ret=+0.0656 DD=2.70% trades=122
+2026-05-08 16:23:00,353 INFO   Path 30/45 test=(3, 9): Sharpe=+1.15 ret=+0.0859 DD=2.31% trades=132
+2026-05-08 16:23:01,556 INFO   Path 31/45 test=(4, 5): Sharpe=+0.39 ret=+0.0323 DD=4.27% trades=128
+2026-05-08 16:23:02,614 INFO   Path 32/45 test=(4, 6): Sharpe=-0.77 ret=-0.0522 DD=5.76% trades=103
+2026-05-08 16:23:03,753 INFO   Path 33/45 test=(4, 7): Sharpe=-0.54 ret=-0.0458 DD=6.17% trades=95
+2026-05-08 16:23:04,858 INFO   Path 34/45 test=(4, 8): Sharpe=+1.03 ret=+0.0815 DD=3.60% trades=145
+2026-05-08 16:23:05,985 INFO   Path 35/45 test=(4, 9): Sharpe=+0.59 ret=+0.0466 DD=6.14% trades=133
+2026-05-08 16:23:07,054 INFO   Path 36/45 test=(5, 6): Sharpe=+0.56 ret=+0.0459 DD=3.03% trades=135
+2026-05-08 16:23:08,101 INFO   Path 37/45 test=(5, 7): Sharpe=+0.14 ret=+0.0143 DD=5.57% trades=106
+2026-05-08 16:23:09,111 INFO   Path 38/45 test=(5, 8): Sharpe=+0.53 ret=+0.0412 DD=3.72% trades=129
+2026-05-08 16:23:10,284 INFO   Path 39/45 test=(5, 9): Sharpe=+1.16 ret=+0.1041 DD=3.36% trades=139
+2026-05-08 16:23:11,288 INFO   Path 40/45 test=(6, 7): Sharpe=+0.14 ret=+0.0103 DD=5.98% trades=80
+2026-05-08 16:23:12,315 INFO   Path 41/45 test=(6, 8): Sharpe=+0.09 ret=+0.0059 DD=4.67% trades=136
+2026-05-08 16:23:13,414 INFO   Path 42/45 test=(6, 9): Sharpe=+0.14 ret=+0.0108 DD=5.29% trades=133
+2026-05-08 16:23:14,436 INFO   Path 43/45 test=(7, 8): Sharpe=-0.04 ret=-0.0047 DD=6.40% trades=85
+2026-05-08 16:23:15,503 INFO   Path 44/45 test=(7, 9): Sharpe=+0.85 ret=+0.0970 DD=3.52% trades=122
+2026-05-08 16:23:16,607 INFO   Path 45/45 test=(8, 9): Sharpe=+0.53 ret=+0.0393 DD=3.05% trades=143
+2026-05-08 16:23:16,607 INFO   CPCV complete in 0.8 min
+
+==============================================================================
+ENSEMBLE-OF-SEEDS TEST  (production hyperparams, 5 seeds)
+==============================================================================
+  Compute (wall): WF 0.2 min + CPCV 0.8 min = 1.0 min total
+
+  HEADLINE 13-FOLD WALK-FORWARD
+  --------------------------------------------------------------------------
+  metric                              single-model      ensemble (5)       delta
+  median Sharpe                             +0.659            -0.004      -0.663
+  mean Sharpe                               +0.562            -0.029      -0.590
+  profitable folds                              11                 6          -5
+  worst drawdown                             3.83%             4.06%     +0.23pp
+  total trades                                 381               565        +184
+  aggregate return                         +38.64%            +0.21%    -38.43pp
+  CAGR                                      +2.55%            +0.02%     -2.53pp
+  live $/yr (FTMO 80%)                      $2,036               $13     $-2,023
+
+  CPCV (45 paths)
+  --------------------------------------------------------------------------
+  Sharpe median                             +0.533            +0.526      -0.007
+  Sharpe mean                               +0.506            +0.541      +0.035
+  Sharpe std                                 0.505             0.549      +0.044
+  Sharpe pct_5                               -0.19             -0.19      -0.005
+  Sharpe pct_25                              +0.17             +0.14      -0.028
+  Sharpe pct_75                              +0.98             +1.02      +0.038
+  Sharpe pct_95                              +1.13             +1.30      +0.174
+  frac Sharpe < 0                            17.8%             15.6%      -2.2pp
+  frac Sharpe > 0.5                          53.3%             53.3%      +0.0pp
+  PBO (rank-corr)                            0.588             0.587      -0.001
+  PBO (classic)                              0.545             0.545      +0.000
+  DSR                                        0.053             0.051      -0.002
+
+------------------------------------------------------------------------------
+  VERDICT: FAIL
+    - PBO 0.587 >= 0.5
+    - DSR 0.051 <= 0.15
+    - headline median Sharpe -0.004 < 0.8 * single-model 0.659 = 0.527
+==============================================================================
+  Report: models_gspc_ensemble\ensemble_seeds_report.json
