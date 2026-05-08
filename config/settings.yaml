@@ -76,7 +76,11 @@ broker:
       # concentrated in the JPY pairs. Cutting GBPUSD costs ~$40/yr live but
       # reduces concentration risk and frees 10% of the exposure budget as
       # cap headroom. See scripts/forex_deep.py for the analysis.
-      # Combined exposure: 30% + 15% + 20% = 65% (was 75%); cap stays at 75%.
+      # Combined exposure: 30% + 15% + 30% = 75% (after CHFJPY add 2026-05-08); cap stays at 75%.
+      # CHFJPY added 2026-05-08 per scripts/test_jpy_expansion.py:
+      # safe-haven cross with near-zero correlation to GBPJPY/USDJPY (-0.03/+0.01),
+      # 0.58 standalone Sharpe (above USDJPY's 0.49), and +$554 hedge in 2022.
+      # 10/30 MA / 3x ATR was the best swept config.
       - symbol: GBPJPY.sim
         fast_ma_window: 5
         slow_ma_window: 20
@@ -86,6 +90,11 @@ broker:
         fast_ma_window: 5
         slow_ma_window: 20
         atr_stop_mult: 2.0
+        position_size_pct: 0.10
+      - symbol: CHFJPY.sim
+        fast_ma_window: 10
+        slow_ma_window: 30
+        atr_stop_mult: 3.0
         position_size_pct: 0.10
     timeframe: D1
     signal_check_hour_utc: 0       # daily fresh signal at 00:20 UTC (5 min offset from BTC at 00:15)
