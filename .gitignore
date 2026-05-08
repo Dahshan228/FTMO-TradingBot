@@ -170,3 +170,4 @@ README.pdf
 trading.log.2
 /data
 docs/research_ideas.md
+scripts/live_divergence_analysis.py
