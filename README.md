@@ -6,10 +6,12 @@ Originally built as a single-symbol SPY swing bot via Alpaca paper; extended int
 
 Three strategies run side-by-side:
 1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades **US500 CFD** on FTMO
-2. **BTC Trend** — rule-based fast golden cross with ATR stops, trades **BTCUSD** on FTMO
+2. **BTC Trend** — rule-based fast golden cross (5/75) with ATR stops, trades **BTCUSD** on FTMO
 3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY / CHFJPY** on FTMO (GBPUSD removed 2026-05-05; CHFJPY added 2026-05-08 as a near-zero-correlation safe-haven cross — Sharpe 0.58, +$554 in 2022 hedge)
 
-Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03, regime-gated equity refresh 2026-05-07): **+13.0% gross CAGR / +7.8% live**, worst year -7.0%, best year +41.2% (2017 BTC bull). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
+**Scale-on-Profit add-on (B6)** — added 2026-05-08, opt-in per environment via `scale_on_profit.enabled: true`. Once a position clears +1 ATR profit, the bot adds a 50%-of-original-size leg with its stop placed at the original entry price (break-even on the add). Walk-forward backtest 4/4 sub-windows positive on every BTC/forex pair; max DD also improves. Distinct from the failed pyramiding test #13 (which stacked ATR stops); the break-even-stop semantic caps add-on worst-case at zero gross PnL. Combined-exposure gate prevents the multi-bot stack from breaching the 75% cap when add-ons fire.
+
+Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03, regime-gated equity refresh 2026-05-07, B6 disabled): **+13.0% gross CAGR / +7.8% live**, worst year -7.0%, best year +41.2% (2017 BTC bull). With B6 enabled, realistic live lift is **+$3-7K/yr at $200K capital** (cap-gate-throttled; backtest's loose-cap ceiling is +$15.6K/yr at $200K). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
 
 ---
 
@@ -43,7 +45,7 @@ streamlit run src/broker/dashboard.py # Terminal 4: dashboard
 ## Architecture
 
 ```
-                        FTMO MT5 Account ($100K Demo)
+                        FTMO MT5 Account (Demo or $200K Challenge)
                              ↑           ↑           ↑
                              |           |           |
               ┌──────────────┘     ┌─────┘           └──────────┐
@@ -112,16 +114,17 @@ Model artifacts: `models_gspc_full_kelly/production.lgb` + sidecar JSONs (sizing
 
 | Rule | Setting |
 |---|---|
-| Entry | Long when **30d MA > 150d MA** on BTC daily bars |
-| Exit | Death cross (30d < 150d) OR ATR stop hit |
+| Entry | Long when **5d MA > 75d MA** on BTC daily bars |
+| Exit | Death cross (5d < 75d) OR ATR stop hit |
 | Direction | Long-only (BTC short squeezes are vicious) |
 | Position size | **15% of equity per trade** (FX_DBL_BTC15 redeploy 2026-05-03; was 12%) |
 | Stop loss | **2× 14-day ATR**, attached at order entry (matches the fast 5/75 cadence) |
 | Bar source | MT5 D1 with yfinance fallback if <200 bars |
 | Signal cadence | Daily at 00:15 UTC + hourly check |
 | Stop monitoring | Every 5 minutes |
+| Scale-on-Profit (B6, opt-in) | When unrealized profit ≥ 1.0 × ATR_at_entry: add 7.5%-of-equity leg with SL at original entry (break-even). One add per main position. |
 
-**Optimized 2026-04-26** via 4-D parameter sweep + 4-window walk-forward verification. Selected over the original 50/200 + 10% + 3x because it produced +42% more annual income with 3% DD margin to FTMO 10% (worst walk-forward DD 7.1% vs old 5.7%). All four 3-year walk-forward windows positive (no regression).
+**Optimized 2026-04-26** via 4-D parameter sweep + 4-window walk-forward verification. Selected over the original 50/200/3x/10% because the 5/75/2x/15% config produced +42% more annual income with 3% DD margin to FTMO 10% (worst walk-forward DD 7.1% vs old 5.7%). All four 3-year walk-forward windows positive (no regression). Parameter-sensitivity sweep 2026-05-08 confirmed the config sits on a smooth ridge (no nearby alternative beats it by >$200/yr); not a lucky peak.
 
 Walk-forward validation (rolling 3-year non-overlapping windows, 10% sizing):
 - 2015-2017: +18.8% CAGR, 4.0% max DD
@@ -130,6 +133,46 @@ Walk-forward validation (rolling 3-year non-overlapping windows, 10% sizing):
 - 2024-2025: +0.4% CAGR, 4.3% max DD
 
 Worst single year ever: -1.8% (2022 bear, death cross protected). Best single year: +27.3% (2017 bull). Strategy never blew up across any 3-year window.
+
+---
+
+## Scale-on-Profit add-on (B6)
+
+Added 2026-05-08 after Wave 2A research. Default `enabled: false` in `settings.yaml` so legacy deployments are unaffected; opt in per environment via `broker.btc.scale_on_profit.enabled: true` and `broker.forex.scale_on_profit.enabled: true`.
+
+### Mechanic
+
+For each open position (BTC main, or any forex pair main):
+1. Every monitor tick, compute unrealized profit in ATR units against the ATR captured at entry
+2. If profit ≥ `threshold_atr × ATR_at_entry` (default 1.0): trigger candidate
+3. Run combined-exposure check including the proposed add-on size — skip if would breach 75%
+4. If allowed: submit market buy for `addon_fraction × position_size_pct` of equity (default 0.5 → 7.5% for BTC, 5% per forex pair) with **SL placed at the original entry price** (break-even on the add)
+5. Track add-on as a separate broker ticket nested in the position dict; persist across restart
+6. On main-position close (death cross / ATR / FTMO halt / control bus), the runner cascades to close the add-on ticket too. If the broker's break-even SL on the add-on already fired, the orphan-close attempt logs a warning and continues.
+
+### Why this is structurally different from the failed pyramiding test (#13)
+
+The 2026-04 pyramiding test stacked ATR-based stops on each add, accumulating drawdown risk across the stack. B6's break-even stop on the add caps the add-on's worst-case at zero gross PnL — if price retraces all the way to entry, the broker fires the add's BE SL while the original position keeps its own ATR stop and continues to manage drawdown. That contract is what made walk-forward 4/4 sub-windows positive on every BTC and forex pair (Wave 2A subagent backtests, scripts at `scripts/test_btc_b6.py`, `scripts/test_forex_b6.py`).
+
+### Realistic income lift (cap-gate-throttled)
+
+| Bot | Backtest live $/yr at $100K | Realistic w/ 75% cap | At $200K realistic |
+|---|---:|---:|---:|
+| BTC (1.0 ATR + 50%) | $5,942 | $3,000-4,800 | $6,000-9,500 |
+| Forex (3 pairs combined) | $1,605 | $800-1,300 | $1,600-2,600 |
+| **Total** | $7,547 | **$3,800-6,100** | **$7,600-12,100** |
+
+Backtest's loose-cap check assumed every triggered add-on fires; production gate (sentinel `this_provider="mt5_btc_addon"` / `"mt5_forex_addon"` so the gate counts each bot's existing main position) throttles add-ons to 50-80% of trigger events during multi-bot busy periods. **Equity bot B6 was deliberately skipped** — its $280/yr backtest lift didn't justify ExecutionEngine surgery on the project's most-tested code path, and the CPCV result already flagged the equity bot's edge as fragile (PBO 0.588).
+
+### Validation path before live capital
+
+1. Apply for fresh FTMO Free Trial demo
+2. Set both `scale_on_profit.enabled: true` flags in `settings.yaml`
+3. Run for at least a few days; longer is better for observing addon trigger
+4. Watch Discord for unexpected FTMO triggers, addon close failures, or position-count mismatches
+5. If clean: buy paid Challenge with B6 active; if any kill-criteria fires, set both flags back to `false` and restart bots (running addons close via the main-close cascade)
+
+Walk-forward / parameter sensitivity / verification all in `scripts/test_btc_b6.py`, `scripts/test_forex_b6.py`, `scripts/test_combined_b6.py`. Implementation in `src/execution/scale_on_profit.py` (pure helpers) plus integrations in `btc_runner.py` and `forex_runner.py`.
 
 ---
 
@@ -344,7 +387,7 @@ If anything FAILs, fix it before launch. WARNs are advisory (e.g., a missing opt
 
 # Run full test suite
 pytest tests/ -q
-# Expected: 1253+ passed
+# Expected: 1324+ passed
 
 # Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
@@ -478,7 +521,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 
 | Task | When | How |
 |---|---|---|
-| **FTMO Demo renewal** | Every 14 days from your first trade (current account expires 2026-05-11) | Re-register a fresh Free Trial in FTMO client area, update `.env` with new credentials, restart bots |
+| **FTMO Demo renewal** | Every 14 days from your first trade | Re-register a fresh Free Trial in FTMO client area, update `.env` with new credentials, **delete `data/trading.db` and its WAL/SHM sidecars** so the new demo doesn't carry over phantom state, restart bots |
 | **Clear halt flag** after a kill switch / inner-kill / MT5-disconnect trip | When bot is paused and dashboard shows halted | Dashboard "Resume" button (equity) OR `sqlite3 data/trading.db "DELETE FROM state WHERE key = 'mt5_btc:halted'"` (BTC) / same with `'mt5_forex:halted'` (forex). Investigate WHY it tripped before clearing. |
 | **Request FTMO Evaluation** when profit target hits | Dashboard shows balance ≥ initial × (1 + target_pct) | Dashboard → Danger Zone → "Request FTMO Evaluation" → type YES → wait for all positions flat → submit phase evaluation in FTMO client area |
 | **Profit withdrawal** (Funded only) | Whenever you want to take money out | FTMO client area → Withdrawal request. Bots don't touch your money flow |
@@ -492,7 +535,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 | **Demo → Funded symbol migration** | When you fund a Challenge | Strip `.sim` from every `broker.*.symbol` in `settings.yaml`, set `broker.mt5.mode: funded`, update `.env` and `broker.mt5.server`. Run `python -m scripts.preflight` to catch any leftover `.sim`. See **migration checklist** above. |
 | **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
 | **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
-| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1253+ passing |
+| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1324+ passing |
 | **`.env` credential rotation** | When FTMO / Discord / FMP credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
 
 ### What you do NOT need to touch
@@ -540,10 +583,8 @@ src/
     sizing.py                        # Kelly sizing + adaptive threshold
     stops.py                         # ATR SL/TP/trailing/partial/time stops
     engine.py                        # Entry/exit orchestration (Position now uses qty: float for lots)
+    scale_on_profit.py               # B6 add-on: pure trigger / size / break-even-stop helpers
     backtest.py                      # Full execution-engine backtest
-  risk/
-    risk_manager.py                  # Inner-ring kill switch + circuit breaker
-    ftmo_compliance.py               # FTMO 5%/10% gate overlay + state persistence
   strategies/
     btc_trend.py                     # Golden-cross primitives (reused by forex)
     btc_runner.py                    # BTC live runner (single symbol)
@@ -578,7 +619,7 @@ src/
   risk/
     risk_manager.py                  # Inner-ring kill switch + circuit breaker
     ftmo_compliance.py               # FTMO 5%/10% gate + state persistence
-    combined_exposure.py             # Cross-bot exposure aggregation (incl. forex)
+    combined_exposure.py             # Cross-bot exposure aggregation (incl. forex + B6 add-ons)
 scripts/
   run_forever.py                     # Equity supervisor
   run_forever_btc.py                 # BTC supervisor
@@ -604,7 +645,7 @@ config/
   settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 1253 tests across all modules
+tests/                               # 1324 tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
   superpowers/plans/                 # Implementation plans (incl. forex bot)
@@ -627,15 +668,22 @@ docs/
 | `broker.mt5.profit_target_pct` | 0.10 (Phase 1), 0.05 (Phase 2), 0 (Funded) |
 | `broker.btc.symbol` | `BTCUSD.sim` (Demo) or `BTCUSD` (Funded) |
 | `broker.btc.position_size_pct` | 0.15 (15% of equity per BTC trade — FX_DBL_BTC15 redeploy 2026-05-03) |
-| `broker.btc.atr_stop_mult` | 4.0 (wider than 3x to hold through chop) |
-| `broker.btc.fast_ma_window` | 30 |
-| `broker.btc.slow_ma_window` | 150 |
+| `broker.btc.atr_stop_mult` | 2.0 (matches the fast 5/75 cadence) |
+| `broker.btc.fast_ma_window` | 5 |
+| `broker.btc.slow_ma_window` | 75 |
 | `broker.btc.inner_kill_pct` | 0.04 (4% per-position emergency exit) |
+| `broker.btc.scale_on_profit.enabled` | `false` default; flip `true` after demo validation. Adds 7.5%-of-equity leg with break-even SL when main hits +1 ATR. |
+| `broker.btc.scale_on_profit.threshold_atr` | 1.0 (ATR multiples of profit before add fires; 0.5 = aggressive) |
+| `broker.btc.scale_on_profit.addon_fraction` | 0.5 (fraction of base size to add; 0.75 = aggressive) |
 | `broker.forex.pairs` | List of `{symbol, fast_ma_window, slow_ma_window, position_size_pct, atr_stop_mult}` per pair |
 | `broker.forex.timeframe` | `D1` (daily bars) |
 | `broker.forex.signal_check_minute_utc` | 20 (5 min offset from BTC at 00:15 to space out daily-bar fetches) |
 | `broker.forex.inner_kill_pct` | 0.04 |
-| `risk.combined_exposure_cap_pct` | 0.75 (cap across all 3 bots — bumped from 0.60 for FX_DBL_BTC15 redeploy 2026-05-03) |
+| `broker.forex.pre_close_entry_buffer_minutes` | 120 (FTMO forbidden-practices rule: no new entries within 2h of Friday 17:00 ET close) |
+| `broker.forex.scale_on_profit.enabled` | `false` default; same B6 mechanic per-pair as BTC |
+| `broker.forex.scale_on_profit.threshold_atr` | 1.0 (applies to all pairs uniformly) |
+| `broker.forex.scale_on_profit.addon_fraction` | 0.5 (each pair adds 5% of equity when triggered) |
+| `risk.combined_exposure_cap_pct` | 0.75 (cap across all 3 bots — addon-aware; bumped from 0.60 for FX_DBL_BTC15 redeploy 2026-05-03) |
 | `data.tickers` | List of yfinance symbols to backfill (SPY + macros) |
 | `data.history_start` | Backfill start date |
 | `model.path` | Active model file (currently `models_gspc_full_kelly/production.lgb`) |
@@ -657,7 +705,7 @@ docs/
 3. **FTMO daily loss** — 5% from prev-day close → bot halts
 4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
 
-Plus **combined-exposure cap** — every bot checks the others' open positions before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **75%**), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position, AND every open forex pair. Worst-case stack post-2026-05-05 (GBPUSD removal): 30% equity + 15% BTC + 20% forex (2 pairs × 10%) = **65%**, with 10pp headroom under the cap. Worst-case all-stops-fire-same-day: ~1.7% account loss, well inside FTMO 5% daily floor.
+Plus **combined-exposure cap** — every bot checks the others' open positions (including any active B6 add-ons) before entering. If the projected total would exceed `risk.combined_exposure_cap_pct` (default **75%**), the entry is skipped. The cap aggregates: equity bot's open position, BTC bot's open position + add-on, AND every open forex pair + each pair's add-on. Worst-case stack post-CHFJPY addition (2026-05-08), no B6: 30% equity + 15% BTC + 30% forex (3 pairs × 10%) = **75%** (exactly at cap). With B6 active, theoretical max stack rises to 30% + 22.5% + 45% = **97.5%**, so the cap actively throttles add-ons during multi-bot busy periods (this is by design — keeps the multi-bot stress drawdown survivable against -10% correlated tail events at FTMO's 10% overall floor). Worst-case all-stops-fire-same-day at 75%: ~1.7% account loss, well inside FTMO 5% daily floor.
 
 Two-ring detail:
 
@@ -695,11 +743,12 @@ Each NYSE cash-hours 15-min bar:
 
 Once per day at 00:15 UTC + hourly:
 1. Fetch latest BTC daily bars from MT5 (yfinance fallback if <200 bars; entries blocked while on yfinance)
-2. Compute 30d MA and 150d MA (optimized 2026-04-26 from the original 50/200)
+2. Compute 5d MA and 75d MA (optimized 2026-04-26 from the original 50/200)
 3. **In a long position?**
-   - Death cross fired (30 < 150) → close at market
-   - Otherwise check ATR stop (every 5 min): if low < entry − 4×ATR, close
+   - Death cross fired (5 < 75) → close at market (cascades to close any active B6 add-on)
+   - Otherwise check ATR stop (every 5 min): if low < entry − 2×ATR, close
    - Otherwise check inner kill (every 5 min): if unrealized loss ≥ 4% of position notional, close
+   - Otherwise (B6 enabled, every 5 min): if unrealized profit ≥ 1.0 × ATR_at_entry AND no add-on yet AND combined exposure cap allows → submit add-on buy with SL at original entry price
 4. **Flat?**
    - Golden cross active (5 > 75) → enter long at 15% size with SL at entry − 2×ATR
    - Otherwise stay flat
@@ -716,8 +765,8 @@ Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 3 pair
 
 For each pair independently:
 1. Fetch daily bars (MT5 with yfinance fallback)
-2. **In a position?** Death cross → close. ATR stop / inner kill (every 5 min) → close.
-3. **Flat?** Golden cross → enter long at the per-pair size with per-pair ATR-stop multiplier. Combined-exposure check before submitting.
+2. **In a position?** Death cross → close (cascades to close any active B6 add-on). ATR stop / inner kill (every 5 min) → close. B6 (every 5 min, opt-in): if unrealized profit ≥ 1.0 × ATR_at_entry AND no addon yet AND combined-exposure check passes → add 5%-of-equity leg with SL at the pair's original entry.
+3. **Flat?** Golden cross → enter long at the per-pair size with per-pair ATR-stop multiplier. Combined-exposure check before submitting. Pre-close gate also blocks fresh entries within 120 min of Friday 17:00 ET close.
 
 Strategy windows picked via the 4-D `forex_param_sweep` (slow set 2026-04-26) and the `forex_frequency_diagnostic` (fast switch 2026-04-26). Per-pair sizing bumped 5% → 10% on 2026-05-03 (FX_DBL_BTC15 redeploy) — re-validate via `python -m scripts.forex_redeploy_backtest`.
 
@@ -743,7 +792,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1253 tests
+pytest tests/                       # all 1324 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests
@@ -799,7 +848,7 @@ Normal after a position is closed externally (e.g., manually via MT5 GUI). The b
 With the supervisor (`python -m scripts.run_forever_btc`), it auto-restarts on crash with exponential backoff (30s → 60s → 120s, capped at 5 min, 10 restarts/hour brake). Without the supervisor, restart manually. Halt state, position state, and FTMO baseline persist across restarts via SQLite.
 
 ### "Combined exposure cap reached" log message
-Bot tried to open a position but combined exposure across both bots would exceed `risk.combined_exposure_cap_pct` (default 40%). The entry is skipped — this is the multi-bot safety net protecting against correlated drawdowns. Wait until the existing position closes or partially exits, then the new entry can fire.
+Bot tried to open a position (or fire a B6 add-on) but combined exposure across all 3 bots would exceed `risk.combined_exposure_cap_pct` (default 75%). The entry / add-on is skipped — this is the multi-bot safety net protecting against correlated drawdowns. Wait until the existing position closes or partially exits, then the new entry can fire. With B6 active across multiple bots, this gate fires more often (by design — see the Risk Management section).
 
 ### "BTC inner kill switch fired"
 BTC bot's per-position emergency exit fired at -4% loss on the position (independent of FTMO 5% daily). This is the inner-ring safety, designed to catch flash crashes before FTMO floor is hit. Position is closed; bot continues monitoring. If it fires repeatedly, the model may be misjudging entries — review the recent BTC chart and consider pausing.
@@ -888,13 +937,15 @@ This is **not a get-rich-quick bot.** What it is:
 - **Hedge value**: forex sized 10% per pair earns ~+0.005-0.008%/day positive carry on JPY pairs; in 2022-style correlated equity-crypto drawdowns, forex's positive carry + the regime-gated equity bot together flipped 2022 from -1.85% to **+0.83%** in the latest refresh.
 
 On a $100K FTMO funded account at 80% trader split (FX_DBL_BTC15 config + regime-gated equity, after the 2026-05-08 BTC-swap correction):
-- Average year (live, swap-adjusted): **~$5,600/year** ($10,415 gross, then 60% live multiplier × 80% trader split, minus ~$650 extra BTC swap drag)
-- Median year (live, swap-adjusted): **~$3,000/year**
-- Bull year (2017/2020-style, +41% gross): **~$33K/year** in one year (BTC swap drag is small relative to bull-year capture)
+- Average year (live, swap-adjusted, no B6): **~$5,600/year** ($10,415 gross, then 60% live multiplier × 80% trader split, minus ~$650 extra BTC swap drag)
+- Median year (live, swap-adjusted, no B6): **~$3,000/year**
+- **With B6 enabled**: add ~$3,800-6,100/yr at $100K (cap-gate-throttled). Average year becomes ~$9,400-11,700.
+- Bull year (2017/2020-style, +41% gross): **~$33K/year** in one year (BTC swap drag is small relative to bull-year capture; B6 trigger frequency rises in bulls so add-on lift is highest then)
+- At $200K Challenge (2× the dollar amount): all numbers double linearly
 - After multiple FTMO scalings to $400K via FTMO + The5ers to $1M+ multi-firm: **~$50-70K/year** at average pace
 - Note: pre-swap-correction projection was ~$6,249/yr; the discovered BTC swap rate (-0.072%/day vs -0.060% modeled) accounts for the ~$650/yr downward revision
 
-**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag. The 2026-05-07 regime-gate refresh added a further ~$450/yr (+8%) by ensuring saved fold metrics reflect the live engine's crisis-block behaviour.
+**The path to real money:** survive bad years intact, capture bull cycles, let FTMO scaling compound the account over time. The 2026-05-03 redeploy added ~$1,100/yr live income (+23%) by bumping BTC and forex sizing in tandem so positive forex carry offsets the extra BTC swap drag. The 2026-05-07 regime-gate refresh added a further ~$450/yr (+8%) by ensuring saved fold metrics reflect the live engine's crisis-block behaviour. The 2026-05-08 B6 add-on adds another ~$3,800-6,100/yr (+68 to +109%) once enabled and demo-validated.
 
 ---
 
