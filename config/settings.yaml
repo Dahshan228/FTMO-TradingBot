@@ -63,7 +63,7 @@ broker:
     # the add). Distinct from the failed pyramiding test (Test #13): break-even
     # stop caps add-on worst-case at zero gross PnL. Walk-forward 4/4 windows.
     scale_on_profit:
-      enabled: false               # flip to true on a fresh demo for B6 validation
+      enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
       threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
       addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
 
@@ -125,7 +125,7 @@ broker:
     # Same threshold and addon_fraction apply to all pairs. Walk-forward 4/4
     # windows on each of GBPJPY/USDJPY/CHFJPY individually.
     scale_on_profit:
-      enabled: false               # flip to true on a fresh demo for B6 validation
+      enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
       threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
       addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
 
