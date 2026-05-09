@@ -118,3 +118,61 @@ def test_risk_state_scoped_per_provider(db):
     assert day_a == pytest.approx(0.01)
     assert cum_m == 0.0
     assert day_m == 0.0
+
+
+def test_unscoped_warning_suppressed_for_allowlisted_keys(db, caplog):
+    """Equity bot heartbeat writes a fixed set of unscoped keys (account_*,
+    heartbeat_iso, regime, etc.) — those are owned exclusively by live_loop
+    and should not trigger the cross-bot collision warning. Otherwise the
+    log fills up with one warning per heartbeat cycle."""
+    import logging
+    sm = StateManager(db, provider="mt5")
+    caplog.set_level(logging.WARNING, logger="src.broker.state")
+
+    sm.set_state("account_equity_iso", "2026-05-09T00:00:00+00:00")
+    sm.set_state("heartbeat_iso", "2026-05-09T00:00:00+00:00")
+    sm.set_state_many({
+        "account_equity": "100000.00",
+        "drift_last_z": "0.5",
+        "regime": "trend_up",
+    })
+
+    unscoped_warnings = [r for r in caplog.records if "unscoped key" in r.getMessage()]
+    assert unscoped_warnings == [], (
+        f"Allowlisted keys must not emit warnings, got: "
+        f"{[r.getMessage() for r in unscoped_warnings]}"
+    )
+
+
+def test_unscoped_warning_still_fires_for_unknown_keys(db, caplog):
+    """A bare key that isn't on the legacy allowlist is still suspicious —
+    the warning must keep firing so genuine cross-bot collisions surface."""
+    import logging
+    sm = StateManager(db, provider="mt5")
+    caplog.set_level(logging.WARNING, logger="src.broker.state")
+
+    sm.set_state("halted", "1")  # not allowlisted; would collide with mt5_btc:halted
+
+    unscoped_warnings = [r for r in caplog.records if "unscoped key" in r.getMessage()]
+    assert len(unscoped_warnings) == 1, (
+        f"Expected one warning for unknown unscoped key 'halted', got "
+        f"{len(unscoped_warnings)}: {[r.getMessage() for r in unscoped_warnings]}"
+    )
+    assert "'halted'" in unscoped_warnings[0].getMessage()
+
+
+def test_unscoped_warning_set_state_many_partial_allowlist(db, caplog):
+    """Batch write with a mix of allowlisted and unknown keys: only the
+    unknown ones should emit warnings."""
+    import logging
+    sm = StateManager(db, provider="mt5")
+    caplog.set_level(logging.WARNING, logger="src.broker.state")
+
+    sm.set_state_many({
+        "account_equity": "100000.00",   # allowlisted
+        "rogue_global_key": "x",         # not allowlisted
+    })
+
+    unscoped_warnings = [r for r in caplog.records if "unscoped key" in r.getMessage()]
+    assert len(unscoped_warnings) == 1
+    assert "'rogue_global_key'" in unscoped_warnings[0].getMessage()

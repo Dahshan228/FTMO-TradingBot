@@ -108,6 +108,42 @@ class StateManager:
         self._warn_if_unscoped(key, "get_state")
         return self._db.get_state(key)
 
+    # Legacy unscoped keys that are intentionally global. The equity bot's
+    # live_loop heartbeat owns this whole set exclusively (BTC and forex
+    # bots write only mt5_btc:* / mt5_forex:* prefixed keys), so there's no
+    # cross-bot collision to warn about. Adding to this list is a deliberate
+    # decision — every entry should be a key that's read globally by the
+    # dashboard or a per-bot key that no other bot will ever touch.
+    _ALLOWED_UNSCOPED_KEYS: frozenset[str] = frozenset({
+        # Heartbeat / liveness (equity bot)
+        "heartbeat_iso",
+        "model_path",
+        "stream_mode",
+        "regime",
+        # Account snapshot for the dashboard
+        "account_equity",
+        "account_cash",
+        "account_buying_power",
+        "account_equity_iso",
+        # Equity-bot fallback / circuit / drift state
+        "atr_fallback_active",
+        "atr_staleness_age_days",
+        "fetch_circuit_tripped",
+        "signal_fallback_active",
+        "drift_strikes",
+        "drift_last_z",
+        "drift_last_live_n",
+        "metrics_write_failures",
+        "metrics_last_write_error",
+        "vix_close",
+        # Adaptive threshold (equity bot)
+        "adaptive_threshold_mult",
+        "adaptive_threshold_value",
+        "adaptive_threshold_sharpe",
+        # Dashboard baseline (global)
+        "dashboard_baseline_equity",
+    })
+
     def _warn_if_unscoped(self, key: str, method: str) -> None:
         """Log a warning if ``key`` doesn't carry a provider prefix.
 
@@ -117,8 +153,12 @@ class StateManager:
         overwrite each other's halt flags / position rows / signal
         baselines. Warning rather than raising preserves backwards
         compatibility for any external caller still on the old API.
+
+        Keys in ``_ALLOWED_UNSCOPED_KEYS`` are exempt: they're legacy
+        single-writer globals (mostly equity-bot heartbeat) and would
+        otherwise fill the log with one warning per heartbeat cycle.
         """
-        if ":" not in key:
+        if ":" not in key and key not in self._ALLOWED_UNSCOPED_KEYS:
             logger.warning(
                 f"StateManager.{method} called with unscoped key {key!r} "
                 "— callers should use provider-scoped keys "
