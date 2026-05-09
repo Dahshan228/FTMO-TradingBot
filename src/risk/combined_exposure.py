@@ -129,17 +129,30 @@ def _read_btc_exposure_pct(db, equity: float) -> float:
     """Return the BTC bot's open-position exposure as a fraction of equity.
 
     BTCUSD contract_size = 1.0, so lots * entry_price gives correct notional.
+
+    Also includes the scale-on-profit add-on (separate broker ticket). Without
+    summing the add-on, combined exposure reads would understate BTC's true
+    notional once the +1 ATR threshold has fired, letting other bots stack
+    above the cap while a 7.5%-of-equity add-on is silently uncounted.
     """
     try:
         raw = db.get_state(f"{_BTC_PROVIDER}{_BTC_POSITION_KEY_SUFFIX}")
         if not raw:
             return 0.0
         data = json.loads(raw)
+        notional = 0.0
         lots = float(data.get("lots", 0.0))
         entry_price = float(data.get("entry_price", 0.0))
-        if lots <= 0 or entry_price <= 0:
+        if lots > 0 and entry_price > 0:
+            notional += lots * entry_price
+        addon = data.get("addon")
+        if isinstance(addon, dict):
+            addon_lots = float(addon.get("lots", 0.0))
+            addon_entry = float(addon.get("entry_price", 0.0))
+            if addon_lots > 0 and addon_entry > 0:
+                notional += addon_lots * addon_entry
+        if notional <= 0:
             return 0.0
-        notional = lots * entry_price
         return notional / equity
     except Exception as exc:
         logger.error(
@@ -189,6 +202,21 @@ def _read_forex_exposure_pct(db, equity: float) -> float:
                         "combined_exposure: forex key=%s size_pct=%.4f",
                         key, pair_pct,
                     )
+                # Scale-on-profit add-on: separate broker ticket on the same
+                # pair, contributes additional notional. Without this the cap
+                # check would understate forex exposure once an addon has
+                # fired, letting other bots stack into the missing 5% slice.
+                addon = data.get("addon")
+                if isinstance(addon, dict):
+                    addon_size = addon.get("size_pct")
+                    if addon_size is not None:
+                        addon_pct = float(addon_size)
+                        if addon_pct > 0:
+                            total += addon_pct
+                            logger.debug(
+                                "combined_exposure: forex key=%s addon size_pct=%.4f",
+                                key, addon_pct,
+                            )
                 continue
             # Legacy positions (pre-size_pct field) cannot be measured
             # accurately: ``lots*entry_price/equity`` undercounts forex

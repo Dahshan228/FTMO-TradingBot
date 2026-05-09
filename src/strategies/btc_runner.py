@@ -104,6 +104,17 @@ class BTCTrendRunner:
         # H2: inner-ring per-position kill switch (4% unrealized loss on position).
         self._inner_kill_pct: float = float(btc_cfg.get("inner_kill_pct", 0.04))
 
+        # Scale-on-profit add-on (Wave 2A research, 2026-05-08). When the
+        # main long position's unrealized profit clears threshold_atr ATR
+        # units, the bot adds addon_fraction × original_size_pct to the
+        # position with the add-on's stop set at the original entry price
+        # (break-even on the add). Disabled by default; opt in per
+        # environment via settings.yaml broker.btc.scale_on_profit.
+        sop_cfg = btc_cfg.get("scale_on_profit", {}) or {}
+        self._sop_enabled: bool = bool(sop_cfg.get("enabled", False))
+        self._sop_threshold_atr: float = float(sop_cfg.get("threshold_atr", 1.0))
+        self._sop_addon_fraction: float = float(sop_cfg.get("addon_fraction", 0.5))
+
         # In-memory state: None when flat, dict when long.
         # Keys: entry_price (float), entry_atr_price (float), lots (float),
         #       broker_ref (str | None), entry_time (datetime).
@@ -230,6 +241,18 @@ class BTCTrendRunner:
             seconds=60,
             id="btc_mt5_health",
         )
+
+        # Scale-on-profit add-on: same cadence as the MTM monitor since the
+        # check is purely a price comparison and a quick combined-exposure
+        # gate. Only scheduled when the feature is enabled in config — keeps
+        # the scheduler job graph identical for legacy deployments.
+        if self._sop_enabled:
+            scheduler.add_job(
+                self._check_scale_on_profit,
+                "interval",
+                minutes=self._monitor_interval,
+                id="btc_scale_on_profit",
+            )
 
         # Daily snapshot redundancy: also fires from BTC bot at 22:05 UTC
         # (≈ 17:05 ET), 5 min offset from equity bot to avoid simultaneous
@@ -694,6 +717,11 @@ class BTCTrendRunner:
             lots = self._position["lots"]
             entry_price = self._position["entry_price"]
             broker_ref = self._position.get("broker_ref")
+            # Snapshot the add-on (if any) before clearing state so we can
+            # close it after the main position is flat. Server-side break-even
+            # SL on the addon may have already fired; _close_addon handles
+            # the "already closed" case gracefully.
+            addon_snapshot = self._position.get("addon")
 
         # Reconcile lots against the broker. If the broker reports a
         # different volume (partial fill, manual adjustment), trust the
@@ -765,6 +793,307 @@ class BTCTrendRunner:
         with self._position_lock:
             self._position = None
             self._persist_position()
+
+        # Close the scale-on-profit add-on, if one was attached. Done after
+        # main close + state clear so the addon is the only remaining position
+        # by the time we submit its close — simplifies broker reconciliation
+        # if either close fails.
+        if addon_snapshot is not None:
+            self._close_addon(addon_snapshot, price, reason)
+
+    def _close_addon(self, addon: dict, price: float, reason: str) -> None:
+        """Close a scale-on-profit add-on position.
+
+        The add-on is a separate broker ticket with its own SL at the
+        original position's entry price (break-even). It may have already
+        closed via that SL hit; in that case the broker rejects the close
+        and we log + clear state without escalating.
+
+        Called from ``_close_position`` after the main position is flat.
+        Errors here do not roll back the main close — the main position
+        is already closed when this runs, and a stale addon row is benign
+        (combined-exposure reads will report the addon notional until the
+        next ``_persist_position`` writes a clean state, which happens on
+        the next entry).
+        """
+        addon_lots = float(addon.get("lots", 0.0))
+        addon_entry = float(addon.get("entry_price", 0.0))
+        addon_ref = addon.get("broker_ref")
+        if addon_lots <= 0:
+            return
+        logger.info(
+            "BTCTrendRunner: closing add-on lots=%.4f entry=%.2f current=%.2f reason=%s",
+            addon_lots, addon_entry, price, reason,
+        )
+        try:
+            order = self._broker.submit_order(
+                side="sell",
+                qty=addon_lots,
+                symbol=self._symbol,
+                order_type="market",
+                position_ref=addon_ref,
+            )
+        except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                logger.info(
+                    "BTCTrendRunner: addon close (%s) skipped — market closed; "
+                    "server-side break-even SL still active", reason,
+                )
+                return
+            # Common case: addon already closed via its own SL hit. The broker
+            # returns INVALID_VOLUME / position-not-found. Log and continue —
+            # do NOT alert: this is expected behavior under normal conditions
+            # (price retraced to entry, broker fired the addon's BE stop).
+            logger.warning(
+                "BTCTrendRunner: addon close failed (likely already closed by "
+                "server-side BE stop): %s", exc,
+            )
+            return
+        fill_price = order.filled_avg_price if order.filled_avg_price else price
+        pnl = (fill_price - addon_entry) / addon_entry if addon_entry > 0 else 0.0
+        logger.info(
+            "BTCTrendRunner: closed add-on at %.2f (pnl=%.2f%% reason=%s)",
+            fill_price, pnl * 100, reason,
+        )
+        self._notifier.send_trade({
+            "bot": "BTC",
+            "side": "long",
+            "entry_price": addon_entry,
+            "exit_price": fill_price,
+            "size": addon_lots,
+            "pnl": pnl,
+            "exit_reason": f"{reason}_addon",
+        })
+
+    def _check_scale_on_profit(self) -> None:
+        """Scheduled job: fire a scale-on-profit add-on when the trigger hits.
+
+        Runs at the same cadence as the MTM monitor (default 5 minutes).
+        Fires at most one add-on per main position. Order of guards:
+
+          1. Feature flag enabled
+          2. Bot not halted
+          3. Main position open and no add-on already attached
+          4. Current price retrievable
+          5. ``should_trigger_addon`` returns True (price ≥ entry + N ATR)
+          6. News gate not blocking entries (same posture as a base entry)
+          7. Combined exposure cap permits the additional add-on size
+          8. Quantized addon lots > 0 (otherwise below MT5 min lot)
+
+        Any guard failing → quiet return (no log spam every 5 min). The
+        single Discord notification on success goes through send_trade with
+        reason="scale_on_profit_addon" so the dashboard can distinguish
+        addons from base entries.
+        """
+        if not self._sop_enabled:
+            return
+
+        with self._position_lock:
+            halted = self._halted
+            position_snapshot = dict(self._position) if self._position else None
+
+        if halted or position_snapshot is None:
+            return
+        if position_snapshot.get("addon") is not None:
+            return  # Already added once; only one add-on per main position.
+
+        try:
+            current_price = self._get_current_price()
+        except Exception as exc:
+            logger.warning("BTCTrendRunner: addon price fetch failed: %s", exc)
+            return
+        if current_price is None or current_price <= 0:
+            return
+
+        entry_price = float(position_snapshot.get("entry_price", 0.0))
+        entry_atr_price = float(position_snapshot.get("entry_atr_price", 0.0))
+
+        from src.execution.scale_on_profit import (
+            addon_break_even_stop,
+            addon_size_pct,
+            should_trigger_addon,
+        )
+
+        # BTC bot is long-only; if that ever changes, derive side from the
+        # position dict.
+        side = "long"
+
+        if not should_trigger_addon(
+            side, entry_price, current_price, entry_atr_price,
+            threshold_atr=self._sop_threshold_atr,
+        ):
+            return
+
+        # News gate: same as a base entry. An add-on is essentially a fresh
+        # market order, so it's appropriate to gate it on macro events.
+        if self._news_gate is not None:
+            now = datetime.now(timezone.utc)
+            blocked, event = self._news_gate.should_block(now)
+            if blocked:
+                logger.info(
+                    "BTCTrendRunner: news gate active (%s) — addon skipped",
+                    event,
+                )
+                return
+
+        proposed_size_pct = addon_size_pct(
+            self._position_size_pct, addon_fraction=self._sop_addon_fraction,
+        )
+        if proposed_size_pct <= 0:
+            return
+
+        try:
+            account = self._broker.get_account()
+            equity = float(account.equity)
+        except Exception as exc:
+            logger.error("BTCTrendRunner: addon equity fetch failed: %s", exc)
+            return
+        if equity <= 0:
+            return
+
+        # Combined exposure cap.
+        #
+        # check_combined_exposure normally excludes the caller's own existing
+        # position from the read (it assumes ``this_size_pct`` REPLACES the
+        # existing position — that's right for a fresh entry). For an add-on,
+        # the new size STACKS on top of the existing main position, so the
+        # main position MUST be counted. We pass a sentinel provider string
+        # ("mt5_btc_addon") so the gate counts BTC's existing main read AND
+        # the proposed addon size, giving the correct stacked total.
+        combined_cap = float(
+            self._config.get("risk", {}).get("combined_exposure_cap_pct", 0.40)
+        )
+        try:
+            from src.risk.combined_exposure import check_combined_exposure
+            allowed, combined_pct = check_combined_exposure(
+                db=self._state._db,
+                equity=equity,
+                this_provider="mt5_btc_addon",
+                this_size_pct=proposed_size_pct,
+                cap_pct=combined_cap,
+            )
+        except Exception as exc:
+            logger.error(
+                "BTCTrendRunner: addon combined exposure check raised: %s — "
+                "refusing add-on (fail-CLOSED)", exc,
+            )
+            return
+        if not allowed:
+            logger.info(
+                "BTCTrendRunner: combined exposure %.2f%% would breach cap "
+                "%.2f%% with %.2f%% add-on — skipping (main retained)",
+                combined_pct * 100, combined_cap * 100, proposed_size_pct * 100,
+            )
+            return
+
+        addon_lots = self._broker.quantize_size(
+            size_frac=proposed_size_pct,
+            equity=equity,
+            price=current_price,
+        )
+        if addon_lots == 0.0:
+            logger.warning(
+                "BTCTrendRunner: addon lots quantized to 0 — skipping "
+                "(equity=%.2f price=%.2f size=%.4f)",
+                equity, current_price, proposed_size_pct,
+            )
+            return
+
+        addon_sl = addon_break_even_stop(side, entry_price)
+        if addon_sl <= 0 or addon_sl >= current_price:
+            # Defensive: a break-even SL must be below the current price for
+            # a long. If not, something is wrong (corrupt state, bug). Skip.
+            logger.error(
+                "BTCTrendRunner: addon SL=%.2f not below current=%.2f — "
+                "refusing addon", addon_sl, current_price,
+            )
+            return
+
+        logger.info(
+            "BTCTrendRunner: scale-on-profit triggered — entry=%.2f "
+            "current=%.2f atr=%.2f profit=%.2f addon_lots=%.4f addon_sl=%.2f",
+            entry_price, current_price, entry_atr_price,
+            current_price - entry_price, addon_lots, addon_sl,
+        )
+
+        # Re-check halt + addon-not-already-set under lock immediately
+        # before order submission, mirroring the entry path's guard.
+        with self._position_lock:
+            if self._halted:
+                logger.warning("BTCTrendRunner: addon aborted — halt set during check")
+                return
+            if self._position is None:
+                logger.warning("BTCTrendRunner: addon aborted — main position closed during check")
+                return
+            if self._position.get("addon") is not None:
+                logger.warning("BTCTrendRunner: addon aborted — addon appeared during check")
+                return
+
+        try:
+            order = self._broker.submit_order(
+                side="buy",
+                qty=addon_lots,
+                symbol=self._symbol,
+                order_type="market",
+                sl=addon_sl,
+                tp=None,
+            )
+        except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                logger.info("BTCTrendRunner: addon skipped — market closed")
+                return
+            logger.error("BTCTrendRunner: addon order failed: %s", exc)
+            self._notifier.send_error(str(exc), context="btc_addon")
+            return
+
+        fill_price = order.filled_avg_price if order.filled_avg_price else current_price
+        actual_lots = float(order.filled_qty) if order.filled_qty else addon_lots
+
+        addon_record = {
+            "entry_price": fill_price,
+            "lots": actual_lots,
+            "broker_ref": order.id,
+            "entry_time": datetime.now(timezone.utc),
+            "sl_price": addon_sl,
+            "size_pct": proposed_size_pct,
+        }
+
+        # Acquire the lock to attach the addon and persist. If the main
+        # position closed in the meantime (rare), submit a close on the
+        # orphan addon ticket immediately.
+        with self._position_lock:
+            if self._position is None:
+                logger.warning(
+                    "BTCTrendRunner: addon filled but main is now flat — "
+                    "submitting orphan close on ticket=%s", order.id,
+                )
+                try:
+                    self._broker.submit_order(
+                        side="sell",
+                        qty=actual_lots,
+                        symbol=self._symbol,
+                        order_type="market",
+                        position_ref=order.id,
+                    )
+                except Exception:
+                    logger.exception("BTCTrendRunner: addon orphan close failed")
+                return
+            self._position["addon"] = addon_record
+            self._persist_position()
+
+        self._notifier.send_trade({
+            "bot": "BTC",
+            "side": "long",
+            "entry_price": fill_price,
+            "size": actual_lots,
+            "reason": "scale_on_profit_addon",
+        })
+        logger.info(
+            "BTCTrendRunner: addon attached at %.2f (lots=%.4f broker_ref=%s)",
+            fill_price, actual_lots, order.id,
+        )
 
     # ------------------------------------------------------------------
     # Intent persistence (dashboard signal)
@@ -1077,20 +1406,32 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _persist_position(self) -> None:
-        """Persist the current position dict to the state KV store."""
+        """Persist the current position dict to the state KV store.
+
+        Serializes datetime fields on both the main position and any nested
+        scale-on-profit add-on. JSON cannot encode datetime natively, so a
+        round-trip would otherwise raise on the next persist after an addon
+        is attached.
+        """
         import json
         if self._position is None:
             self._state.set_state(f"{self._state._provider}:btc_position", "")
-        else:
-            # Serialize entry_time separately as isoformat.
-            data = dict(self._position)
-            entry_time = data.get("entry_time")
-            if isinstance(entry_time, datetime):
-                data["entry_time"] = entry_time.isoformat()
-            self._state.set_state(
-                f"{self._state._provider}:btc_position",
-                json.dumps(data),
-            )
+            return
+        data = dict(self._position)
+        entry_time = data.get("entry_time")
+        if isinstance(entry_time, datetime):
+            data["entry_time"] = entry_time.isoformat()
+        addon = data.get("addon")
+        if isinstance(addon, dict):
+            addon_copy = dict(addon)
+            addon_et = addon_copy.get("entry_time")
+            if isinstance(addon_et, datetime):
+                addon_copy["entry_time"] = addon_et.isoformat()
+            data["addon"] = addon_copy
+        self._state.set_state(
+            f"{self._state._provider}:btc_position",
+            json.dumps(data),
+        )
 
     def _restore_state(self) -> None:
         """Restore in-memory position and halt flag from the KV store on startup."""
@@ -1111,13 +1452,23 @@ class BTCTrendRunner:
             return
         try:
             data = json.loads(raw)
-            # Rehydrate entry_time.
+            # Rehydrate entry_time on main position.
             if "entry_time" in data and data["entry_time"]:
                 data["entry_time"] = datetime.fromisoformat(data["entry_time"])
+            # Rehydrate entry_time on addon (if present).
+            addon = data.get("addon")
+            if isinstance(addon, dict) and addon.get("entry_time"):
+                try:
+                    addon["entry_time"] = datetime.fromisoformat(addon["entry_time"])
+                except (TypeError, ValueError):
+                    pass
             self._position = data
+            addon_msg = ""
+            if isinstance(data.get("addon"), dict):
+                addon_msg = " (with active scale-on-profit add-on)"
             logger.info(
-                "BTCTrendRunner: restored position entry=%.2f lots=%.4f",
-                data.get("entry_price", 0.0), data.get("lots", 0.0),
+                "BTCTrendRunner: restored position entry=%.2f lots=%.4f%s",
+                data.get("entry_price", 0.0), data.get("lots", 0.0), addon_msg,
             )
         except Exception as exc:
             logger.warning("BTCTrendRunner: could not restore position state: %s", exc)

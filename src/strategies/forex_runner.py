@@ -152,6 +152,18 @@ class ForexTrendRunner:
             fx_cfg.get("pre_close_entry_buffer_minutes", 0)
         )
 
+        # Scale-on-profit add-on (Wave 2A research, 2026-05-08). Same
+        # mechanic as the BTC bot: add addon_fraction × per-pair size_pct
+        # of equity once unrealized profit clears threshold_atr × ATR_at_entry,
+        # with the add-on's stop placed at the original entry price (break-
+        # even on the add). Settings are global to the forex section — same
+        # threshold and addon_fraction apply to all pairs. Disabled by
+        # default; opt in per environment via settings.yaml.
+        sop_cfg = fx_cfg.get("scale_on_profit", {}) or {}
+        self._sop_enabled: bool = bool(sop_cfg.get("enabled", False))
+        self._sop_threshold_atr: float = float(sop_cfg.get("threshold_atr", 1.0))
+        self._sop_addon_fraction: float = float(sop_cfg.get("addon_fraction", 0.5))
+
         self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
         self._position_lock = threading.Lock()
         self._halted: bool = False
@@ -245,6 +257,16 @@ class ForexTrendRunner:
             self._check_mt5_connection, "interval",
             seconds=60, id="forex_mt5_health",
         )
+
+        # Scale-on-profit add-on: same cadence as the MTM monitor since the
+        # check is a quick price comparison + combined-exposure gate per
+        # symbol. Only scheduled when the feature is enabled — keeps the
+        # scheduler job graph identical for legacy deployments.
+        if self._sop_enabled:
+            scheduler.add_job(
+                self._check_scale_on_profit, "interval",
+                minutes=self._monitor_interval, id="forex_scale_on_profit",
+            )
 
         # Daily snapshot redundancy: also fires from forex bot at 22:10 UTC
         # (≈ 17:10 ET), 5 min offset from BTC bot to avoid simultaneous
@@ -711,6 +733,10 @@ class ForexTrendRunner:
             lots = pos["lots"]
             entry_price = pos["entry_price"]
             broker_ref = pos.get("broker_ref")
+            # Snapshot the add-on (if any) before clearing state. Closed
+            # after the main position so the addon's broker ticket is the
+            # only remaining position when its close is submitted.
+            addon_snapshot = pos.get("addon")
 
         size_pct = float(self._pair_params[symbol].get("position_size_pct", 0.05))
 
@@ -798,6 +824,327 @@ class ForexTrendRunner:
         with self._position_lock:
             self._positions[symbol] = None
             self._persist_position(symbol)
+
+        # Close the scale-on-profit add-on, if one was attached. Done after
+        # main close + state clear so the addon ticket is the only remaining
+        # position when we submit its close.
+        if addon_snapshot is not None:
+            self._close_addon(symbol, addon_snapshot, price, reason)
+
+    def _close_addon(
+        self, symbol: str, addon: dict, price: float, reason: str,
+    ) -> None:
+        """Close a scale-on-profit add-on position on ``symbol``.
+
+        The add-on is a separate broker ticket with its own SL at the
+        original main position's entry price (break-even on the add).
+        It may have already closed via that SL hit; broker rejects with
+        INVALID_VOLUME / position-not-found. Logged as warning, not alert.
+        """
+        addon_lots = float(addon.get("lots", 0.0))
+        addon_entry = float(addon.get("entry_price", 0.0))
+        addon_ref = addon.get("broker_ref")
+        if addon_lots <= 0:
+            return
+        logger.info(
+            "ForexTrendRunner: %s closing add-on lots=%.4f entry=%.5f "
+            "current=%.5f reason=%s",
+            symbol, addon_lots, addon_entry, price, reason,
+        )
+        try:
+            order = self._broker.submit_order(
+                side="sell", qty=addon_lots, symbol=symbol,
+                order_type="market", position_ref=addon_ref,
+            )
+        except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                logger.info(
+                    "ForexTrendRunner: %s addon close skipped — market closed; "
+                    "server-side break-even SL still active", symbol,
+                )
+                return
+            # Common case: addon already closed via its own SL hit. Log and
+            # continue — do NOT alert: this is expected behavior under normal
+            # conditions (price retraced to entry, broker fired the BE stop).
+            logger.warning(
+                "ForexTrendRunner: %s addon close failed (likely already "
+                "closed by server-side BE stop): %s", symbol, exc,
+            )
+            return
+        fill_price = order.filled_avg_price if order.filled_avg_price else price
+        pnl = (fill_price - addon_entry) / addon_entry if addon_entry > 0 else 0.0
+        logger.info(
+            "ForexTrendRunner: %s closed add-on at %.5f (pnl=%.2f%% reason=%s)",
+            symbol, fill_price, pnl * 100, reason,
+        )
+        self._notifier.send_trade({
+            "bot": "FOREX",
+            "symbol": symbol,
+            "side": "long",
+            "entry_price": addon_entry,
+            "exit_price": fill_price,
+            "size": addon_lots,
+            "pnl": pnl,
+            "exit_reason": f"{reason}_addon",
+        })
+
+    def _check_scale_on_profit(self) -> None:
+        """Scheduled job: check every pair for a scale-on-profit add-on trigger.
+
+        Iterates all configured pairs; per-pair logic in ``_check_scale_on_profit_for``.
+        Quiet returns at the top so we don't log spam every monitor tick when
+        the feature is disabled or the bot is halted.
+        """
+        if not self._sop_enabled:
+            return
+        with self._position_lock:
+            halted = self._halted
+        if halted:
+            return
+        for sym in self._symbols:
+            try:
+                self._check_scale_on_profit_for(sym)
+            except Exception:
+                # An exception in one pair must not break the loop for the
+                # other pairs. Per-pair errors are logged inside the helper
+                # at the appropriate severity.
+                logger.exception(
+                    "ForexTrendRunner: %s scale-on-profit check raised", sym,
+                )
+
+    def _check_scale_on_profit_for(self, symbol: str) -> None:
+        """Per-pair add-on check.
+
+        Same guard order as the BTC bot: feature on, position open, no
+        addon yet, market open, news gate clear, price clears threshold,
+        combined exposure cap clear, quantized lots > 0, halt re-checked
+        under lock immediately before order submission.
+        """
+        with self._position_lock:
+            position_snapshot = (
+                dict(self._positions[symbol])
+                if self._positions.get(symbol) else None
+            )
+            disabled = symbol in self._disabled_pairs
+
+        if disabled or position_snapshot is None:
+            return
+        if position_snapshot.get("addon") is not None:
+            return  # at most one addon per main position
+
+        # Forex hours: forex_runner skips during weekends. Mirror here so
+        # we don't try to fire an addon during the Sat/Sun gap.
+        if not _is_forex_market_open():
+            return
+
+        # Pre-close gate: same as base entries. An add-on inside the buffer
+        # window opens a fresh position that would breach the FTMO 2-hour
+        # rule on the upcoming Friday close.
+        now = self._now_utc()
+        if _within_pre_close_buffer(now, self._pre_close_buffer_minutes):
+            return
+
+        # News gate: same as base entries.
+        if self._news_gate is not None:
+            blocked, event = self._news_gate.should_block(now)
+            if blocked:
+                logger.info(
+                    "ForexTrendRunner: %s news gate active (%s) — addon skipped",
+                    symbol, event,
+                )
+                return
+
+        try:
+            current_price = self._get_current_price(symbol)
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: %s addon price fetch failed: %s", symbol, exc,
+            )
+            return
+        if current_price is None or current_price <= 0:
+            return
+
+        entry_price = float(position_snapshot.get("entry_price", 0.0))
+        entry_atr_price = float(position_snapshot.get("entry_atr_price", 0.0))
+
+        from src.execution.scale_on_profit import (
+            addon_break_even_stop,
+            addon_size_pct,
+            should_trigger_addon,
+        )
+
+        # Forex bot is long-only via golden_cross_signals (returns {0, 1}).
+        side = "long"
+        if not should_trigger_addon(
+            side, entry_price, current_price, entry_atr_price,
+            threshold_atr=self._sop_threshold_atr,
+        ):
+            return
+
+        params = self._pair_params[symbol]
+        base_size_pct = float(params.get("position_size_pct", 0.05))
+        proposed_size_pct = addon_size_pct(
+            base_size_pct, addon_fraction=self._sop_addon_fraction,
+        )
+        if proposed_size_pct <= 0:
+            return
+
+        try:
+            account = self._broker.get_account()
+            equity = float(account.equity)
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: %s addon equity fetch failed: %s",
+                symbol, exc,
+            )
+            return
+        if equity <= 0:
+            return
+
+        # Combined exposure: pass sentinel provider so the gate counts the
+        # existing main position on this pair (and all others) PLUS the
+        # proposed addon size. See BTCTrendRunner for the rationale: the
+        # default gate excludes ``this_provider``'s existing read assuming
+        # the proposed entry replaces it; for an addon we STACK, so we
+        # don't want that exclusion.
+        combined_cap = float(
+            self._config.get("risk", {}).get("combined_exposure_cap_pct", 0.40)
+        )
+        try:
+            from src.risk.combined_exposure import check_combined_exposure
+            allowed, combined_pct = check_combined_exposure(
+                db=self._state._db,
+                equity=equity,
+                this_provider="mt5_forex_addon",
+                this_size_pct=proposed_size_pct,
+                cap_pct=combined_cap,
+            )
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: %s addon combined exposure check raised: "
+                "%s — refusing add-on (fail-CLOSED)", symbol, exc,
+            )
+            return
+        if not allowed:
+            logger.info(
+                "ForexTrendRunner: %s combined %.2f%% would breach cap %.2f%% "
+                "with %.2f%% add-on — skipping",
+                symbol, combined_pct * 100, combined_cap * 100,
+                proposed_size_pct * 100,
+            )
+            return
+
+        addon_lots = self._broker.quantize_size(
+            size_frac=proposed_size_pct, equity=equity,
+            price=current_price, symbol=symbol,
+        )
+        if addon_lots == 0.0:
+            logger.warning(
+                "ForexTrendRunner: %s addon lots quantized to 0 — skipping",
+                symbol,
+            )
+            return
+
+        addon_sl = addon_break_even_stop(side, entry_price)
+        if addon_sl <= 0 or addon_sl >= current_price:
+            logger.error(
+                "ForexTrendRunner: %s addon SL=%.5f not below current=%.5f "
+                "— refusing addon", symbol, addon_sl, current_price,
+            )
+            return
+
+        logger.info(
+            "ForexTrendRunner: %s scale-on-profit triggered — entry=%.5f "
+            "current=%.5f atr=%.5f profit=%.5f addon_lots=%.4f addon_sl=%.5f",
+            symbol, entry_price, current_price, entry_atr_price,
+            current_price - entry_price, addon_lots, addon_sl,
+        )
+
+        with self._position_lock:
+            if self._halted:
+                logger.warning(
+                    "ForexTrendRunner: %s addon aborted — halt set during check",
+                    symbol,
+                )
+                return
+            if self._positions.get(symbol) is None:
+                logger.warning(
+                    "ForexTrendRunner: %s addon aborted — main position closed during check",
+                    symbol,
+                )
+                return
+            if self._positions[symbol].get("addon") is not None:
+                logger.warning(
+                    "ForexTrendRunner: %s addon aborted — addon appeared during check",
+                    symbol,
+                )
+                return
+
+        try:
+            order = self._broker.submit_order(
+                side="buy", qty=addon_lots, symbol=symbol,
+                order_type="market", sl=addon_sl, tp=None,
+            )
+        except Exception as exc:
+            from src.broker.adapter import MarketClosedError
+            if isinstance(exc, MarketClosedError):
+                logger.info(
+                    "ForexTrendRunner: %s addon skipped — market closed", symbol,
+                )
+                return
+            logger.error(
+                "ForexTrendRunner: %s addon order failed: %s", symbol, exc,
+            )
+            self._notifier.send_error(
+                str(exc), context=f"forex_addon_{symbol}",
+            )
+            return
+
+        fill_price = order.filled_avg_price if order.filled_avg_price else current_price
+        actual_lots = float(order.filled_qty) if order.filled_qty else addon_lots
+
+        addon_record = {
+            "entry_price": fill_price,
+            "lots": actual_lots,
+            "broker_ref": order.id,
+            "entry_time": datetime.now(timezone.utc),
+            "sl_price": addon_sl,
+            "size_pct": proposed_size_pct,
+        }
+
+        with self._position_lock:
+            if self._positions.get(symbol) is None:
+                logger.warning(
+                    "ForexTrendRunner: %s addon filled but main is now flat "
+                    "— submitting orphan close on ticket=%s",
+                    symbol, order.id,
+                )
+                try:
+                    self._broker.submit_order(
+                        side="sell", qty=actual_lots, symbol=symbol,
+                        order_type="market", position_ref=order.id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "ForexTrendRunner: %s addon orphan close failed", symbol,
+                    )
+                return
+            self._positions[symbol]["addon"] = addon_record
+            self._persist_position(symbol)
+
+        self._notifier.send_trade({
+            "bot": "FOREX",
+            "symbol": symbol,
+            "side": "long",
+            "entry_price": fill_price,
+            "size": actual_lots,
+            "reason": "scale_on_profit_addon",
+        })
+        logger.info(
+            "ForexTrendRunner: %s addon attached at %.5f (lots=%.4f broker_ref=%s)",
+            symbol, fill_price, actual_lots, order.id,
+        )
 
     # ------------------------------------------------------------------
     # Intent persistence (per-symbol dashboard signal)
@@ -1149,6 +1496,11 @@ class ForexTrendRunner:
     # ------------------------------------------------------------------
 
     def _persist_position(self, symbol: str) -> None:
+        """Persist a per-symbol position dict, including any nested addon.
+
+        Serializes the addon's entry_time alongside the main one so JSON
+        round-trip works after an addon is attached.
+        """
         key = f"{_POSITION_KEY_PREFIX}{symbol}"
         pos = self._positions.get(symbol)
         if pos is None:
@@ -1158,6 +1510,13 @@ class ForexTrendRunner:
         entry_time = data.get("entry_time")
         if isinstance(entry_time, datetime):
             data["entry_time"] = entry_time.isoformat()
+        addon = data.get("addon")
+        if isinstance(addon, dict):
+            addon_copy = dict(addon)
+            addon_et = addon_copy.get("entry_time")
+            if isinstance(addon_et, datetime):
+                addon_copy["entry_time"] = addon_et.isoformat()
+            data["addon"] = addon_copy
         self._state.set_state(key, json.dumps(data))
 
     def _restore_state(self) -> None:
@@ -1176,10 +1535,22 @@ class ForexTrendRunner:
                 data = json.loads(raw)
                 if "entry_time" in data and data["entry_time"]:
                     data["entry_time"] = datetime.fromisoformat(data["entry_time"])
+                # Rehydrate addon entry_time too (best-effort: bad ISO falls
+                # back to a string, which doesn't break the runner).
+                addon = data.get("addon")
+                if isinstance(addon, dict) and addon.get("entry_time"):
+                    try:
+                        addon["entry_time"] = datetime.fromisoformat(addon["entry_time"])
+                    except (TypeError, ValueError):
+                        pass
                 self._positions[sym] = data
+                addon_msg = ""
+                if isinstance(data.get("addon"), dict):
+                    addon_msg = " (with active scale-on-profit add-on)"
                 logger.info(
-                    "ForexTrendRunner: restored %s position entry=%.5f lots=%.4f",
+                    "ForexTrendRunner: restored %s position entry=%.5f lots=%.4f%s",
                     sym, data.get("entry_price", 0.0), data.get("lots", 0.0),
+                    addon_msg,
                 )
             except Exception as exc:
                 logger.warning(

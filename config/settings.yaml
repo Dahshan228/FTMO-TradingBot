@@ -55,6 +55,17 @@ broker:
     signal_check_minute_utc: 15
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
     inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
+    # Scale-on-profit add-on (Wave 2A research, 2026-05-08).
+    # Disabled by default — opt in per environment after demo validation.
+    # When enabled: once price clears entry + threshold_atr * ATR_at_entry, the
+    # bot adds (addon_fraction * position_size_pct) of equity to the position
+    # with the add-on's stop placed at the original entry price (break-even on
+    # the add). Distinct from the failed pyramiding test (Test #13): break-even
+    # stop caps add-on worst-case at zero gross PnL. Walk-forward 4/4 windows.
+    scale_on_profit:
+      enabled: false               # flip to true on a fresh demo for B6 validation
+      threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
+      addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
 
   forex:
     # Switched to fast MA configs 2026-04-26 after frequency diagnostic showed
@@ -106,6 +117,17 @@ broker:
     # which qualifies as a "close that lasts >=2 hours". Existing positions
     # and stops are unaffected. Set 0 to disable.
     pre_close_entry_buffer_minutes: 120
+    # Scale-on-profit add-on (Wave 2A research, 2026-05-08), applied per pair.
+    # Disabled by default — opt in per environment after demo validation.
+    # When enabled: once a pair's price clears entry + threshold_atr * ATR_at_entry,
+    # the bot adds (addon_fraction * pair_size_pct) of equity with the add-on's
+    # stop placed at that pair's original entry price (break-even on the add).
+    # Same threshold and addon_fraction apply to all pairs. Walk-forward 4/4
+    # windows on each of GBPJPY/USDJPY/CHFJPY individually.
+    scale_on_profit:
+      enabled: false               # flip to true on a fresh demo for B6 validation
+      threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
+      addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
 
 data:
   # Tickers to fetch historical data for
