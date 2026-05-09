@@ -319,7 +319,7 @@ def test_yfinance_symbol_mapping():
 # ---------------------------------------------------------------------------
 
 
-def test_check_signal_enters_eurusd_on_golden_cross(tmp_db_path):
+def test_check_signal_enters_eurusd_on_golden_cross(tmp_db_path, monkeypatch):
     bars = _make_daily_bars(n=250, trend="up")
     broker = MultiSymbolMockAdapter(
         symbols=["EURUSD.sim", "GBPJPY.sim"],
@@ -331,6 +331,12 @@ def test_check_signal_enters_eurusd_on_golden_cross(tmp_db_path):
 
     # Stub yfinance fallback so we don't hit the network.
     runner._fetch_daily_bars_with_source = lambda sym: (bars, False)
+
+    # Force the market-open guard True so the test result is independent of
+    # wall-clock time (the runner skips entry when forex is closed, which is
+    # correct production behavior but makes this test fail every weekend).
+    from src.strategies import forex_runner as fr
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
 
     runner._check_signal("EURUSD.sim")
     assert runner._positions["EURUSD.sim"] is not None
@@ -847,7 +853,7 @@ def test_check_mt5_connection_no_action_when_connected(tmp_db_path):
 # ---------------------------------------------------------------------------
 
 
-def test_inner_kill_fires_per_pair(tmp_db_path):
+def test_inner_kill_fires_per_pair(tmp_db_path, monkeypatch):
     broker = MultiSymbolMockAdapter(
         symbols=["EURUSD.sim", "GBPJPY.sim"],
         prices={"EURUSD.sim": 1.05, "GBPJPY.sim": 180.0},
@@ -865,6 +871,13 @@ def test_inner_kill_fires_per_pair(tmp_db_path):
 
     # Force _get_current_price to return controlled value.
     runner._get_current_price = lambda sym: (1.05 if sym == "EURUSD.sim" else 180.0)
+
+    # Force market-open True. _check_stops_and_ftmo skips inner-kill checks
+    # when forex is closed (broker prices are stale across the weekend, and
+    # any close attempt would be rejected with MARKET_CLOSED). That early
+    # return makes this assertion fail outside weekday market hours.
+    from src.strategies import forex_runner as fr
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
 
     runner._check_stops_and_ftmo()
 
