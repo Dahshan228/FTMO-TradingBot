@@ -20,7 +20,7 @@ broker:
     bar_poll_interval_s: 5
     order_poll_interval_s: 2
     sl_modify_min_delta_bps: 5
-    challenge_initial_balance: 100000
+    challenge_initial_balance: 200000
     profit_target_pct: 0.10
     server_tz: Europe/Prague
     reconcile_qty_tolerance: 0
