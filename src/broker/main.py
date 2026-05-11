@@ -11,7 +11,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from src.broker.adapter import BrokerAPIError
-from src.broker.calendar_updater import CalendarUpdater, FMPProvider
+from src.broker.calendar_updater import CalendarUpdater, StaticFileProvider
 from src.broker.control_bus import ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_loop import LiveTradingLoop
@@ -362,8 +362,9 @@ def main() -> None:
         msg = (
             f"News gating is enabled but calendar failed to load "
             f"({news_gate.load_error}). Entries will be BLOCKED until "
-            f"refreshed — run the dashboard refresh_calendar command or "
-            f"`python -m src.broker.update_calendar`."
+            f"the operator repairs config/economic_calendar.json (see "
+            f"StaticFileProvider docstring in src/broker/calendar_updater.py "
+            f"for gov source URLs)."
         )
         logger.error(msg)
         notifier.send_error(msg, context="news_gate_startup")
@@ -372,8 +373,8 @@ def main() -> None:
         # Alert without halting since a genuinely quiet stretch is possible.
         msg = (
             "News calendar loaded but appears stale: no high-impact events "
-            f"within next {news_gate.STALE_HORIZON_DAYS} days. Refresh via "
-            "dashboard or `python -m src.broker.update_calendar` if you "
+            f"within next {news_gate.STALE_HORIZON_DAYS} days. Refresh "
+            "config/economic_calendar.json manually from gov sources if you "
             "expect upcoming CPI/FOMC/NFP prints."
         )
         logger.warning(msg)
@@ -624,16 +625,12 @@ def main() -> None:
     except (KeyError, EnvironmentError) as e:
         logger.warning(f"Order stream disabled: {e}")
 
-    fmp_key = os.environ.get("FMP_API_KEY")
-    if fmp_key:
-        calendar_updater = CalendarUpdater(
-            FMPProvider(api_key=fmp_key),
-            news_cfg.get("calendar_path", "config/economic_calendar.json"),
-        )
-        logger.info("Weekly calendar refresh enabled (FMP)")
-    else:
-        calendar_updater = None
-        logger.warning("FMP_API_KEY not set — automated calendar refresh disabled")
+    cal_path = news_cfg.get("calendar_path", "config/economic_calendar.json")
+    # StaticFileProvider reads from the hand-maintained calendar file. The
+    # weekly refresh is idempotent and exists only to fire the runway alert
+    # when forward coverage drops below the configured threshold.
+    calendar_updater = CalendarUpdater(StaticFileProvider(cal_path), cal_path)
+    logger.info(f"Weekly calendar refresh enabled (gov-direct: {cal_path})")
 
     loop = LiveTradingLoop(
         config=config,

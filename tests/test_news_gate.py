@@ -122,10 +122,10 @@ class TestNewsGateEdgeCases:
     def test_empty_calendar_blocks_as_stale(self):
         """An empty calendar is stale by definition (no upcoming events
         within the freshness horizon). Fail-closed because it could
-        equally be (a) genuinely quiet week or (b) FMP refresh silently
-        broken — operator must refresh to clear. Previous behavior let
-        empty calendars pass through, which silently disabled the gate
-        when the refresh job had been failing for weeks.
+        equally be (a) genuinely quiet week or (b) operator missed a
+        manual refresh — operator must refresh to clear. Previous
+        behavior let empty calendars pass through, which silently
+        disabled the gate when the refresh had been skipped for weeks.
         """
         path = _write_calendar([])
         gate = NewsGate(path, block_before_min=30, block_after_min=15)

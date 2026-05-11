@@ -463,10 +463,10 @@ class TestFormatCountdown:
 class TestEnvCheck:
     def test_returns_bools_only(self, monkeypatch):
         monkeypatch.setenv("ALPACA_API_KEY", "secret-not-leaked")
-        monkeypatch.delenv("FMP_API_KEY", raising=False)
+        monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
         result = env_check()
         assert result["ALPACA_API_KEY"] is True
-        assert result["FMP_API_KEY"] is False
+        assert result["DISCORD_WEBHOOK_URL"] is False
         # No values leaked through
         assert all(isinstance(v, bool) for v in result.values())
 

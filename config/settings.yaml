@@ -336,7 +336,14 @@ news:
   enabled: true
   block_minutes_before: 30
   block_minutes_after: 15
+  # Hand-maintained calendar file. Operator repopulates quarterly from
+  # official Fed/BLS/BEA/ECB/BoJ/BoE calendars (see StaticFileProvider
+  # docstring in src/broker/calendar_updater.py for source URLs).
   calendar_path: config/economic_calendar.json
+  # Alert the operator via Discord when the latest cached event is within
+  # this many days of today. Buys time to manually refresh before the
+  # news gate runs out of forward coverage.
+  runway_alert_threshold_days: 30
 
 live:
   bar_interval_minutes: 15

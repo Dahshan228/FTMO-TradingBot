@@ -48,9 +48,9 @@ class NewsGate:
                  horizon_days: int | None = None) -> bool:
         """Return True when the loaded calendar has no events within the
         configured horizon. A parseable file can still be months out of date —
-        e.g. the FMP refresh job has been failing but the file itself loads.
-        Callers should alert on this rather than silently trading through
-        whatever events actually happen.
+        e.g. the operator hasn't manually refreshed for a while but the file
+        itself still loads. Callers should alert on this rather than silently
+        trading through whatever events actually happen.
         """
         if not self._is_loaded:
             return True
@@ -77,8 +77,8 @@ class NewsGate:
           1. Load failure: file missing or corrupt → ``"calendar_unavailable"``.
           2. Stale calendar: file loaded but no events within
              ``STALE_HORIZON_DAYS`` of ``timestamp`` → ``"calendar_stale"``.
-             A successfully-parsed-but-months-old file (FMP refresh
-             silently failing for weeks) used to slip through the
+             A successfully-parsed-but-months-old file (operator missed
+             the quarterly refresh) used to slip through the
              load check and let the bot trade through CPI/FOMC because
              the events weren't in the file. Stale-not-closed bug fixed.
 
@@ -98,8 +98,8 @@ class NewsGate:
 
         # Stale check: if no events fall within the freshness horizon of
         # the given timestamp, the file is too old to trust. This is the
-        # silent-failure mode where FMP's weekly refresh has been broken
-        # for weeks but the file itself still loads.
+        # silent-failure mode where the operator skipped a quarterly
+        # refresh and the file itself still loads.
         if self.is_stale(now=ts):
             return True, "calendar_stale"
 
@@ -134,8 +134,8 @@ class NewsGate:
         # the threshold off ``len(raw)`` would inflate the budget by every
         # low/medium-impact entry the loop skips, letting 100% of high-impact
         # rows fail silently when the calendar is mostly low-impact noise —
-        # exactly the scenario where FMP schema drift breaks the rows we
-        # actually trade against.
+        # exactly the scenario where a malformed manual entry breaks the
+        # rows we actually trade against.
         high_impact_count = sum(1 for e in raw if e.get("impact") == "high")
         SKIP_TOLERANCE = max(20, int(0.1 * high_impact_count))
         for entry in raw:
@@ -143,8 +143,8 @@ class NewsGate:
                 continue
             try:
                 dt = datetime.strptime(f"{entry['date']} {entry['time']}", "%Y-%m-%d %H:%M")
-                # Honor explicit timezone field when present (FMP-fetched entries
-                # are written with timezone="America/New_York"); otherwise fall
+                # Honor explicit timezone field when present (entries are
+                # written with timezone="America/New_York"); otherwise fall
                 # back to the gate's configured tz so legacy entries stay valid.
                 # If the explicit tz is malformed (typo etc.) we now SKIP the
                 # entry rather than silently reinterpret as gate-tz, since the

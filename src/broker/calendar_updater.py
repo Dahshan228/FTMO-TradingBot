@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-"""Automated economic calendar refresh.
+"""Economic calendar refresh — gov-direct workflow.
 
-Pulls high-impact macro events from a provider (default: Financial Modeling Prep)
-and merges them into `config/economic_calendar.json`. By default we include US
-plus the major forex-relevant central banks (BoJ, BoE, ECB) so the news gate
-can protect both the equity bot (US events) and the forex bot (which trades
-JPY/GBP/EUR pairs and is exposed to those central-bank decisions). Events
-outside the requested window are preserved so partial refreshes never lose
-far-future entries.
+Loads high-impact macro events from a hand-maintained JSON file rather than a
+commercial API. Source coverage is US (Fed, BLS, BEA) plus the major
+forex-relevant central banks (BoJ, BoE, ECB), so the news gate protects both
+the equity bot (US events) and the forex bot (which trades JPY/GBP pairs and
+is exposed to those central-bank decisions).
 
-Fails closed: any fetch/parse error leaves the existing calendar untouched so
-`NewsGate` never loses its data.
+The weekly refresh job exists only to fire a runway alert when the cached
+calendar is approaching expiry. The operator repopulates the file by hand from
+the official central-bank and statistics-agency calendars (see
+``StaticFileProvider`` docstring for source URLs). This eliminates vendor
+risk — gov sources never deprecate endpoints or gate them behind paywalls.
 """
 
 import json
@@ -20,28 +21,13 @@ import os
 from abc import ABC, abstractmethod
 from datetime import date, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
-
-import requests
-
-# FMP's /stable/economic-calendar returns timestamps in UTC. Persisted calendar
-# entries must be in US/Eastern (NewsGate interprets bare HH:MM as ET) so all
-# fetches convert to ET before writing.
-_FMP_SOURCE_TZ = ZoneInfo("UTC")
-_PERSIST_TZ = ZoneInfo("America/New_York")
-
-# Countries whose high-impact events go into the calendar. US for the equity
-# LightGBM bot; JP/GB/UK/EU for the forex bot's pairs (USDJPY, GBPJPY, GBPUSD)
-# which are highly sensitive to BoJ, BoE, and ECB decisions. We include both
-# "GB" (ISO) and "UK" because providers vary on which they use. Including
-# non-US events does NOT meaningfully over-protect the equity bot because
-# most foreign central-bank announcements occur outside NYSE cash hours
-# (BoJ ~03:00 ET, ECB/BoE pre-market) when the equity bot is flat anyway.
-_DEFAULT_COUNTRIES = frozenset({"US", "JP", "GB", "UK", "EU"})
 
 logger = logging.getLogger(__name__)
 
 
+# Canonical short forms for event names. Kept here (rather than in the
+# provider) so future provider implementations share the same canonical
+# labels and the news gate sees consistent strings.
 _EVENT_NAME_PATTERNS: list[tuple[str, list[str]]] = [
     ("FOMC Decision", ["fomc interest rate", "fed interest rate", "fomc decision",
                        "fed funds rate", "federal funds rate"]),
@@ -57,7 +43,7 @@ _EVENT_NAME_PATTERNS: list[tuple[str, list[str]]] = [
 
 
 def normalize_event_name(raw: str) -> str:
-    """Map provider-specific event names to canonical short forms."""
+    """Map source-specific event names to canonical short forms."""
     lower = raw.lower()
     for canonical, patterns in _EVENT_NAME_PATTERNS:
         for p in patterns:
@@ -73,68 +59,92 @@ class CalendarProvider(ABC):
         ...
 
 
-class FMPProvider(CalendarProvider):
-    """Financial Modeling Prep — uses the post-2025 stable API.
+class StaticFileProvider(CalendarProvider):
+    """Reads events from a hand-maintained JSON file. Zero HTTP dependencies.
 
-    The legacy ``/api/v3/economic_calendar`` endpoint was retired August 31,
-    2025. New keys (and refreshed legacy keys) only authenticate against
-    ``/stable/economic-calendar``. Response shape is identical aside from
-    the endpoint path and slight capitalization differences (impact
-    "High"/"Medium"/"Low") — handled below by lowercasing before compare.
+    Gov-direct workflow: operator populates a local JSON file with high-impact
+    events sourced from official central-bank and statistics-agency calendars
+    (Fed, BLS, BEA, ECB, BoJ, BoE) on a quarterly cadence. The file IS the
+    source of truth; the weekly refresh job is idempotent (returns the same
+    events that are already in the file) and exists only to trigger the
+    runway alert when forward coverage drops below the configured threshold.
 
-    https://site.financialmodelingprep.com/developer/docs#economic-calendar
+    Refresh sources (verified URLs as of 2026-05):
+      - federalreserve.gov/monetarypolicy/fomccalendars.htm  (FOMC)
+      - bls.gov/schedule/news_release/                       (CPI/NFP/PCE/PPI)
+      - bea.gov/news/schedule                                (PCE/GDP)
+      - ecb.europa.eu/press/calendars/mgcgc/                 (ECB)
+      - boj.or.jp/en/mopo/mpmsche_minu/                      (BoJ)
+      - bankofengland.co.uk/monetary-policy/upcoming-mpc-dates (BoE)
     """
 
-    BASE_URL = "https://financialmodelingprep.com/stable/economic-calendar"
-    TIMEOUT = 10
-
-    def __init__(self, api_key: str,
-                 countries: frozenset[str] | None = None) -> None:
-        self._api_key = api_key
-        self._countries = countries if countries is not None else _DEFAULT_COUNTRIES
+    def __init__(self, path: str) -> None:
+        self._path = Path(path)
 
     def fetch(self, start: date, end: date) -> list[dict]:
-        url = (f"{self.BASE_URL}?from={start.isoformat()}"
-               f"&to={end.isoformat()}&apikey={self._api_key}")
+        if not self._path.exists():
+            logger.warning(f"StaticFileProvider: file not found at {self._path}")
+            return []
         try:
-            resp = requests.get(url, timeout=self.TIMEOUT)
-            resp.raise_for_status()
-            raw = resp.json()
-        except Exception as e:
-            logger.warning(f"FMP calendar fetch failed: {e}")
+            raw = json.loads(self._path.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning(f"StaticFileProvider: failed to read {self._path}: {e}")
+            return []
+        if not isinstance(raw, list):
+            logger.warning(f"StaticFileProvider: expected list, got {type(raw).__name__}")
             return []
 
         events: list[dict] = []
         for entry in raw:
-            country = entry.get("country", "")
-            if country not in self._countries:
+            if not isinstance(entry, dict):
                 continue
-            impact = str(entry.get("impact", "")).lower()
-            if impact != "high":
-                continue
-            raw_dt = entry.get("date")
-            if not raw_dt:
+            raw_date = entry.get("date")
+            if not raw_date:
                 continue
             try:
-                dt_utc = datetime.strptime(raw_dt, "%Y-%m-%d %H:%M:%S").replace(
-                    tzinfo=_FMP_SOURCE_TZ
-                )
+                d = datetime.strptime(raw_date, "%Y-%m-%d").date()
             except ValueError:
-                logger.warning(f"Skipping malformed date: {raw_dt}")
                 continue
-            # Convert UTC → ET so the persisted date/time match NewsGate's
-            # interpretation. ET conversion can also shift the calendar date
-            # (e.g. an FMP entry at 02:00 UTC becomes 21:00 the prior day ET).
-            dt_et = dt_utc.astimezone(_PERSIST_TZ)
-            events.append({
-                "date": dt_et.strftime("%Y-%m-%d"),
-                "time": dt_et.strftime("%H:%M"),
-                "event": normalize_event_name(entry.get("event", "")),
-                "impact": "high",
-                "timezone": "America/New_York",
-                "country": country,
-            })
+            if not (start <= d <= end):
+                continue
+            events.append(entry)
         return events
+
+
+def calendar_runway_days(path: str, now_date: date) -> int:
+    """Return days between ``now_date`` and the latest event in the file.
+
+    Negative result signals "calendar has no future coverage" (file missing,
+    malformed, empty, or all events already passed). The weekly refresh job
+    uses this to alert the operator that it's time to repopulate from gov
+    sources — without it, the news gate would silently lose protection as
+    the cached events age out.
+    """
+    p = Path(path)
+    if not p.exists():
+        return -1
+    try:
+        raw = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError):
+        return -1
+    if not isinstance(raw, list):
+        return -1
+    latest: date | None = None
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        s = entry.get("date")
+        if not s:
+            continue
+        try:
+            d = datetime.strptime(s, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if latest is None or d > latest:
+            latest = d
+    if latest is None:
+        return -1
+    return (latest - now_date).days
 
 
 def _event_key(e: dict) -> tuple[str, str]:
@@ -162,7 +172,6 @@ def merge_events(
 
     preserved = [e for e in existing if not _in_window(e)]
     combined = preserved + [e for e in new if _in_window(e)]
-    # Dedup by (date, time, event)
     seen: set[tuple] = set()
     deduped: list[dict] = []
     for e in combined:
@@ -197,8 +206,8 @@ class CalendarUpdater:
         # Belt-and-braces: even when ``new`` is non-empty, if zero high-impact
         # entries exist in the requested window, replacing existing events
         # would silently drop FOMC/CPI/NFP entries the bot trades against.
-        # FMP labelling glitches that flag every event as medium-impact for
-        # a week have been observed historically. Treat this as equivalent
+        # A source-side labelling glitch flagging every event as medium-impact
+        # for a week has been observed historically. Treat this as equivalent
         # to an empty fetch and keep the prior file in place.
         new_high_impact = sum(1 for e in new if e.get("impact") == "high")
         if new_high_impact == 0:

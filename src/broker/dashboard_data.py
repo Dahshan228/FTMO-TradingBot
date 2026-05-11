@@ -546,7 +546,6 @@ def env_check() -> dict:
         "ALPACA_API_KEY": bool(os.environ.get("ALPACA_API_KEY")),
         "ALPACA_SECRET_KEY": bool(os.environ.get("ALPACA_SECRET_KEY")),
         "DISCORD_WEBHOOK_URL": bool(os.environ.get("DISCORD_WEBHOOK_URL")),
-        "FMP_API_KEY": bool(os.environ.get("FMP_API_KEY")),
     }
 
 

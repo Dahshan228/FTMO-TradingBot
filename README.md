@@ -391,7 +391,7 @@ pytest tests/ -q
 
 # Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
-# Expected: ALPACA_API_KEY, ALPACA_SECRET_KEY, DISCORD_WEBHOOK_URL, FMP_API_KEY,
+# Expected: ALPACA_API_KEY, ALPACA_SECRET_KEY, DISCORD_WEBHOOK_URL,
 #           FTMO_MT5_ACCOUNT, FTMO_MT5_PASSWORD, FTMO_MT5_SERVER
 ```
 
@@ -495,7 +495,7 @@ The dashboard's Bots panel will reflect the running PIDs even though it didn't s
 
 ## Manual maintenance (what the bots do NOT do for you)
 
-The bots automate the trading loop and most operational hygiene (heartbeat, daily snapshot, DB backup, weekly calendar refresh if `FMP_API_KEY` is set, FTMO baseline reset, drift check, auto-reconcile, stream watchdog). Everything below is **on the operator** — they will not happen automatically.
+The bots automate the trading loop and most operational hygiene (heartbeat, daily snapshot, DB backup, weekly calendar runway check, FTMO baseline reset, drift check, auto-reconcile, stream watchdog). Everything below is **on the operator** — they will not happen automatically.
 
 ### Every session (Sunday-night launch + after any reboot)
 
@@ -536,7 +536,8 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 | **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
 | **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
 | **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1324+ passing |
-| **`.env` credential rotation** | When FTMO / Discord / FMP credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
+| **`.env` credential rotation** | When FTMO / Discord credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
+| **Economic calendar refresh** | Quarterly, or when runway-alert Discord ping fires | Open `config/economic_calendar.json`, append upcoming high-impact events from Fed/BLS/BEA/ECB/BoJ/BoE (URLs in `StaticFileProvider` docstring), commit. `NewsGate.reload()` picks it up on next weekly tick. |
 
 ### What you do NOT need to touch
 
@@ -544,7 +545,7 @@ These run themselves — leaving them alone is the right answer:
 
 - Daily MT5 account snapshot (17:00 ET) — feeds dashboard performance + drawdown tracker
 - Daily SQLite backup to `data/backups/` (17:30 ET, 14-day retention)
-- Weekly economic calendar refresh from FMP (Sunday 18:00 ET, only if `FMP_API_KEY` set)
+- Weekly economic calendar runway check (Sunday 18:00 ET) — alerts via Discord when forward coverage drops below `news.runway_alert_threshold_days`
 - FTMO daily baseline reset (17:00 Europe/Prague — broker EOD)
 - Heartbeat (every 10s)
 - Drift detection (every 60 min)
@@ -610,8 +611,7 @@ src/
     _job_wrapper.py                  # Subprocess sentinel writes
     dashboard_data.py                # Pure data-loading helpers (load_btc_state + load_forex_state)
     dashboard.py                     # Streamlit UI (Bots panel: Start All / per-bot)
-    calendar_updater.py              # FMP economic calendar refresh
-    update_calendar.py               # CLI: python -m src.broker.update_calendar
+    calendar_updater.py              # Gov-direct calendar refresh + runway alert
     mode.py                          # Trading mode taxonomy + safety classification
     main.py                          # Equity bot CLI entry point
     btc_main.py                      # BTC bot CLI entry point

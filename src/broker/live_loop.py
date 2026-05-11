@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.broker.adapter import BrokerAdapter, BrokerAPIError, Order
-from src.broker.calendar_updater import CalendarUpdater
+from src.broker.calendar_updater import CalendarUpdater, calendar_runway_days
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
@@ -3270,11 +3270,19 @@ class LiveTradingLoop:
                 )
 
     def _refresh_calendar(self) -> None:
-        """Weekly economic calendar refresh. Runs Sunday 18:00."""
+        """Weekly economic calendar refresh. Runs Sunday 18:00.
+
+        Reads from the hand-maintained StaticFileProvider — refresh is
+        idempotent (file IS the source of truth). The bot can't pull new
+        dates itself, so it nags the operator via a runway alert when the
+        cached calendar is approaching expiry, prompting a manual
+        repopulation from official central-bank and statistics-agency
+        calendars.
+        """
         if self._calendar_updater is None:
             return
         try:
-            from datetime import date as _date  # noqa: F401  (kept for clarity)
+            from datetime import date as _date
             today = _date.today()
             horizon = today + timedelta(days=90)
             n = self._calendar_updater.update(today, horizon)
@@ -3285,8 +3293,26 @@ class LiveTradingLoop:
                     "Provider returned no events; calendar not updated",
                     context="weekly_calendar_refresh",
                 )
-            else:
-                self._clear_repeated_failure("weekly_calendar_refresh")
+                return
+            self._clear_repeated_failure("weekly_calendar_refresh")
+
+            # Runway alert: when calendar coverage drops below the threshold,
+            # ping operator to manually refresh from gov sources.
+            news_cfg = self._config.get("news", {}) if hasattr(self._config, "get") else {}
+            cal_path = news_cfg.get("calendar_path") if isinstance(news_cfg, dict) else None
+            threshold = (
+                news_cfg.get("runway_alert_threshold_days", 30)
+                if isinstance(news_cfg, dict) else 30
+            )
+            if cal_path:
+                runway = calendar_runway_days(cal_path, today)
+                if 0 < runway < threshold:
+                    self._notifier.send_error(
+                        f"Calendar runway down to {runway} days — refresh "
+                        f"manually from gov sources (see calendar_updater.py "
+                        f"StaticFileProvider docstring)",
+                        context="weekly_calendar_runway",
+                    )
         except Exception as e:
             logger.exception(f"Calendar refresh failed: {e}")
             self._track_repeated_failure("weekly_calendar_refresh", str(e))
@@ -3427,7 +3453,7 @@ class LiveTradingLoop:
             # _track_repeated_failure).
             self._track_repeated_failure(
                 "calendar_watchdog",
-                "calendar stale and no FMP_API_KEY configured for auto-refresh",
+                "calendar stale and no updater configured — refresh manually",
             )
         except Exception as e:
             logger.exception("Calendar watchdog failed")
@@ -4119,7 +4145,7 @@ class LiveTradingLoop:
 
     def _cmd_refresh_calendar(self, cmd: Command) -> str:
         if self._calendar_updater is None:
-            raise RuntimeError("calendar updater not configured (FMP_API_KEY missing?)")
+            raise RuntimeError("calendar updater not configured")
         days = int(cmd.args.get("days", 90))
         today = date.today()
         horizon = today + timedelta(days=days)

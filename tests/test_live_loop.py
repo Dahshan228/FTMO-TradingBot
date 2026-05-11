@@ -2598,6 +2598,104 @@ class TestComputeSignal:
         # Should not raise
         loop._refresh_calendar()
 
+    def test_refresh_calendar_alerts_when_runway_low(self, tmp_path):
+        """When refresh succeeds but the calendar's last event is within
+        the runway-alert threshold, send a Discord-style alert prompting
+        the operator to manually refresh from gov sources. This is the
+        gov-direct workflow: the bot can't fetch new dates itself, so it
+        nags the operator before the calendar runs out."""
+        import json
+        from datetime import date, timedelta
+        # Calendar file whose latest event is only 10 days from now (well below default 30-day threshold).
+        cal_path = tmp_path / "cal.json"
+        soon = (date.today() + timedelta(days=10)).isoformat()
+        cal_path.write_text(json.dumps([
+            {"date": soon, "time": "08:30", "event": "CPI",
+             "impact": "high", "timezone": "America/New_York"},
+        ]))
+
+        config = _make_config()
+        # Point news_gate at the file so live_loop knows the calendar path.
+        news_gate = NewsGate(str(cal_path), 30, 15)
+        config["news"]["calendar_path"] = str(cal_path)
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        updater_mock = MagicMock()
+        updater_mock.update.return_value = 1  # refresh "succeeded" idempotently
+        notifier_mock = MagicMock()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=news_gate,
+            state_manager=StateManager(db),
+            notifier=notifier_mock,
+            calendar_updater=updater_mock,
+        )
+        loop._refresh_calendar()
+
+        # The "no events" alert must NOT fire (n was > 0)
+        no_events_calls = [c for c in notifier_mock.send_error.call_args_list
+                           if c.kwargs.get("context") == "weekly_calendar_refresh"]
+        assert no_events_calls == []
+
+        # But the runway alert MUST fire
+        runway_calls = [c for c in notifier_mock.send_error.call_args_list
+                        if c.kwargs.get("context") == "weekly_calendar_runway"]
+        assert len(runway_calls) == 1, (
+            f"Expected runway alert, got: {notifier_mock.send_error.call_args_list}"
+        )
+        msg = runway_calls[0].args[0] if runway_calls[0].args else ""
+        assert "10" in msg, f"Runway alert should mention 10 days, got: {msg!r}"
+
+    def test_refresh_calendar_no_runway_alert_when_far_in_future(self, tmp_path):
+        """When the calendar has plenty of forward coverage (>30 days),
+        no runway alert should fire."""
+        import json
+        from datetime import date, timedelta
+        cal_path = tmp_path / "cal.json"
+        far = (date.today() + timedelta(days=120)).isoformat()
+        cal_path.write_text(json.dumps([
+            {"date": far, "time": "08:30", "event": "CPI",
+             "impact": "high", "timezone": "America/New_York"},
+        ]))
+
+        config = _make_config()
+        config["news"]["calendar_path"] = str(cal_path)
+        news_gate = NewsGate(str(cal_path), 30, 15)
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+
+        updater_mock = MagicMock()
+        updater_mock.update.return_value = 1
+        notifier_mock = MagicMock()
+
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=news_gate,
+            state_manager=StateManager(db),
+            notifier=notifier_mock,
+            calendar_updater=updater_mock,
+        )
+        loop._refresh_calendar()
+
+        runway_calls = [c for c in notifier_mock.send_error.call_args_list
+                        if c.kwargs.get("context") == "weekly_calendar_runway"]
+        assert runway_calls == [], (
+            f"No runway alert expected when 120 days of coverage, got: "
+            f"{notifier_mock.send_error.call_args_list}"
+        )
+
     def test_caches_signal_within_day(self, tmp_path):
         config = _make_config()
         model_path = _train_tiny_model(tmp_path)
@@ -3247,7 +3345,7 @@ class TestCalendarWatchdog:
             assert args[0] == "calendar_watchdog"
 
     def test_stale_with_no_updater_alerts(self):
-        """No FMP key → can't auto-fix, must still alert operator."""
+        """No calendar updater configured → can't auto-fix, must still alert operator."""
         gate = MagicMock()
         gate.is_stale.return_value = True
         gate.STALE_HORIZON_DAYS = 14

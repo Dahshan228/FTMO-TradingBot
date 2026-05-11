@@ -1022,10 +1022,11 @@ def _render_action_panel(
                     unsafe_allow_html=True)
         st.caption(
             "Retrain runs the full walk-forward pipeline (~30 minutes). "
-            "Baseline & calendar refresh are quick. All are independent "
-            "subprocesses — work even when the bot is stopped."
+            "Baseline is quick. Both are independent subprocesses — work "
+            "even when the bot is stopped. Calendar refresh is manual: "
+            "edit config/economic_calendar.json from gov sources."
         )
-        m1, m2, m3 = st.columns(3)
+        m1, m2 = st.columns(2)
         with m1:
             running_retrain = jm.is_running("retrain")
             label = "Retrain Running..." if running_retrain else "Retrain Now"
@@ -1042,14 +1043,9 @@ def _render_action_panel(
                 row = jm.submit_job("compute_baseline",
                                     [sys.executable, "-m", "src.model.compute_baseline"])
                 st.success(f"Baseline submitted (#{row.id})"); st.rerun()
-        with m3:
-            running_cal = jm.is_running("update_calendar")
-            label = "Refresh Running..." if running_cal else "Refresh Calendar"
-            if st.button(label, use_container_width=True,
-                         disabled=running_cal, key="job_cal"):
-                row = jm.submit_job("update_calendar",
-                                    [sys.executable, "-m", "src.broker.update_calendar"])
-                st.success(f"Calendar submitted (#{row.id})"); st.rerun()
+        # Calendar refresh is manual (gov-direct workflow): operator edits
+        # config/economic_calendar.json from Fed/BLS/BEA/ECB/BoJ/BoE sources.
+        # No dashboard button — see StaticFileProvider docstring for URLs.
 
 
 def _render_signal_chart(db: Database) -> None:
