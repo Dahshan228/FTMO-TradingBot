@@ -65,6 +65,12 @@ broker:
       enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
       threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
       addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
+      # Main-position BE lock — when the +threshold_atr trigger fires, also
+      # move the MAIN position's SL to entry price (break-even). Composes
+      # with the addon: on a retrace, BOTH legs close near BE instead of
+      # just the addon. Backtest 2026-05-11 shows +$310/yr live at $100K,
+      # 0pp DD impact. ENABLED 2026-05-11 for demo validation alongside B6.
+      lock_main_at_be: true
 
   forex:
     # Switched to fast MA configs 2026-04-26 after frequency diagnostic showed

@@ -21,7 +21,19 @@ import pytest
 # ---------------------------------------------------------------------------
 
 
-def _make_config(db_path: str, *, sop_enabled: bool = True) -> dict:
+def _make_config(
+    db_path: str,
+    *,
+    sop_enabled: bool = True,
+    lock_main_at_be: bool | None = None,
+) -> dict:
+    sop_block: dict = {
+        "enabled": sop_enabled,
+        "threshold_atr": 1.0,
+        "addon_fraction": 0.5,
+    }
+    if lock_main_at_be is not None:
+        sop_block["lock_main_at_be"] = lock_main_at_be
     return {
         "broker": {
             "provider": "mt5",
@@ -41,11 +53,7 @@ def _make_config(db_path: str, *, sop_enabled: bool = True) -> dict:
                 "signal_check_hour_utc": 0,
                 "signal_check_minute_utc": 5,
                 "monitoring_interval_min": 5,
-                "scale_on_profit": {
-                    "enabled": sop_enabled,
-                    "threshold_atr": 1.0,
-                    "addon_fraction": 0.5,
-                },
+                "scale_on_profit": sop_block,
             },
         },
         "data": {"db_path": db_path},
@@ -62,7 +70,14 @@ def tmp_db_path(tmp_path):
     return str(tmp_path / "test.db")
 
 
-def _make_runner(db_path: str, *, sop_enabled: bool = True, broker=None, notifier=None):
+def _make_runner(
+    db_path: str,
+    *,
+    sop_enabled: bool = True,
+    lock_main_at_be: bool | None = None,
+    broker=None,
+    notifier=None,
+):
     from src.broker.mock_mt5_adapter import MockMT5Adapter
     from src.broker.state import StateManager
     from src.data.database import Database
@@ -83,7 +98,9 @@ def _make_runner(db_path: str, *, sop_enabled: bool = True, broker=None, notifie
     db = Database(db_path)
     db.create_tables()
     state = StateManager(db, provider="mt5_btc")
-    config = _make_config(db_path, sop_enabled=sop_enabled)
+    config = _make_config(
+        db_path, sop_enabled=sop_enabled, lock_main_at_be=lock_main_at_be,
+    )
 
     runner = BTCTrendRunner(
         config=config,
@@ -354,3 +371,166 @@ def test_close_main_position_also_closes_addon(tmp_db_path):
         1 for o in runner._broker._orders if o.side == "sell"
     )
     assert sell_orders_after - sell_orders_before >= 2
+
+
+# ---------------------------------------------------------------------------
+# Main-position BE lock (Wave 2B research 2026-05-11)
+#
+# Companion to the scale-on-profit addon. When the same +1 ATR trigger
+# fires, the MAIN position's stop is also moved to the entry price
+# (break-even). Composes with B6 to produce +$310/yr at $100K live in
+# backtest; super-additive interaction with the addon's own BE stop on
+# retraces. See memory/project_giveback_research_2026_05_11.md.
+# ---------------------------------------------------------------------------
+
+
+def test_lock_main_at_be_disabled_by_default(tmp_db_path):
+    """When the scale_on_profit block is present but lock_main_at_be is
+    omitted, the flag defaults to False (no main BE move)."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True)
+    assert runner._lock_main_at_be is False
+
+
+def test_lock_main_at_be_setting_parsed_true(tmp_db_path):
+    """When lock_main_at_be=True in config, the runner reads it as True."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    assert runner._lock_main_at_be is True
+
+
+def test_main_be_does_not_fire_when_flag_off(tmp_db_path):
+    """Default (flag off): even at +1.5 ATR profit, main SL is not modified."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 51_500.0  # +1.5 ATR
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    runner._broker.modify_stops.assert_not_called()
+    assert runner._position.get("main_be_fired", False) is False
+
+
+def test_main_be_fires_when_flag_on_and_threshold_crossed(tmp_db_path):
+    """Flag on + price >= entry + 1 ATR → modify_stops(sl=entry_price) called."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 51_500.0  # +1.5 ATR
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    runner._broker.modify_stops.assert_called_once()
+    call = runner._broker.modify_stops.call_args
+    assert call.kwargs["position_ref"] == "main_ticket_001"
+    assert call.kwargs["sl"] == pytest.approx(50_000.0)
+    assert runner._position.get("main_be_fired") is True
+    assert runner._position.get("sl_price") == pytest.approx(50_000.0)
+
+
+def test_main_be_does_not_fire_below_threshold(tmp_db_path):
+    """At +0.5 ATR (below the +1.0 trigger), main BE doesn't fire."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 50_500.0  # +0.5 ATR
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    runner._broker.modify_stops.assert_not_called()
+    assert runner._position.get("main_be_fired", False) is False
+
+
+def test_main_be_does_not_re_fire(tmp_db_path):
+    """Once main BE is set on the position, subsequent ticks skip the
+    modify_stops call. Idempotent across monitor cycles."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._position["main_be_fired"] = True
+    runner._position["sl_price"] = 50_000.0
+    runner._get_current_price = lambda: 52_000.0
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    runner._broker.modify_stops.assert_not_called()
+
+
+def test_main_be_fires_independent_of_addon_cap_denial(tmp_db_path):
+    """When combined-exposure cap denies the B6 addon, main BE still fires.
+    Two protections are independent — addon cap denial cannot suppress the
+    main's SL move."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0,
+                        lots=0.15)
+    runner._get_current_price = lambda: 51_500.0
+
+    # Tighten the cap so the addon path is denied (main-only is 7.5%; cap
+    # at 8% leaves no headroom for the 3.75% addon).
+    runner._config["risk"]["combined_exposure_cap_pct"] = 0.08
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    # Addon denied
+    assert runner._position.get("addon") is None
+    # Main BE still fired
+    runner._broker.modify_stops.assert_called_once()
+    assert runner._position.get("main_be_fired") is True
+
+
+def test_main_be_does_not_fire_when_halted(tmp_db_path):
+    """A halted bot must not modify stops (same posture as addon fire)."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner)
+    runner._halted = True
+    runner._get_current_price = lambda: 60_000.0
+
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+
+    runner._broker.modify_stops.assert_not_called()
+
+
+def test_main_be_persists_across_restart(tmp_db_path):
+    """After main BE fires and persists, a fresh runner restores main_be_fired."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 51_500.0
+    runner._broker.modify_stops = MagicMock()
+    runner._check_scale_on_profit()
+    assert runner._position.get("main_be_fired") is True
+
+    runner2 = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    assert runner2._position is not None
+    assert runner2._position.get("main_be_fired") is True
+    assert runner2._position.get("sl_price") == pytest.approx(50_000.0)
+
+
+def test_main_be_modify_stops_failure_does_not_set_flag(tmp_db_path):
+    """If modify_stops raises, main_be_fired is NOT set so the next monitor
+    cycle retries the move rather than silently dropping the protection."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 51_500.0
+    runner._broker.modify_stops = MagicMock(side_effect=Exception("broker error"))
+
+    runner._check_scale_on_profit()
+
+    assert runner._position.get("main_be_fired", False) is False
+
+
+def test_main_be_and_addon_both_fire_with_flag_on(tmp_db_path):
+    """Composed behavior: with both flag on and cap headroom, BOTH main BE
+    and B6 addon fire on the same trigger cycle."""
+    runner = _make_runner(tmp_db_path, sop_enabled=True, lock_main_at_be=True)
+    _seed_open_position(runner, entry_price=50_000.0, entry_atr_price=1_000.0)
+    runner._get_current_price = lambda: 51_500.0
+    runner._broker.modify_stops = MagicMock()
+
+    runner._check_scale_on_profit()
+
+    # B6 addon fired (default cap 0.75 has room)
+    assert runner._position.get("addon") is not None
+    # Main BE fired
+    runner._broker.modify_stops.assert_called_once()
+    assert runner._position.get("main_be_fired") is True

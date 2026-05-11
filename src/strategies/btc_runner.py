@@ -131,6 +131,14 @@ class BTCTrendRunner:
         self._sop_enabled: bool = bool(sop_cfg.get("enabled", False))
         self._sop_threshold_atr: float = float(sop_cfg.get("threshold_atr", 1.0))
         self._sop_addon_fraction: float = float(sop_cfg.get("addon_fraction", 0.5))
+        # Lock the MAIN position's stop to entry price (break-even) when the
+        # same +threshold_atr trigger fires. Companion to the addon — both
+        # protections activate on a single signal. Backtest (2026-05-11)
+        # shows +$310/yr live at $100K composed with B6, 0pp DD impact.
+        # Independent of B6 addon cap-gate outcome — even if combined-exposure
+        # denies the addon, the main SL still moves. Default OFF so legacy
+        # configs are unchanged; opt in per-environment via settings.yaml.
+        self._lock_main_at_be: bool = bool(sop_cfg.get("lock_main_at_be", False))
 
         # In-memory state: None when flat, dict when long.
         # Keys: entry_price (float), entry_atr_price (float), lots (float),
@@ -979,8 +987,18 @@ class BTCTrendRunner:
 
         if halted or position_snapshot is None:
             return
-        if position_snapshot.get("addon") is not None:
-            return  # Already added once; only one add-on per main position.
+
+        # Quick exit if all possible actions on this position have already
+        # been taken. When lock_main_at_be is off, "main_be_done" is True by
+        # convention (no action to take).
+        addon_done = position_snapshot.get("addon") is not None
+        main_be_done = (
+            position_snapshot.get("main_be_fired", False)
+            if self._lock_main_at_be
+            else True
+        )
+        if addon_done and main_be_done:
+            return
 
         try:
             current_price = self._get_current_price()
@@ -1007,6 +1025,19 @@ class BTCTrendRunner:
             side, entry_price, current_price, entry_atr_price,
             threshold_atr=self._sop_threshold_atr,
         ):
+            return
+
+        # Wave 2B (2026-05-11): main-position BE move.
+        # Fires INDEPENDENTLY of the addon path — if combined-exposure denies
+        # the addon, the main SL still moves. Fail-soft: if modify_stops
+        # raises, the flag is NOT set, so the next monitor cycle retries.
+        if self._lock_main_at_be and not main_be_done:
+            self._move_main_to_break_even(position_snapshot, entry_price)
+
+        # Addon flow short-circuit: if the addon already fired (possibly on a
+        # prior tick where main BE was the only action left), don't re-run
+        # the addon submission path.
+        if addon_done:
             return
 
         # News gate: same as a base entry. An add-on is essentially a fresh
@@ -1522,6 +1553,58 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
     # State persistence
     # ------------------------------------------------------------------
+
+    def _move_main_to_break_even(
+        self, position_snapshot: dict, entry_price: float,
+    ) -> None:
+        """Move the main position's broker-side SL to entry price.
+
+        Called from ``_check_scale_on_profit`` when the +threshold_atr trigger
+        fires AND the ``lock_main_at_be`` flag is enabled AND the move has not
+        already fired on this position.
+
+        Fail-soft: if ``modify_stops`` raises, the ``main_be_fired`` flag is
+        NOT set and the next monitor cycle retries the move. This avoids a
+        silent-drop in the case of a transient broker error.
+
+        NO_CHANGES retcodes from the MT5 layer are handled silently inside the
+        adapter — they appear as a successful call here. That's correct: if
+        the broker says the stop is already where we want it, the position
+        state should mark the move as done.
+        """
+        broker_ref = position_snapshot.get("broker_ref")
+        if not broker_ref:
+            logger.warning(
+                "BTCTrendRunner: main BE move skipped — position has no "
+                "broker_ref (cannot identify broker-side ticket)"
+            )
+            return
+
+        try:
+            self._broker.modify_stops(position_ref=broker_ref, sl=entry_price)
+        except Exception as exc:
+            logger.error(
+                "BTCTrendRunner: main BE modify_stops failed: %s — main SL "
+                "unchanged, will retry next cycle", exc,
+            )
+            return
+
+        # Persist the flag under the lock. Re-check that the position still
+        # exists; a race with _close_position could have flattened it between
+        # the trigger check and now.
+        with self._position_lock:
+            if self._position is None:
+                # Position closed concurrently — nothing to update.
+                return
+            self._position["main_be_fired"] = True
+            self._position["sl_price"] = entry_price
+            self._persist_position()
+
+        logger.info(
+            "BTCTrendRunner: main SL moved to break-even %.2f (entry=%.2f, "
+            "trigger=+%.1f ATR)", entry_price, entry_price,
+            self._sop_threshold_atr,
+        )
 
     def _persist_position(self) -> None:
         """Persist the current position dict to the state KV store.
