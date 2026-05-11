@@ -6,12 +6,16 @@ Originally built as a single-symbol SPY swing bot via Alpaca paper; extended int
 
 Three strategies run side-by-side:
 1. **Equity LightGBM** — daily-cadence ML model on `^GSPC` (S&P 500 cash index), trades **US500 CFD** on FTMO
-2. **BTC Trend** — rule-based fast golden cross (5/75) with ATR stops, trades **BTCUSD** on FTMO
+2. **BTC Trend** — rule-based fast golden cross (3/50, tightened 2026-05-11 from 5/75 via walk-forward), 1.5× ATR stop, trades **BTCUSD** on FTMO
 3. **Forex Trend** — multi-pair golden cross with per-pair ATR stops, trades **GBPJPY / USDJPY / CHFJPY** on FTMO (GBPUSD removed 2026-05-05; CHFJPY added 2026-05-08 as a near-zero-correlation safe-haven cross — Sharpe 0.58, +$554 in 2022 hedge)
 
-**Scale-on-Profit add-on (B6)** — added 2026-05-08, opt-in per environment via `scale_on_profit.enabled: true`. Once a position clears +1 ATR profit, the bot adds a 50%-of-original-size leg with its stop placed at the original entry price (break-even on the add). Walk-forward backtest 4/4 sub-windows positive on every BTC/forex pair; max DD also improves. Distinct from the failed pyramiding test #13 (which stacked ATR stops); the break-even-stop semantic caps add-on worst-case at zero gross PnL. Combined-exposure gate prevents the multi-bot stack from breaching the 75% cap when add-ons fire.
+**Scale-on-Profit add-on (B6)** — added 2026-05-08. Once a position clears +1 ATR profit, the bot adds a leg with its stop placed at the original entry price (break-even on the add). BTC uses 50% addon fraction; forex uses 75% (per-pair sweep 2026-05-11 showed all 3 forex pairs improve both income and Sharpe with the bigger addon). Walk-forward 4/4 sub-windows positive on every pair. Distinct from the failed pyramiding test #13 (which stacked ATR stops); the break-even-stop semantic caps add-on worst-case at zero gross PnL. Combined-exposure gate prevents the multi-bot stack from breaching the 75% cap when add-ons fire.
 
-Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03, regime-gated equity refresh 2026-05-07, B6 disabled): **+13.0% gross CAGR / +7.8% live**, worst year -7.0%, best year +41.2% (2017 BTC bull). With B6 enabled, realistic live lift is **+$3-7K/yr at $200K capital** (cap-gate-throttled; backtest's loose-cap ceiling is +$15.6K/yr at $200K). Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
+**Main-position BE lock (Wave 2B, 2026-05-11)** — when B6's +1 ATR trigger fires on BTC, the main position's stop is also moved to break-even. Composes with B6's addon-BE-stop: on a retrace, BOTH legs close near BE instead of just the addon. Backtest: +$310/yr at $100K with zero MaxDD impact (interaction-additive effect). Opt-in via `lock_main_at_be: true`.
+
+**Cross-bot consensus sizing (2026-05-11)** — each bot publishes its direction (-1/0/+1) to SQLite; new entries are scaled by the agreement count across all 3 bots (|c|=3 → 1.0x, |c|=2 → 0.85x, |c|=1 → 0.65x, |c|=0 → 0.50x). Backtest: -1.6% income for **-16.4% MaxDD reduction** (12.66% → 10.58%), Sharpe +0.06, 2018 worst-year DD -12.21% → -10.13%. The strongest defensive trade in the bot — directly hedges the equity bot's CPCV-fragile signal at the portfolio level. Opt-in via `risk.consensus_sizing_enabled: true`.
+
+Backtest portfolio (2015-2025, FTMO-safe sizing, FX_DBL_BTC15 redeploy as of 2026-05-03, regime-gated equity refresh 2026-05-07): **+13.0% gross CAGR / +7.8% live** baseline. With the 2026-05-11 stack (3/50 MA + ATR=1.5x + B6 + main BE + forex addon=0.75 + consensus sizing), backtest live income lifts roughly **+$5,565/yr at $200K capital** over the prior-session baseline, with 2pp MaxDD reduction. Designed to ride asymmetric crypto bull cycles via FTMO scaling while LightGBM + forex provide stable baseline alpha and overnight-carry income.
 
 ---
 
@@ -387,7 +391,7 @@ If anything FAILs, fix it before launch. WARNs are advisory (e.g., a missing opt
 
 # Run full test suite
 pytest tests/ -q
-# Expected: 1350+ passed
+# Expected: 1376+ passed
 
 # Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
@@ -535,7 +539,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 | **Demo → Funded symbol migration** | When you fund a Challenge | Strip `.sim` from every `broker.*.symbol` in `settings.yaml`, set `broker.mt5.mode: funded`, update `.env` and `broker.mt5.server`. Run `python -m scripts.preflight` to catch any leftover `.sim`. See **migration checklist** above. |
 | **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
 | **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
-| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1350+ passing |
+| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1376+ passing |
 | **`.env` credential rotation** | When FTMO / Discord credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
 | **Economic calendar refresh** | Quarterly, or when runway-alert Discord ping fires | Open `config/economic_calendar.json`, append upcoming high-impact events from Fed/BLS/BEA/ECB/BoJ/BoE (URLs in `StaticFileProvider` docstring), commit. `NewsGate.reload()` picks it up on next weekly tick. |
 
@@ -620,6 +624,7 @@ src/
     risk_manager.py                  # Inner-ring kill switch + circuit breaker
     ftmo_compliance.py               # FTMO 5%/10% gate + state persistence
     combined_exposure.py             # Cross-bot exposure aggregation (incl. forex + B6 add-ons)
+    consensus_sizing.py              # Cross-bot direction-consensus modulator on new-entry size
 scripts/
   run_forever.py                     # Equity supervisor
   run_forever_btc.py                 # BTC supervisor
@@ -645,7 +650,7 @@ config/
   settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 1350 tests across all modules
+tests/                               # 1376 tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
   superpowers/plans/                 # Implementation plans (incl. forex bot)
@@ -668,22 +673,24 @@ docs/
 | `broker.mt5.profit_target_pct` | 0.10 (Phase 1), 0.05 (Phase 2), 0 (Funded) |
 | `broker.btc.symbol` | `BTCUSD.sim` (Demo) or `BTCUSD` (Funded) |
 | `broker.btc.position_size_pct` | 0.15 (15% of equity per BTC trade — FX_DBL_BTC15 redeploy 2026-05-03) |
-| `broker.btc.atr_stop_mult` | 2.0 (matches the fast 5/75 cadence) |
-| `broker.btc.fast_ma_window` | 5 |
-| `broker.btc.slow_ma_window` | 75 |
+| `broker.btc.atr_stop_mult` | 1.5 (tightened 2026-05-11 from 2.0; better Sharpe + lower DD on 3/50 stack) |
+| `broker.btc.fast_ma_window` | 3 (tightened 2026-05-11 from 5; walk-forward validated) |
+| `broker.btc.slow_ma_window` | 50 (tightened 2026-05-11 from 75; walk-forward validated, +$2K/yr OOS) |
 | `broker.btc.inner_kill_pct` | 0.04 (4% per-position emergency exit) |
-| `broker.btc.scale_on_profit.enabled` | `false` default; flip `true` after demo validation. Adds 7.5%-of-equity leg with break-even SL when main hits +1 ATR. |
+| `broker.btc.scale_on_profit.enabled` | `true` (enabled 2026-05-08 for fresh-demo validation). Adds 7.5%-of-equity leg with break-even SL when main hits +1 ATR. |
 | `broker.btc.scale_on_profit.threshold_atr` | 1.0 (ATR multiples of profit before add fires; 0.5 = aggressive) |
-| `broker.btc.scale_on_profit.addon_fraction` | 0.5 (fraction of base size to add; 0.75 = aggressive) |
+| `broker.btc.scale_on_profit.addon_fraction` | 0.5 (BTC's negative swap punishes larger addons; tested 0.75 = Sharpe regression) |
+| `broker.btc.scale_on_profit.lock_main_at_be` | `true` (enabled 2026-05-11). When B6 trigger fires, also move main SL to entry. +$310/yr at $100K, 0pp DD. |
 | `broker.forex.pairs` | List of `{symbol, fast_ma_window, slow_ma_window, position_size_pct, atr_stop_mult}` per pair |
 | `broker.forex.timeframe` | `D1` (daily bars) |
 | `broker.forex.signal_check_minute_utc` | 20 (5 min offset from BTC at 00:15 to space out daily-bar fetches) |
 | `broker.forex.inner_kill_pct` | 0.04 |
 | `broker.forex.pre_close_entry_buffer_minutes` | 120 (FTMO forbidden-practices rule: no new entries within 2h of Friday 17:00 ET close) |
-| `broker.forex.scale_on_profit.enabled` | `false` default; same B6 mechanic per-pair as BTC |
+| `broker.forex.scale_on_profit.enabled` | `true` (enabled 2026-05-08); same B6 mechanic per-pair as BTC |
 | `broker.forex.scale_on_profit.threshold_atr` | 1.0 (applies to all pairs uniformly) |
-| `broker.forex.scale_on_profit.addon_fraction` | 0.5 (each pair adds 5% of equity when triggered) |
+| `broker.forex.scale_on_profit.addon_fraction` | 0.75 (bumped 2026-05-11 from 0.5; per-pair sweep showed all 3 pairs improve income AND Sharpe). Each pair adds 7.5% of equity when triggered. |
 | `risk.combined_exposure_cap_pct` | 0.75 (cap across all 3 bots — addon-aware; bumped from 0.60 for FX_DBL_BTC15 redeploy 2026-05-03) |
+| `risk.consensus_sizing_enabled` | `true` (enabled 2026-05-11). Scales NEW entries by cross-bot direction agreement: \|c\|=3 → 1.00x, \|c\|=2 → 0.85x, \|c\|=1 → 0.65x, \|c\|=0 → 0.50x. Backtest: -1.6% income for -16.4% MaxDD. |
 | `data.tickers` | List of yfinance symbols to backfill (SPY + macros) |
 | `data.history_start` | Backfill start date |
 | `model.path` | Active model file (currently `models_gspc_full_kelly/production.lgb`) |
@@ -749,6 +756,42 @@ Five-agent audit found three CRITICAL and twelve HIGH defensive gaps; all were f
 
 See `memory/project_deep_audit_2026_05_10.md` for the full audit + fix manifest.
 
+### Tuning + defensive layer (research session 2026-05-11)
+
+Exhaustive research session covering 28 distinct candidates across all 3 bots. Five changes shipped:
+
+- **BTC main BE lock** (`broker.btc.scale_on_profit.lock_main_at_be: true`) — when B6's +1 ATR trigger fires, the main position's SL also moves to entry price. Composes with B6's addon-BE-stop. Backtest: +$310/yr at $100K, 0pp DD impact.
+- **BTC 3/50 MA windows** (was 5/75) — walk-forward validated: IS rank #8 by income but **OOS rank #1** in 2020-2026 unseen window. +$2,003/yr OOS at $100K, Sharpe 1.054 → 1.182, 3/4 regime windows positive.
+- **BTC ATR=1.5x stop** (was 2.0x) — sweep on 3/50 stack: +$281/yr, Sharpe 1.431 → 1.465, MaxDD 10.8% → 9.5%, all 3 sub-windows positive.
+- **Forex B6 addon=0.75** (was 0.5) — per-pair sweep shows all 3 pairs (GBPJPY/USDJPY/CHFJPY) improve both income AND Sharpe with the larger addon. Combined +$580/yr at $200K. Distinct from BTC where larger addon LOWERS Sharpe — forex's positive carry rewards bigger in-trend positions, BTC's negative swap punishes them.
+- **Cross-bot consensus sizing** (`risk.consensus_sizing_enabled: true`) — entries scale by direction agreement across the 3 bots: |c|=3 → 1.00x, |c|=2 → 0.85x, |c|=1 → 0.65x, |c|=0 → 0.50x. Each bot publishes its direction (-1/0/+1) to SQLite on every tick; entry path reads other bots' state and applies multiplier to NEW entries only. Backtest: -1.6% income for **-16.4% MaxDD reduction**, +0.06 Sharpe, 2018 worst-year DD -12.21% → -10.13%. New module `src/risk/consensus_sizing.py` + 15 tests.
+
+**Net session impact at $200K**: ~+$5,565/yr income and 2pp MaxDD reduction.
+
+#### What was tested and confirmed dead (don't re-propose)
+
+Anything that **exits or shrinks the position cuts the right tail.** Working levers are additive (B6, main BE, consensus sizing); failed levers all break trend capture:
+
+- Wednesday-flat swap mitigation, weekend-flat, time-decay sizing
+- MFE ratchet (all variants), partial profit-taking, HIGH-MFE tracking, time-based stagnation exit
+- Forecast-to-Fill (confidence-weighted sizing), Donchian ensemble, barbell trend lookback
+- Forex MA sweep (already at optimum), forex ATR sweep (already at optimum)
+- DD-conditional sizing at memory thresholds (4%/7%); 3%/5% works but consensus sizing dominates it
+- Equity Kelly cap reduction (linear trade-off, not alpha)
+- Equity regularization sweep (even mild config kills signal — Optuna optimum is structural)
+- XGBoost as equity replacement (matched + Optuna 50-trial: -0.40 Sharpe gap)
+- Alternative-data equity features (OVX/GVZ/GLD/yield-curve all pass correlation screen but 25-feature Optuna retrain still -0.43 Sharpe gap vs 22-feature production)
+- BTC dominance / ETH cross-signal gate, cross-asset correlation gate (VIX, SPY-TLT, SPY DD)
+- BTC vol-regime parameter switching (best variant +$3,450 but Sharpe drops 0.20)
+- Combined exposure cap sweep (cap never binds at current sizing — concurrent peak is 67%)
+- B6 trigger sweep (trigger value doesn't matter; addon fraction is the lever)
+- Equity holding-period sweep (time_stop never the binding constraint)
+- Equity model retraining with new features (without OR with Optuna)
+
+The equity bot's 22-feature LightGBM is at a structural ceiling — multiple independent paths (CPCV PBO 0.588, regularization sweep, XGBoost Optuna, new-features Optuna) confirm material improvement would require multi-week external data infrastructure (news sentiment NLP, options order flow, etc.).
+
+See `memory/project_exhaustive_research_2026_05_11.md` for the full results.
+
 ---
 
 ## How signals work
@@ -769,14 +812,15 @@ Each NYSE cash-hours 15-min bar:
 
 Once per day at 00:15 UTC + hourly:
 1. Fetch latest BTC daily bars from MT5 (yfinance fallback if <200 bars; entries blocked while on yfinance)
-2. Compute 5d MA and 75d MA (optimized 2026-04-26 from the original 50/200)
+2. Compute 3d MA and 50d MA (tightened 2026-05-11 via walk-forward; OOS lift +$2,003/yr at $100K from the prior 5/75)
 3. **In a long position?**
-   - Death cross fired (5 < 75) → close at market (cascades to close any active B6 add-on)
-   - Otherwise check ATR stop (every 5 min): if low < entry − 2×ATR, close
+   - Death cross fired (3 < 50) → close at market (cascades to close any active B6 add-on)
+   - Otherwise check ATR stop (every 5 min): if low < entry − 1.5×ATR, close (tightened 2026-05-11 from 2.0× — better Sharpe + lower DD)
    - Otherwise check inner kill (every 5 min): if unrealized loss ≥ 4% of position notional, close
-   - Otherwise (B6 enabled, every 5 min): if unrealized profit ≥ 1.0 × ATR_at_entry AND no add-on yet AND combined exposure cap allows → submit add-on buy with SL at original entry price
+   - Otherwise (B6 enabled, every 5 min): if unrealized profit ≥ 1.0 × ATR_at_entry AND no add-on yet AND combined exposure cap allows → submit add-on buy with SL at original entry price (addon = 50% of original size)
+   - Otherwise (`lock_main_at_be: true`, every 5 min): when the +1 ATR trigger fires (same as B6), also move the MAIN's SL to entry price. Composes with B6's addon BE.
 4. **Flat?**
-   - Golden cross active (5 > 75) → enter long at 15% size with SL at entry − 2×ATR
+   - Golden cross active (3 > 50) → enter long at 15% × consensus-mult size with SL at entry − 1.5×ATR
    - Otherwise stay flat
 
 ### Forex bot (rule-based, multi-pair)
@@ -791,8 +835,8 @@ Once per day at 00:20 UTC + hourly. Same logic as BTC but parametric over 3 pair
 
 For each pair independently:
 1. Fetch daily bars (MT5 with yfinance fallback)
-2. **In a position?** Death cross → close (cascades to close any active B6 add-on). ATR stop / inner kill (every 5 min) → close. B6 (every 5 min, opt-in): if unrealized profit ≥ 1.0 × ATR_at_entry AND no addon yet AND combined-exposure check passes → add 5%-of-equity leg with SL at the pair's original entry.
-3. **Flat?** Golden cross → enter long at the per-pair size with per-pair ATR-stop multiplier. Combined-exposure check before submitting. Pre-close gate also blocks fresh entries within 120 min of Friday 17:00 ET close.
+2. **In a position?** Death cross → close (cascades to close any active B6 add-on). ATR stop / inner kill (every 5 min) → close. B6 (every 5 min, opt-in): if unrealized profit ≥ 1.0 × ATR_at_entry AND no addon yet AND combined-exposure check passes → add **7.5%-of-equity** leg (75% of the 10% base size — tuned 2026-05-11) with SL at the pair's original entry.
+3. **Flat?** Golden cross → enter long at the per-pair size × consensus-mult with per-pair ATR-stop multiplier. Combined-exposure check before submitting. Pre-close gate also blocks fresh entries within 120 min of Friday 17:00 ET close.
 
 Strategy windows picked via the 4-D `forex_param_sweep` (slow set 2026-04-26) and the `forex_frequency_diagnostic` (fast switch 2026-04-26). Per-pair sizing bumped 5% → 10% on 2026-05-03 (FX_DBL_BTC15 redeploy) — re-validate via `python -m scripts.forex_redeploy_backtest`.
 
@@ -818,7 +862,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1350 tests
+pytest tests/                       # all 1376 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests

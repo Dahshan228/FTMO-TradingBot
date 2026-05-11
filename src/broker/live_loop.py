@@ -846,6 +846,23 @@ class LiveTradingLoop:
                 self._persist_risk_state()
                 self._persist_last_intent(signal_score, regime)
 
+                # Publish equity direction to cross-bot consensus store. Signal
+                # range is [-1, +1] continuous; we coarse-grain to {-1, 0, +1}
+                # using the same thresholds the engine uses to flat-zone. The
+                # flat-zone width is regime-aware in production; this proxy
+                # uses 0.1 as a conservative neutral band.
+                try:
+                    from src.risk.consensus_sizing import publish_direction
+                    if signal_score > 0.10:
+                        direction = 1
+                    elif signal_score < -0.10:
+                        direction = -1
+                    else:
+                        direction = 0
+                    publish_direction(self._state._db, self._state._provider, direction)
+                except Exception as exc:
+                    logger.warning("Equity: consensus direction publish failed: %s", exc)
+
             # Flatten OUTSIDE the decision lock — submit + wait_for_fill can
             # take seconds and must not starve other bar handlers (especially
             # EOD force-close, which has a one-bar window to fire at 16:00 ET).
@@ -2150,6 +2167,34 @@ class LiveTradingLoop:
                             combined_pct * 100, combined_cap * 100,
                         )
                         return None
+
+                # Consensus sizing — modulate this entry by cross-bot direction
+                # agreement. See src/risk/consensus_sizing.py. Disabled by default;
+                # opt in via risk.consensus_sizing_enabled in settings.yaml.
+                consensus_enabled = bool(
+                    self._config.get("risk", {}).get("consensus_sizing_enabled", False)
+                )
+                try:
+                    from src.risk.consensus_sizing import compute_consensus_multiplier
+                    this_dir = 1 if action.action == "buy" else -1
+                    _consensus_mult = compute_consensus_multiplier(
+                        db=self._state._db,
+                        this_provider=self._state._provider,
+                        this_direction=this_dir,
+                        enabled=consensus_enabled,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Equity: consensus_multiplier failed (%s) — using "
+                        "full size", exc,
+                    )
+                    _consensus_mult = 1.0
+                _capped_size_frac = _capped_size_frac * _consensus_mult
+                if _consensus_mult < 1.0:
+                    logger.info(
+                        "Equity: consensus multiplier %.2f → effective size %.2f%%",
+                        _consensus_mult, _capped_size_frac * 100,
+                    )
 
                 qty = self._broker.quantize_size(
                     size_frac=_capped_size_frac,

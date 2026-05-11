@@ -47,7 +47,10 @@ broker:
     # 1.5pp margin under FTMO 8% stagnation alarm. Re-validate via
     # `python -m scripts.forex_redeploy_backtest`.
     position_size_pct: 0.15        # 15% of equity per trade
-    atr_stop_mult: 2.0             # tight stop; matches the fast MA cadence
+    # ATR stop tightened 2026-05-11 from 2.0 to 1.5 after sweep on 3/50 MA stack:
+    # +$281/yr at $100K, Sharpe 1.431->1.465, MaxDD 10.8%->9.5%, 3/3 sub-windows positive.
+    # See memory/project_research_finish_everything_2026_05_11.md.
+    atr_stop_mult: 1.5             # tight stop; tuned to fast MA cadence
     # MA windows changed 2026-05-11 from 5/75 to 3/50 after walk-forward
     # validation: OOS 2020-2026 delta +$2,003/yr at $100K (+$4,007 at $200K),
     # OOS Sharpe 1.182 (vs 1.054 for 5/75), 3/4 regime windows positive.
@@ -137,7 +140,15 @@ broker:
     scale_on_profit:
       enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
       threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
-      addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
+      # Forex per-pair sweep 2026-05-11: ALL 3 pairs (GBPJPY/USDJPY/CHFJPY)
+      # show Sharpe AND income improvements at addon=0.75 vs 0.5:
+      #   GBPJPY: +$85/yr, Sharpe 0.600 -> 0.680
+      #   USDJPY: +$105/yr, Sharpe 0.832 -> 0.923
+      #   CHFJPY: +$100/yr, Sharpe 0.825 -> 0.880
+      # Combined: +$290/yr @ $100K, +$580/yr @ $200K. Distinct from BTC where
+      # larger addon LOWERS Sharpe — forex's positive carry makes bigger
+      # in-trend positions more profitable.
+      addon_fraction: 0.75         # bumped from 0.5 (0.75 also tested aggressive on BTC = sharpe hit)
 
 data:
   # Tickers to fetch historical data for
@@ -326,6 +337,12 @@ risk:
   # key. Worst-case all-stops-on-same-day = ~2.1% account loss (well under
   # FTMO 5% daily floor).
   combined_exposure_cap_pct: 0.75
+  # Cross-bot consensus sizing — scales NEW entries by direction agreement
+  # across the 3 bots. |c|=3 -> 1.00x, |c|=2 -> 0.85x, |c|=1 -> 0.65x, |c|=0 -> 0.50x.
+  # Existing positions are unaffected. Backtest 2026-05-11: -1.6% income for
+  # -16.4% MaxDD reduction (12.66%->10.58%), +0.06 Sharpe. Strongest defensive
+  # trade in the backlog. ENABLED 2026-05-11 for demo validation.
+  consensus_sizing_enabled: true
   # When a halt trips on mark-to-market (kill switch or daily-loss), also
   # submit a market close so gap risk can't push drawdown past the configured
   # cap before a stop fires. False: leave the position running; stops still fire.

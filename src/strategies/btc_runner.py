@@ -510,6 +510,16 @@ class BTCTrendRunner:
         # Persist the bot's current intent for the dashboard.
         self._persist_last_intent(bars, current_signal, position_snapshot)
 
+        # Publish direction to cross-bot consensus store. The BTC bot is
+        # long-only, so direction = current signal (0 or 1). Best-effort:
+        # publication failures don't block the bot.
+        try:
+            from src.risk.consensus_sizing import publish_direction
+            publish_direction(self._state._db, self._state._provider,
+                              1 if current_signal == 1 else 0)
+        except Exception as exc:
+            logger.warning("BTCTrendRunner: consensus direction publish failed: %s", exc)
+
     def _check_stops_and_ftmo(self) -> None:
         """Check ATR stop, inner-ring kill switch, and FTMO gates."""
         with self._position_lock:
@@ -658,16 +668,46 @@ class BTCTrendRunner:
             )
             return
 
+        # Consensus sizing — modulate this entry's size by cross-bot direction
+        # agreement. Reads other bots' current direction states; the entering
+        # bot's intent overrides its own stored direction. Enabled flag lives
+        # under risk.consensus_sizing_enabled in settings.yaml.
+        consensus_enabled = bool(
+            self._config.get("risk", {}).get("consensus_sizing_enabled", False)
+        )
+        try:
+            from src.risk.consensus_sizing import compute_consensus_multiplier
+            mult = compute_consensus_multiplier(
+                db=self._state._db,
+                this_provider=self._state._provider,
+                this_direction=1,  # BTC entering long
+                enabled=consensus_enabled,
+            )
+        except Exception as exc:
+            # Fail-open: if consensus calc raises, use full size. Worse to
+            # silently miss entries than to fire at full size on a kv glitch.
+            logger.warning(
+                "BTCTrendRunner: consensus_multiplier failed (%s) — using "
+                "full size", exc,
+            )
+            mult = 1.0
+        effective_size_pct = self._position_size_pct * mult
+        if mult < 1.0:
+            logger.info(
+                "BTCTrendRunner: consensus sizing applies multiplier %.2f → "
+                "effective size %.2f%%", mult, effective_size_pct * 100,
+            )
+
         lots = self._broker.quantize_size(
-            size_frac=self._position_size_pct,
+            size_frac=effective_size_pct,
             equity=equity,
             price=price,
         )
         if lots == 0.0:
             logger.warning(
                 "BTCTrendRunner: size below min lot — skipping entry "
-                "(equity=%.2f price=%.2f size_pct=%.0f%%)",
-                equity, price, self._position_size_pct * 100,
+                "(equity=%.2f price=%.2f size_pct=%.2f%%)",
+                equity, price, effective_size_pct * 100,
             )
             return
 

@@ -569,6 +569,24 @@ class ForexTrendRunner:
         # Persist the bot's current per-symbol intent for the dashboard.
         self._persist_last_intent(symbol, bars, current_signal, position_snapshot)
 
+        # Publish forex bot direction to cross-bot consensus store. Forex is
+        # treated as one "vote" — long (+1) if a majority (>=2 of 3) of pairs
+        # are currently in long positions, else flat (0). Best-effort.
+        try:
+            from src.risk.consensus_sizing import publish_direction
+            long_pairs = sum(
+                1 for sym in self._pair_params
+                if self._positions.get(sym) is not None
+            )
+            n_pairs = len(self._pair_params)
+            majority_threshold = max(1, n_pairs // 2 + (1 if n_pairs % 2 else 0))
+            forex_dir = 1 if long_pairs >= majority_threshold else 0
+            publish_direction(self._state._db, self._state._provider, forex_dir)
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: consensus direction publish failed: %s", exc
+            )
+
     def _now_utc(self) -> datetime:
         """Wall-clock indirection so tests can pin time without patching the
         shared ``datetime`` class globally."""
@@ -646,14 +664,41 @@ class ForexTrendRunner:
             )
             return
 
+        # Consensus sizing — modulate this entry's size by cross-bot direction
+        # agreement. See src/risk/consensus_sizing.py. Disabled by default;
+        # opt in via risk.consensus_sizing_enabled in settings.yaml.
+        consensus_enabled = bool(
+            self._config.get("risk", {}).get("consensus_sizing_enabled", False)
+        )
+        try:
+            from src.risk.consensus_sizing import compute_consensus_multiplier
+            mult = compute_consensus_multiplier(
+                db=self._state._db,
+                this_provider=self._state._provider,
+                this_direction=1,  # forex pair entering long
+                enabled=consensus_enabled,
+            )
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: consensus_multiplier failed (%s) — using "
+                "full size", exc,
+            )
+            mult = 1.0
+        effective_size_pct = size_pct * mult
+        if mult < 1.0:
+            logger.info(
+                "ForexTrendRunner: %s consensus multiplier %.2f → effective "
+                "size %.2f%%", symbol, mult, effective_size_pct * 100,
+            )
+
         lots = self._broker.quantize_size(
-            size_frac=size_pct, equity=equity, price=price, symbol=symbol,
+            size_frac=effective_size_pct, equity=equity, price=price, symbol=symbol,
         )
         if lots == 0.0:
             logger.warning(
                 "ForexTrendRunner: %s size below min lot — skipping entry "
-                "(equity=%.2f price=%.5f size_pct=%.0f%%)",
-                symbol, equity, price, size_pct * 100,
+                "(equity=%.2f price=%.5f size_pct=%.2f%%)",
+                symbol, equity, price, effective_size_pct * 100,
             )
             return
 
