@@ -363,7 +363,7 @@ The BTC swap is the dominant fee. **Live data (2026-05-08, 12-day analysis via `
 2. **Slippage in stress conditions** — demo execution is typically faster and tighter than funded, especially during news, low liquidity, or fast moves. Bot uses `deviation: 20` points which is fine normally but expect occasional extra slippage on real funded during gaps. Estimated drag: 0.1-0.3% per year extra.
 3. **Order-routing scrutiny** — FTMO reviews funded trades for "non-realistic" patterns (latency arb, tick scalping, hedging across accounts). None of the bots' strategies do this — daily / 15-min cadence, normal sizing — so this isn't a real risk, but the funded environment is monitored where the demo isn't.
 
-The **60% live-degradation multiplier** in the combined backtest (12.1% gross → 7.3% live CAGR) is the buffer for these gaps. Slippage and stress-execution differences fit inside that already-conservative haircut.
+The **60% live-degradation multiplier** in the combined backtest (13.0% gross → 7.8% live CAGR — see the post-regime-refresh table above) is the buffer for these gaps. Slippage and stress-execution differences fit inside that already-conservative haircut.
 
 **Bottom line:** demo P&L can be used directly as a live-performance proxy, with the 60% live multiplier applied per the combined backtest section.
 
@@ -387,7 +387,7 @@ If anything FAILs, fix it before launch. WARNs are advisory (e.g., a missing opt
 
 # Run full test suite
 pytest tests/ -q
-# Expected: 1324+ passed
+# Expected: 1350+ passed
 
 # Verify .env credentials present
 grep -oE '^[A-Z_]+' .env | sort
@@ -535,7 +535,7 @@ The bots automate the trading loop and most operational hygiene (heartbeat, dail
 | **Demo → Funded symbol migration** | When you fund a Challenge | Strip `.sim` from every `broker.*.symbol` in `settings.yaml`, set `broker.mt5.mode: funded`, update `.env` and `broker.mt5.server`. Run `python -m scripts.preflight` to catch any leftover `.sim`. See **migration checklist** above. |
 | **Calendar coverage extension** | Before 2031 (both calendars cover 2024-2030) | Extend `src/broker/market_calendar.py` (NYSE) and `src/broker/cfd_calendar.py` (CFD 23/5). Both fail closed past coverage — bots will halt if you don't. |
 | **Log file cleanup** | When `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` get large | Manually rotate or truncate. No log-rotation daemon configured. |
-| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1324+ passing |
+| **Test suite verification** | Before any non-trivial config change | `pytest tests/ -q` — should be 1350+ passing |
 | **`.env` credential rotation** | When FTMO / Discord credentials change | Stop bots → edit `.env` → restart bots (credentials are cached at startup, no hot-reload) |
 | **Economic calendar refresh** | Quarterly, or when runway-alert Discord ping fires | Open `config/economic_calendar.json`, append upcoming high-impact events from Fed/BLS/BEA/ECB/BoJ/BoE (URLs in `StaticFileProvider` docstring), commit. `NewsGate.reload()` picks it up on next weekly tick. |
 
@@ -645,7 +645,7 @@ config/
   settings.yaml                      # All parameters (broker.{mt5,btc,forex}, model, execution, risk)
   economic_calendar.json             # FOMC/CPI/NFP events (UTC fetched, ET stored)
   signal_baseline.json               # Drift baseline (regenerated per promotion)
-tests/                               # 1324 tests across all modules
+tests/                               # 1350 tests across all modules
 docs/
   superpowers/specs/                 # Feature specs
   superpowers/plans/                 # Implementation plans (incl. forex bot)
@@ -693,6 +693,13 @@ docs/
 | `risk.daily_loss_limit_pct` | 0.03 (inner ring; FTMO outer ring is 0.05) |
 | `risk.kill_switch_pct` | 0.06 (inner ring; FTMO outer ring is 0.10) |
 | `news.enabled` | `true` (block entries within 30 min of high-impact events) |
+| `news.calendar_path` | `config/economic_calendar.json` (hand-maintained from gov sources; see `StaticFileProvider` docstring) |
+| `news.runway_alert_threshold_days` | 30 (Discord alert when forward calendar coverage drops below this) |
+| `live.bar_refresh_window_days` | 2 (days of bars to refetch each tick) |
+| `live.bar_buffer_size` | 128 (in-memory ring buffer for bars) |
+| `live.max_notional_pct` | 0.30 (entry-time notional cap; matches `execution.max_position_pct`) |
+| `live.failure_escalate_at` | 5 (consecutive tick failures before Discord escalation) |
+| `live.order_fill_timeout_s` | 5.0 (max wait before treating order as non-fill) |
 
 ---
 
@@ -722,6 +729,25 @@ Two-ring detail:
 - **Both checks fire on every CFD bar (23/5)** — not just NYSE cash hours
 
 The inner ring fires first in normal conditions (3% < 5%, 6% < 10%). The outer ring is the FTMO-specific safety net for the asymmetric edge case where a winning streak makes the inner ring more permissive than FTMO's prev-day-close baseline.
+
+### Hardening (deep audit, 2026-05-10)
+
+Five-agent audit found three CRITICAL and twelve HIGH defensive gaps; all were fixed in the same session. Highlights:
+
+- **Equity bot now fail-closed on FTMO equity-fetch failures.** A `_ftmo_consecutive_fetch_failures` counter mirrors the BTC/forex pattern — the bot pauses after 3 consecutive `get_account()` exceptions instead of admitting entries blind.
+- **Flatten-on-halt alerts on non-fill.** When an FTMO-triggered close order fails to fill, a Discord alert with `MANUAL INTERVENTION REQUIRED` fires immediately rather than silently leaving the position open past halt.
+- **Dashboard pause/close broadcasts to all three bots.** Basic View's `Close Position` and `Pause Trading` buttons used to default to `target="equity"`; they now use `_broadcast` so BTC and forex also respond.
+- **Pending-entry intent guards the combined-exposure cap** against concurrent BTC + forex entries. Each bot writes a `pending_entry:<provider>` row (30s TTL) before its broker round-trip; the cap check sums other bots' in-flight notional.
+- **MT5OrderStream tolerates transient empty `positions_get` polls** (2-poll threshold) — no more phantom close + re-fill events in the audit trail.
+- **Supervisors refuse to start if another instance is already alive** (PID liveness check before writing `supervisor_pid`) — eliminates the double-spawn race.
+- **FTMO baseline read has freshness retry.** BTC at 17:01 Prague / forex at 17:02 retry up to 5×1s if the equity-bot baseline updated_at is >600s old.
+- **Equity bot quietly skips on `MarketClosedError`** (matches BTC/forex) instead of Discord-spamming during broker maintenance.
+- **BTC/forex now halt fail-closed on persistent `_get_current_price` or `is_connected` raises** (3-strike thresholds).
+- **`production_execution.json` overrides are logged at WARNING level** so the operator sees yaml-vs-tuned diffs at startup (e.g., `time_stop_bars: yaml=104 -> tuned=208`).
+- **BTC/forex runners now warn loudly** if `settings.yaml` is missing a tuning key — protects against silent revert to pre-redeploy slow config.
+- **Stale H1 bar refused for stop checks.** `btc_runner._get_current_price` rejects bars older than 2 hours so the bot can't ride a real drawdown on stale data during a weekend/maintenance window.
+
+See `memory/project_deep_audit_2026_05_10.md` for the full audit + fix manifest.
 
 ---
 
@@ -792,7 +818,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1324 tests
+pytest tests/                       # all 1350 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests
