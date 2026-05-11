@@ -48,8 +48,13 @@ broker:
     # `python -m scripts.forex_redeploy_backtest`.
     position_size_pct: 0.15        # 15% of equity per trade
     atr_stop_mult: 2.0             # tight stop; matches the fast MA cadence
-    fast_ma_window: 5              # 1-week MA
-    slow_ma_window: 75             # ~3.5-month MA
+    # MA windows changed 2026-05-11 from 5/75 to 3/50 after walk-forward
+    # validation: OOS 2020-2026 delta +$2,003/yr at $100K (+$4,007 at $200K),
+    # OOS Sharpe 1.182 (vs 1.054 for 5/75), 3/4 regime windows positive.
+    # See memory/project_swap_research_2026_05_11.md. Reproduce via
+    # `python -m scripts.test_btc_ma_walkforward`.
+    fast_ma_window: 3              # 3-day MA — faster response, captures trends earlier
+    slow_ma_window: 50             # ~10-week MA — sweet spot for trend-vs-whipsaw balance
     signal_check_hour_utc: 0       # check fresh signal once per day at 00:15 UTC (15 min after midnight allows daily bar to settle)
     signal_check_minute_utc: 15
     monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
