@@ -118,6 +118,71 @@ def test_ftmo_gates_noop_when_compliance_is_none():
     loop._set_killed.assert_not_called()
 
 
+def test_ftmo_gate_fails_closed_after_3_consecutive_equity_fetch_failures():
+    """Equity bot must mirror BTC/forex: after N consecutive get_account()
+    exceptions we can't confirm the FTMO floor, so fail-closed by pausing.
+    Previous behavior (warn + return) was fail-OPEN — equity kept accepting
+    entries believing the floor was intact."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._ftmo_compliance = MagicMock()
+    loop._ftmo_compliance.initial_balance = 100_000.0
+    loop.broker = MagicMock()
+    loop.broker.get_account.side_effect = RuntimeError("MT5 disconnected")
+    loop._set_paused = MagicMock()
+    loop._set_killed = MagicMock()
+    loop._notifier = MagicMock()
+    loop._ftmo_consecutive_fetch_failures = 0
+    loop._FTMO_FETCH_FAIL_LIMIT = 3
+
+    # First two failures should NOT pause (tolerate brief blips)
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+    loop._set_paused.assert_not_called()
+    loop._set_killed.assert_not_called()
+
+    # Third consecutive failure must pause + alert
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+    loop._set_paused.assert_called_once()
+    loop._notifier.send_error.assert_called()
+    # Counter should be at 3
+    assert loop._ftmo_consecutive_fetch_failures == 3
+
+
+def test_ftmo_gate_failure_counter_resets_on_successful_fetch():
+    """Two failures in a row, then a success — counter should reset to 0
+    so the next blip starts fresh, not on the cusp of halting."""
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    loop._ftmo_compliance = MagicMock()
+    loop._ftmo_compliance.check_daily_limit.return_value = True
+    loop._ftmo_compliance.check_overall_limit.return_value = True
+    loop._ftmo_compliance.initial_balance = 100_000.0
+    loop.broker = MagicMock()
+    # Two raises then a successful account fetch
+    loop.broker.get_account.side_effect = [
+        RuntimeError("blip 1"),
+        RuntimeError("blip 2"),
+        MagicMock(equity=100_500.0),
+    ]
+    loop._set_paused = MagicMock()
+    loop._set_killed = MagicMock()
+    loop._notifier = MagicMock()
+    loop._ftmo_consecutive_fetch_failures = 0
+    loop._FTMO_FETCH_FAIL_LIMIT = 3
+
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+    LiveTradingLoop._enforce_ftmo_gates(loop)
+
+    # No halt; counter reset by the successful fetch
+    loop._set_paused.assert_not_called()
+    loop._set_killed.assert_not_called()
+    assert loop._ftmo_consecutive_fetch_failures == 0
+
+
 def test_daily_reset_does_not_clear_pause_when_mt5_provider():
     """When provider=mt5 and FTMO pause is active, NYSE _daily_reset must NOT
     clear _paused -- only the FTMO 17:00 Prague baseline reset should."""

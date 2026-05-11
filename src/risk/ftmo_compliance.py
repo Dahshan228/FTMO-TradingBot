@@ -161,6 +161,41 @@ class FTMOStateStore:
         v = self._get("prev_day_close_equity")
         return float(v) if v is not None else None
 
+    def load_prev_day_close_with_age(self) -> tuple[float | None, float | None]:
+        """Return (equity, age_seconds_since_update). Either field may be None.
+
+        Used by BTC/forex bots to detect stale baselines: if the equity bot
+        is delayed past its 17:00 Prague reset, BTC's 17:01 read would
+        otherwise grab yesterday's number and gate against the wrong floor
+        (audit H4). Comparing age against the expected reset window lets the
+        caller retry or fall back deliberately rather than silently.
+        """
+        with self._db.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT value, updated_at FROM ftmo_state "
+                "WHERE provider = ? AND key = ?",
+                (self._provider, "prev_day_close_equity"),
+            )
+            row = cursor.fetchone()
+        if row is None or row[0] is None:
+            return None, None
+        try:
+            equity = float(row[0])
+        except (TypeError, ValueError):
+            return None, None
+        updated_at_iso = row[1]
+        if not updated_at_iso:
+            return equity, None
+        try:
+            updated_at = datetime.fromisoformat(updated_at_iso)
+        except (TypeError, ValueError):
+            return equity, None
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - updated_at).total_seconds()
+        return equity, age
+
     def save_daily_pnl_history(self, history: list[tuple[str, float]]) -> None:
         """Persist daily PnL history as a JSON-encoded list of (date, pnl) tuples."""
         self._set("daily_pnl_history", json.dumps(history))

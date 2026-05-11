@@ -92,6 +92,12 @@ class MT5BarStream:
         self._last_seen_bar: StreamBar | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # Audit M4: track consecutive poll failures so a persistent broker
+        # outage is observable. Heartbeat readers can surface this via
+        # ``last_poll_error_count`` instead of silently logging warnings
+        # for hours.
+        self.last_poll_error_count: int = 0
+        self.last_poll_error: str = ""
 
     def subscribe(self, handler: Callable[[StreamBar], None]) -> None:
         self._handlers.append(handler)
@@ -132,8 +138,17 @@ class MT5BarStream:
         while not self._stop_event.is_set():
             try:
                 self._poll_once()
+                # Successful poll resets the error counter so the watchdog
+                # only escalates on SUSTAINED failures, not transient blips.
+                self.last_poll_error_count = 0
+                self.last_poll_error = ""
             except Exception as e:  # noqa: BLE001
-                logger.warning(f"MT5BarStream poll error: {e}")
+                self.last_poll_error_count += 1
+                self.last_poll_error = f"{type(e).__name__}: {e}"
+                logger.warning(
+                    "MT5BarStream poll error (%d consecutive): %s",
+                    self.last_poll_error_count, e,
+                )
             self._stop_event.wait(self._poll_interval)
 
     def _poll_once(self) -> None:
@@ -206,6 +221,14 @@ class MT5OrderStream:
     Disappeared     -> "close" event
     """
 
+    # Number of consecutive polls without a ticket before treating it as
+    # truly closed. Tolerates transient empty positions_get responses
+    # (broker reconnect, terminal busy state) that would otherwise emit
+    # a phantom close + re-fill pair on the next successful poll
+    # (audit finding H2). 2 ≈ 4s at the default 2s poll interval —
+    # tolerates a single blip but keeps close-event latency low.
+    _MISSING_TICKET_CLOSE_THRESHOLD: int = 2
+
     def __init__(self, symbol: str, poll_interval_s: float = 2.0):
         import MetaTrader5 as mt5  # noqa: N813
         self._mt5 = mt5
@@ -213,6 +236,10 @@ class MT5OrderStream:
         self._poll_interval = poll_interval_s
         self._handlers: list[Callable[[OrderEvent], None]] = []
         self._known_positions: dict[int, dict] = {}
+        # Per-ticket count of consecutive polls where the ticket was absent.
+        # Incremented on each empty/missing poll; reset to 0 when ticket
+        # reappears. Used by _poll_once to defer the synthetic close.
+        self._missing_ticket_streaks: dict[int, int] = {}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -291,31 +318,47 @@ class MT5OrderStream:
                     timestamp=datetime.now(tz=timezone.utc),
                 ))
 
-        # Disappeared positions -> close
+        # Disappeared positions -> close. Defer the synthetic close until
+        # the ticket has been missing for N consecutive polls so a transient
+        # empty positions_get (broker blip) doesn't generate phantom
+        # close+re-fill pairs in order_events (audit H2).
+        new_known = dict(current)
         for ticket, info in self._known_positions.items():
-            if ticket not in current:
-                side = "buy" if info["type"] == 0 else "sell"
-                vol = info["volume"]
-                # Pull the real close price from MT5 history. The poll-based
-                # ``price_current`` we cached can be 2-4 seconds stale -- enough
-                # to misreport realized P&L on every TP/SL fill. The history
-                # deal carries the broker's actual fill price.
-                close_price = _close_price_from_history(
-                    self._mt5, ticket, fallback=info["price_current"],
-                )
-                self._emit(OrderEvent(
-                    order_id=str(ticket),
-                    event_type="close",
-                    symbol=info["symbol"],
-                    side=side,
-                    qty=vol,
-                    filled_qty=vol,
-                    filled_avg_price=close_price,
-                    status="filled",
-                    timestamp=datetime.now(tz=timezone.utc),
-                ))
+            if ticket in current:
+                # Reappearance — reset any prior missing streak.
+                self._missing_ticket_streaks.pop(ticket, None)
+                continue
+            streak = self._missing_ticket_streaks.get(ticket, 0) + 1
+            if streak < self._MISSING_TICKET_CLOSE_THRESHOLD:
+                # Tolerate the absence; keep the ticket in known so a later
+                # reappearance doesn't trigger a phantom fill.
+                self._missing_ticket_streaks[ticket] = streak
+                new_known[ticket] = info
+                continue
+            # Threshold reached — treat as a real close.
+            side = "buy" if info["type"] == 0 else "sell"
+            vol = info["volume"]
+            # Pull the real close price from MT5 history. The poll-based
+            # ``price_current`` we cached can be 2-4 seconds stale -- enough
+            # to misreport realized P&L on every TP/SL fill. The history
+            # deal carries the broker's actual fill price.
+            close_price = _close_price_from_history(
+                self._mt5, ticket, fallback=info["price_current"],
+            )
+            self._emit(OrderEvent(
+                order_id=str(ticket),
+                event_type="close",
+                symbol=info["symbol"],
+                side=side,
+                qty=vol,
+                filled_qty=vol,
+                filled_avg_price=close_price,
+                status="filled",
+                timestamp=datetime.now(tz=timezone.utc),
+            ))
+            self._missing_ticket_streaks.pop(ticket, None)
 
-        self._known_positions = current
+        self._known_positions = new_known
 
     def _emit(self, event: OrderEvent) -> None:
         for h in self._handlers:

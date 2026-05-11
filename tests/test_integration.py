@@ -68,7 +68,8 @@ def test_full_pipeline_config_to_labels(tmp_db, realistic_bars):
 
     # 1. Load config
     config = load_config()
-    assert config["model"]["type"] == "lightgbm"
+    # model.type was removed as dead config; LightGBM hardcoded.
+    assert "model" in config and "path" in config["model"]
 
     # 2. Store bars in DB (simulating backfill)
     db = Database(tmp_db)

@@ -15,7 +15,6 @@ broker:
                                    # funded accounts drop the suffix to plain US500.
     timeframe: M15
     server: FTMO-Demo
-    account_type: swing
     contract_size_per_lot: 1.0
     bar_poll_interval_s: 5
     order_poll_interval_s: 2
@@ -156,7 +155,6 @@ data:
   auto_adjust: false
 
 model:
-  type: lightgbm
   # run_training.py promotes the latest passing fold to this stable path atomically.
   # Pointing at models_gspc_full_kelly/ — the ^GSPC model retrained at full-Kelly
   # sizing (kelly_fraction=1.0, max_position_pct=0.30 in execution config).
@@ -193,7 +191,6 @@ model:
   # while still demanding meaningfully stronger conviction.
   flat_zone_atr_max_scale: 2.0
   flat_zone_bps: 10
-  lookback_bars: 100
   # Label horizon (trading days). 4 = swing-trade horizon — matches the macro
   # cross-asset features (VIX/TLT/HYG/DXY) which carry signal at multi-day
   # timescales. With force_close_eod=false in live, trades hold up to ~4 days
@@ -323,15 +320,6 @@ risk:
   # cap before a stop fires. False: leave the position running; stops still fire.
   flatten_on_halt: true
 
-alerts:
-  on_trade: true
-  on_error: true
-  daily_summary: true
-  daily_summary_time: "16:15"
-
-dashboard:
-  port: 8501
-
 news:
   enabled: true
   block_minutes_before: 30
@@ -350,6 +338,29 @@ live:
   market_open: "09:30"
   market_close: "16:00"
   timezone: "US/Eastern"
+  # Audit H9: these keys were previously read by live_loop.py with hardcoded
+  # defaults but absent from settings.yaml — operator had no way to tune them.
+  # Documenting here so the runtime values match what's visible.
+  # bar_refresh_window_days: how many days of bars to refetch on each tick.
+  # Default 2 handles typical mid-week gaps; raise during recovery from
+  # multi-day outages.
+  bar_refresh_window_days: 2
+  # bar_buffer_size: in-memory ring buffer for the latest bars. 128 covers
+  # ~3 trading days at 15-min cadence — enough for trailing-stop trace.
+  bar_buffer_size: 128
+  # max_notional_pct: ENTRY-time notional cap (separate from
+  # execution.max_position_pct which is the post-Kelly sizing ceiling).
+  # Default in code was 0.10; raised to 0.30 here to match
+  # execution.max_position_pct so the YAML and code agree.
+  max_notional_pct: 0.30
+  # failure_escalate_at: tick failures (signal fetch / order submission)
+  # that escalate to a Discord error after this many consecutive misses.
+  failure_escalate_at: 5
+  # order_fill_timeout_s: max seconds to wait for a market order to fill
+  # before treating it as a non-fill and skipping the commit.
+  order_fill_timeout_s: 5.0
+  order_poll_interval_s: 0.5
+  order_cancel_grace_s: 2.0
   # Calendar days of daily history to fetch each tick. Must be large enough that
   # MultiTickerFetcher returns >= 200 trading days so the regime classifier's
   # SMA-200 (live_loop._compute_regime) can compute. 365 calendar days yields

@@ -94,6 +94,23 @@ class BTCTrendRunner:
         btc_cfg = config["broker"]["btc"]
         self._symbol: str = btc_cfg["symbol"]
         self._timeframe: str = btc_cfg.get("timeframe", "D1")
+        # Audit H8: BTC defaults below match the PRE-2026-05-03 SLOW config
+        # (0.10, 3.0, 50, 200). The live config flipped to FAST values (0.15,
+        # 2.0, 5, 75) but if a stale settings.yaml is missing a key, this bot
+        # would silently revert to the slow strategy. Warn loudly so the
+        # operator can fix the config rather than running a different
+        # strategy than intended.
+        _required_btc_keys = (
+            "position_size_pct", "atr_stop_mult", "fast_ma_window", "slow_ma_window",
+        )
+        _missing = [k for k in _required_btc_keys if k not in btc_cfg]
+        if _missing:
+            logger.warning(
+                "BTCTrendRunner: settings.yaml is missing %s — falling back to "
+                "PRE-FX_DBL_BTC15 defaults. Bot will trade the OLD slow-config "
+                "strategy until settings.yaml is repaired.",
+                _missing,
+            )
         self._position_size_pct: float = float(btc_cfg.get("position_size_pct", 0.10))
         self._atr_stop_mult: float = float(btc_cfg.get("atr_stop_mult", 3.0))
         self._fast_window: int = int(btc_cfg.get("fast_ma_window", 50))
@@ -140,6 +157,14 @@ class BTCTrendRunner:
         # consecutive failures (~3 monitor intervals) to give the broker time
         # to recover from a brief disconnect without halting on every blip.
         self._ftmo_consecutive_fetch_failures: int = 0
+        # Consecutive failures of _get_current_price() in stop-checking.
+        # If price keeps failing, ATR stop and inner-ring kill cannot fire —
+        # the bot would silently ride a real drawdown. Halt after N failures.
+        self._consecutive_price_fetch_failures: int = 0
+        # Consecutive raises in _check_mt5_connection's is_connected() call.
+        # A persistent exception here defeats the entire MT5-health watchdog
+        # (it just warns-and-returns). Halt after N consecutive raises.
+        self._consecutive_conn_check_failures: int = 0
 
         # Scheduler reference stored so _cmd_shutdown can stop it.
         self._scheduler = None
@@ -330,8 +355,31 @@ class BTCTrendRunner:
             return  # Already halted for another reason; nothing more to do.
         try:
             connected = self._broker.is_connected()
+            self._consecutive_conn_check_failures = 0
         except Exception as exc:
-            logger.warning("BTCTrendRunner: MT5 health check raised: %s", exc)
+            self._consecutive_conn_check_failures += 1
+            logger.warning(
+                "BTCTrendRunner: MT5 health check raised (%d consecutive): %s",
+                self._consecutive_conn_check_failures, exc,
+            )
+            if self._consecutive_conn_check_failures >= 3:
+                # Persistent is_connected() raise means the watchdog itself
+                # is broken — we can't trust subsequent ticks. Fail-closed.
+                logger.error(
+                    "BTCTrendRunner: %d consecutive MT5 health-check raises "
+                    "— halting fail-closed.",
+                    self._consecutive_conn_check_failures,
+                )
+                try:
+                    self._notifier.send_error(
+                        f"BTC bot: {self._consecutive_conn_check_failures} "
+                        f"consecutive MT5 health-check raises (last: {exc}). "
+                        "Halting fail-closed.",
+                        context="btc_mt5_health_raise",
+                    )
+                except Exception:
+                    logger.exception("notifier failed on conn-check-fail halt")
+                self._set_halted()
             return
         if not connected:
             logger.error(
@@ -477,10 +525,32 @@ class BTCTrendRunner:
             current_price = self._get_current_price()
         except Exception as exc:
             logger.error("BTCTrendRunner: price fetch failed: %s", exc)
-            return
+            current_price = None
 
         if current_price is None:
+            self._consecutive_price_fetch_failures += 1
+            if self._consecutive_price_fetch_failures >= 3:
+                # Stops cannot fire without a current price; we'd silently
+                # ride a real drawdown. Fail-closed by halting.
+                logger.error(
+                    "BTCTrendRunner: %d consecutive price fetch failures — "
+                    "halting fail-closed (stops cannot evaluate).",
+                    self._consecutive_price_fetch_failures,
+                )
+                try:
+                    self._notifier.send_error(
+                        f"BTC bot: {self._consecutive_price_fetch_failures} "
+                        "consecutive price-fetch failures. Stops cannot fire. "
+                        "Halting fail-closed. Operator must clear halt after "
+                        "broker recovers.",
+                        context="btc_price_fetch_fail",
+                    )
+                except Exception:
+                    logger.exception("notifier failed on price-fetch-fail halt")
+                self._set_halted()
             return
+        # Successful fetch resets the counter.
+        self._consecutive_price_fetch_failures = 0
 
         # H2: inner-ring kill switch — fire before ATR stop in extreme moves.
         # Computes unrealized loss as fraction of position notional; closes
@@ -639,6 +709,16 @@ class BTCTrendRunner:
                 )
                 return
 
+        # Record pending-entry intent BEFORE the broker round-trip so a
+        # concurrent forex/equity cap check sees BTC's in-flight notional
+        # (audit finding H1). Cleared after success or failure below.
+        from src.risk.combined_exposure import (
+            record_pending_entry, clear_pending_entry,
+        )
+        record_pending_entry(self._state._db,
+                             provider=self._state._provider,
+                             size_pct=self._position_size_pct)
+
         try:
             order = self._broker.submit_order(
                 side="buy",
@@ -649,6 +729,7 @@ class BTCTrendRunner:
                 tp=None,
             )
         except Exception as exc:
+            clear_pending_entry(self._state._db, provider=self._state._provider)
             from src.broker.adapter import MarketClosedError
             if isinstance(exc, MarketClosedError):
                 # FTMO crypto can close briefly for daily maintenance / holidays.
@@ -686,6 +767,9 @@ class BTCTrendRunner:
                 "sl_price": sl_price,
             }
             self._persist_position()
+        # Real position now persisted; clear the pending intent so the next
+        # cap read sees only the persisted row (not double-counted).
+        clear_pending_entry(self._state._db, provider=self._state._provider)
 
         self._notifier.send_trade({
             "bot": "BTC",
@@ -1297,12 +1381,22 @@ class BTCTrendRunner:
         return True
 
     def _set_halted(self) -> None:
-        """Persist the halt flag to the KV store and set in-memory flag."""
-        self._halted = True
+        """Persist the halt flag to the KV store, then set the in-memory flag.
+
+        Persist-first ordering (audit M6): a crash between in-memory-set and
+        DB-write would lose the halt — restart rehydrates as un-halted and
+        resumes trading. Writing the DB first ensures the halt survives any
+        crash before it's reflected in-memory; the brief window where the
+        DB says halted but memory doesn't is safe (only WORSE direction
+        for trading would be unsafe).
+        """
         try:
             self._state.set_state(_HALTED_KEY, "1")
         except Exception as exc:
             logger.error("BTCTrendRunner: could not persist halt flag: %s", exc)
+        # Set after persist so an exception path doesn't leave the bot
+        # in an in-memory-halted-but-not-saved state.
+        self._halted = True
 
     # ------------------------------------------------------------------
     # Bar / price fetching
@@ -1378,7 +1472,14 @@ class BTCTrendRunner:
             return bars, False
 
     def _get_current_price(self) -> float | None:
-        """Return the current BTC price from the broker position or last bar."""
+        """Return the current BTC price from the broker position or last bar.
+
+        Bar fallback rejects bars older than 2 hours (audit M14): during a
+        weekend/maintenance window the last H1 bar could be many hours
+        stale, and using its close for stop-checks would let the bot stay
+        open through a real drawdown without firing the inner-kill or
+        ATR stop. None signals 'don't make stop decisions this tick'.
+        """
         try:
             pos = self._broker.get_position(self._symbol)
             if pos is not None and pos.current_price:
@@ -1386,7 +1487,7 @@ class BTCTrendRunner:
         except Exception:
             pass
 
-        # Fall back to latest bar close.
+        # Fall back to latest bar close, but only if it's fresh.
         try:
             start = datetime.now(timezone.utc) - timedelta(hours=2)
             bars = self._broker.get_bars(
@@ -1395,6 +1496,23 @@ class BTCTrendRunner:
                 start=start,
             )
             if bars is not None and len(bars) > 0:
+                # Validate freshness — bars indexed by close time. If the
+                # latest bar close is older than 2 hours, treat as missing.
+                last_idx = bars.index[-1]
+                if hasattr(last_idx, "to_pydatetime"):
+                    last_dt = last_idx.to_pydatetime()
+                else:
+                    last_dt = last_idx
+                if last_dt is not None and getattr(last_dt, "tzinfo", None) is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                if last_dt is not None:
+                    age_s = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                    if age_s > 2 * 3600:
+                        logger.warning(
+                            "BTCTrendRunner: latest H1 bar is %.0fs stale "
+                            "(>2h) — refusing to use for stop checks", age_s,
+                        )
+                        return None
                 return float(bars["close"].iloc[-1])
         except Exception as exc:
             logger.warning("BTCTrendRunner: could not fetch current price: %s", exc)
@@ -1555,11 +1673,32 @@ class BTCTrendRunner:
         # Try the canonical equity-bot baseline first. Build a transient
         # FTMOStateStore scoped to provider="mt5" (the equity bot's
         # provider) to read its persisted value.
+        #
+        # Freshness guard (audit H4): the equity bot writes its baseline at
+        # 17:00 Prague; we run at 17:01. If the equity bot is delayed
+        # (Streamlit holding a read lock, GC pause, scheduler misfire), a
+        # plain read would return YESTERDAY's value and silently install
+        # a wrong floor. Retry up to a few seconds while the value is stale.
+        import time as _time
         equity: float | None = None
         try:
             from src.risk.ftmo_compliance import FTMOStateStore as _Store
             equity_store = _Store(self._state._db, provider="mt5")
-            equity = equity_store.load_prev_day_close()
+            # Accept the read if the update was within the last 600 seconds
+            # (10 minutes — comfortably covers an on-time 17:00 write plus
+            # any reasonable scheduler jitter).
+            for _attempt in range(5):
+                equity, age = equity_store.load_prev_day_close_with_age()
+                if equity is not None and (age is None or age < 600.0):
+                    break
+                logger.warning(
+                    "BTCTrendRunner: equity-bot baseline stale (age=%s) — "
+                    "retrying in 1s (attempt %d/5)",
+                    f"{age:.0f}s" if age is not None else "unknown",
+                    _attempt + 1,
+                )
+                _time.sleep(1.0)
+                equity = None  # force fallback if loop exhausts without fresh value
         except Exception as exc:
             logger.warning(
                 "BTCTrendRunner: could not read equity-bot baseline: %s — "

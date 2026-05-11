@@ -70,7 +70,9 @@ def test_order_stream_detects_position_close(mock_mt5):
         type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
         price_current=5500.0, profit=0.0, magic=12345,
     )
-    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # Two empty polls required to confirm the close (audit H2 transient-blip
+    # tolerance via _MISSING_TICKET_CLOSE_THRESHOLD=2).
+    mock_mt5.positions_get.side_effect = [(pos,), (), ()]
     mock_mt5.history_orders_get.return_value = ()
     mock_mt5.history_deals_get.return_value = ()
 
@@ -79,6 +81,7 @@ def test_order_stream_detects_position_close(mock_mt5):
     stream.subscribe(events.append)
     stream._poll_once()
     stream._poll_once()
+    stream._poll_once()  # 2 empty polls required to confirm close
 
     assert any(e.event_type == "close" for e in events)
 
@@ -99,7 +102,9 @@ def test_order_stream_close_uses_history_deal_price(mock_mt5):
         type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
         price_current=5500.0, profit=0.0, magic=12345,
     )
-    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # Two empty polls required to confirm the close (audit H2 transient-blip
+    # tolerance via _MISSING_TICKET_CLOSE_THRESHOLD=2).
+    mock_mt5.positions_get.side_effect = [(pos,), (), ()]
     # The OUT deal that closed the position -- broker actually filled at 5520.0,
     # which differs from the last-polled price_current of 5500.0.
     out_deal = SimpleNamespace(
@@ -114,6 +119,7 @@ def test_order_stream_close_uses_history_deal_price(mock_mt5):
     stream.subscribe(events.append)
     stream._poll_once()
     stream._poll_once()
+    stream._poll_once()  # 2 empty polls required to confirm close
 
     close_ev = next(e for e in events if e.event_type == "close")
     assert close_ev.filled_avg_price == pytest.approx(5520.0)
@@ -130,7 +136,9 @@ def test_order_stream_close_falls_back_when_history_empty(mock_mt5):
         type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
         price_current=5510.0, profit=10.0, magic=12345,
     )
-    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # Two empty polls required to confirm the close (audit H2 transient-blip
+    # tolerance via _MISSING_TICKET_CLOSE_THRESHOLD=2).
+    mock_mt5.positions_get.side_effect = [(pos,), (), ()]
     mock_mt5.history_deals_get.return_value = ()
 
     from src.broker.mt5_stream import MT5OrderStream
@@ -138,6 +146,7 @@ def test_order_stream_close_falls_back_when_history_empty(mock_mt5):
     stream.subscribe(events.append)
     stream._poll_once()
     stream._poll_once()
+    stream._poll_once()  # 2 empty polls required to confirm close
 
     close_ev = next(e for e in events if e.event_type == "close")
     assert close_ev.filled_avg_price == pytest.approx(5510.0)
@@ -151,7 +160,9 @@ def test_order_stream_close_handles_history_none(mock_mt5):
         type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
         price_current=5505.0, profit=5.0, magic=12345,
     )
-    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # Two empty polls required to confirm the close (audit H2 transient-blip
+    # tolerance via _MISSING_TICKET_CLOSE_THRESHOLD=2).
+    mock_mt5.positions_get.side_effect = [(pos,), (), ()]
     mock_mt5.history_deals_get.return_value = None
 
     from src.broker.mt5_stream import MT5OrderStream
@@ -159,6 +170,7 @@ def test_order_stream_close_handles_history_none(mock_mt5):
     stream.subscribe(events.append)
     stream._poll_once()
     stream._poll_once()
+    stream._poll_once()  # 2 empty polls required to confirm close
 
     close_ev = next(e for e in events if e.event_type == "close")
     assert close_ev.filled_avg_price == pytest.approx(5505.0)
@@ -175,7 +187,9 @@ def test_order_stream_close_picks_latest_out_deal_when_multiple(mock_mt5):
         type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
         price_current=5505.0, profit=0.0, magic=12345,
     )
-    mock_mt5.positions_get.side_effect = [(pos,), ()]
+    # Two empty polls required to confirm the close (audit H2 transient-blip
+    # tolerance via _MISSING_TICKET_CLOSE_THRESHOLD=2).
+    mock_mt5.positions_get.side_effect = [(pos,), (), ()]
     in_deal = SimpleNamespace(
         ticket=1, position_id=555, entry=DEAL_ENTRY_IN,
         type=0, price=5500.0, volume=0.20, profit=0.0, time=1714060000,
@@ -195,6 +209,7 @@ def test_order_stream_close_picks_latest_out_deal_when_multiple(mock_mt5):
     stream.subscribe(events.append)
     stream._poll_once()
     stream._poll_once()
+    stream._poll_once()  # 2 empty polls required to confirm close
 
     close_ev = next(e for e in events if e.event_type == "close")
     assert close_ev.filled_avg_price == pytest.approx(5525.0)
@@ -319,3 +334,68 @@ def test_order_stream_run_returns_when_stopped(mock_mt5):
     stream.stop()
     t.join(timeout=2.0)
     assert not t.is_alive()
+
+
+# ---------------------------------------------------------------------------
+# Phantom-close protection (audit H2: transient empty positions_get)
+# ---------------------------------------------------------------------------
+
+
+def test_order_stream_does_not_emit_close_on_single_empty_poll(mock_mt5):
+    """A transient empty positions_get poll (broker reconnect blip, etc.) must
+    NOT emit a synthetic close+re-fill pair. Audit H2: previously
+    `_known_positions = current` was unconditional, so any single empty
+    response would generate a phantom round-trip in order_events."""
+    events = []
+    pos = SimpleNamespace(
+        ticket=777, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=0.0, magic=12345,
+    )
+    # Poll 1: position present. Poll 2: empty (transient). Poll 3: position back.
+    mock_mt5.positions_get.side_effect = [(pos,), (), (pos,)]
+    mock_mt5.history_deals_get.return_value = None
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()  # fill
+    stream._poll_once()  # transient empty — must NOT emit close
+    stream._poll_once()  # position back — must NOT emit a second fill
+
+    close_events = [e for e in events if e.event_type == "close"]
+    fill_events = [e for e in events if e.event_type == "fill"]
+    assert close_events == [], (
+        f"Single empty poll must not synthesize a close, got: "
+        f"{[(e.event_type, e.order_id) for e in events]}"
+    )
+    assert len(fill_events) == 1, (
+        f"Expected exactly one fill (the initial open), got {len(fill_events)}"
+    )
+
+
+def test_order_stream_emits_close_after_threshold_empty_polls(mock_mt5):
+    """When a ticket is absent for N consecutive polls, the position has
+    really closed. Emit the close then. Threshold defaults to 3 polls."""
+    events = []
+    pos = SimpleNamespace(
+        ticket=888, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=0.0, magic=12345,
+    )
+    mock_mt5.positions_get.side_effect = [(pos,), (), (), ()]
+    mock_mt5.history_deals_get.return_value = None
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._poll_once()  # fill
+    stream._poll_once()  # missing 1
+    stream._poll_once()  # missing 2
+    stream._poll_once()  # missing 3 -> close fires
+
+    close_events = [e for e in events if e.event_type == "close"]
+    assert len(close_events) == 1, (
+        f"Expected exactly one close after threshold empty polls, got: "
+        f"{[(e.event_type, e.order_id) for e in events]}"
+    )

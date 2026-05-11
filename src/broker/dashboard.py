@@ -1005,13 +1005,17 @@ def _render_action_panel(
         with st.container(border=True):
             st.markdown("<p class='styled-subheader'>Ops</p>",
                         unsafe_allow_html=True)
-            st.caption("Reload model from disk, refresh calendar, reconcile state ↔ broker.")
+            st.caption("Reload model from disk, reconcile state ↔ broker. "
+                       "Calendar refresh is manual (gov-direct workflow).")
             if st.button("Reload Model", use_container_width=True, key="ops_reload"):
+                # Model reload is equity-bot-only (LightGBM model not shared
+                # with BTC/forex), so unicast is correct here.
                 cid = bus.submit("reload_model"); st.success(f"Reload submitted (#{cid})")
-            if st.button("Refresh Calendar", use_container_width=True, key="ops_cal"):
-                cid = bus.submit("refresh_calendar"); st.success(f"Refresh submitted (#{cid})")
             if st.button("Reconcile", use_container_width=True, key="ops_reconcile"):
-                cid = bus.submit("reconcile"); st.success(f"Reconcile submitted (#{cid})")
+                # Broadcast to all three bots — each has its own reconcile
+                # handler that verifies state vs. broker.
+                ids = _broadcast(bus, "reconcile")
+                st.success(f"Reconcile submitted to all bots (#{', #'.join(str(i) for i in ids)})")
     with g4:
         with st.container(border=True):
             _render_danger_card()
@@ -1909,8 +1913,12 @@ def _render_basic_action_row(
     with a2:
         if st.button("✕  Close Position", use_container_width=True,
                      disabled=not has_position, key="basic_close"):
-            cid = bus.submit("close_position")
-            st.success(f"Close submitted (#{cid})")
+            # Broadcast to all three bots. Previously this defaulted to
+            # target="equity" (control_bus.submit default), silently leaving
+            # BTC and forex untouched — an operator-trust violation in the
+            # worst possible moment (stress flatten).
+            ids = _broadcast(bus, "close_position")
+            st.success(f"Close submitted to all bots (#{', #'.join(str(i) for i in ids)})")
     with a3:
         if st.button("☠  KILL SWITCH", use_container_width=True,
                      type="primary", key="basic_kill"):
@@ -1922,8 +1930,10 @@ def _render_basic_action_row(
     pause_label = "▶ Resume Trading" if paused else "⏸ Pause Trading"
     pause_cmd = "resume" if paused else "pause"
     if st.button(pause_label, use_container_width=False, key="basic_pause"):
-        cid = bus.submit(pause_cmd)
-        st.success(f"{pause_cmd.title()} submitted (#{cid})"); st.rerun()
+        # Same as close_position above: broadcast to all bots, not equity-only.
+        ids = _broadcast(bus, pause_cmd)
+        st.success(f"{pause_cmd.title()} submitted to all bots (#{', #'.join(str(i) for i in ids)})")
+        st.rerun()
 
 
 def _render_basic_view(

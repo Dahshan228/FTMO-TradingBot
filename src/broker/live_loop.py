@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.broker.adapter import BrokerAdapter, BrokerAPIError, Order
+from src.broker.adapter import BrokerAdapter, BrokerAPIError, MarketClosedError, Order
 from src.broker.calendar_updater import CalendarUpdater, calendar_runway_days
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
@@ -60,6 +60,11 @@ def is_market_open(dt: datetime, market_open: str, market_close: str) -> bool:
 
 class LiveTradingLoop:
     """Drives the ExecutionEngine on a 15-minute schedule during market hours."""
+
+    # Number of consecutive get_account() failures the FTMO gate tolerates
+    # before pausing fail-closed. Mirrors BTC/forex bot thresholds so the
+    # three bots have symmetric defence on the same kind of broker blip.
+    _FTMO_FETCH_FAIL_LIMIT: int = 3
 
     def __init__(
         self,
@@ -212,6 +217,13 @@ class LiveTradingLoop:
         # date-based key meant intraday outages never accumulated past 1.
         self._fetch_last_failure_tick: int | None = None
         self._fetch_last_error: str | None = None
+        # FTMO equity-fetch failure counter. After _FTMO_FETCH_FAIL_LIMIT
+        # consecutive failures we can't confirm the FTMO floor; fail-closed
+        # by pausing. Mirrors the pattern BTC/forex bots use. Previously
+        # the equity bot warn-and-returned which was fail-OPEN (silent
+        # admit-all entries on broker outage); the deep audit flagged
+        # this asymmetry as a CRITICAL-severity defect.
+        self._ftmo_consecutive_fetch_failures: int = 0
 
         # Rolling intraday bar buffer — avoids re-fetching full lookback each tick.
         # Populated on first tick, then topped up with a short trailing window or
@@ -1088,8 +1100,27 @@ class LiveTradingLoop:
             return
         try:
             equity = self.broker.get_account().equity
+            self._ftmo_consecutive_fetch_failures = 0
         except Exception as e:
-            logger.warning(f"FTMO gate: get_account failed, skipping check: {e}")
+            self._ftmo_consecutive_fetch_failures += 1
+            logger.error(
+                f"FTMO gate: get_account failed ({self._ftmo_consecutive_fetch_failures} "
+                f"consecutive): {e}"
+            )
+            if self._ftmo_consecutive_fetch_failures >= self._FTMO_FETCH_FAIL_LIMIT:
+                # Cannot confirm FTMO floor; fail-closed by pausing. Operator
+                # clears pause after broker recovers.
+                try:
+                    self._notifier.send_error(
+                        f"Equity bot FTMO gate: {self._ftmo_consecutive_fetch_failures} "
+                        f"consecutive equity-fetch failures (last: {e}). Pausing "
+                        "fail-closed — clear pause after broker recovers.",
+                        context="equity_ftmo_fetch_fail",
+                    )
+                except Exception:
+                    logger.exception("notifier failed on FTMO fetch-fail halt")
+                self._pause_reason = "ftmo_fetch_fail"
+                self._set_paused(True)
             return
 
         if not self._ftmo_compliance.check_overall_limit(equity):
@@ -2128,11 +2159,52 @@ class LiveTradingLoop:
                 if qty <= 0:
                     logger.warning(f"Quantized size below minimum -- skipping entry. action.size={action.size}")
                     return None
-                order = self._broker.submit_order(
-                    side=action.action,
-                    qty=qty,
-                    symbol=self._symbol,
-                )
+                # Record pending-entry intent BEFORE the broker round-trip so
+                # concurrent BTC/forex cap checks see equity's in-flight
+                # notional (audit finding H1). Best-effort: if state isn't
+                # accessible (mocked tests / DB blip) we proceed without the
+                # intent — the cap check just falls back to its pre-fix
+                # behavior, no worse than before.
+                _intent_provider = None
+                try:
+                    from src.risk.combined_exposure import (
+                        record_pending_entry, clear_pending_entry,
+                    )
+                    _intent_provider = self._state._provider
+                    record_pending_entry(
+                        self._state._db,
+                        provider=_intent_provider,
+                        size_pct=_capped_size_frac,
+                    )
+                except Exception as _exc:
+                    logger.warning(
+                        "Could not record pending-entry intent: %s — "
+                        "proceeding without intent guard", _exc,
+                    )
+                    _intent_provider = None
+                def _clear_intent_safe() -> None:
+                    if _intent_provider is None:
+                        return
+                    try:
+                        clear_pending_entry(self._state._db, provider=_intent_provider)
+                    except Exception:
+                        logger.warning("Could not clear pending-entry intent", exc_info=True)
+                try:
+                    order = self._broker.submit_order(
+                        side=action.action,
+                        qty=qty,
+                        symbol=self._symbol,
+                    )
+                except MarketClosedError:
+                    _clear_intent_safe()
+                    # CFD maintenance window or unexpected broker close —
+                    # quiet skip, matching BTC/forex behavior. Avoid
+                    # Discord-spam since the next bar/tick will retry.
+                    logger.info("Equity entry skipped — market closed")
+                    return None
+                except Exception:
+                    _clear_intent_safe()
+                    raise
                 logger.info(f"Order submitted: {action.action} {qty} {self._symbol} — {order.status}")
                 final = self._wait_for_fill(order)
                 if final.status != "filled":
@@ -2170,6 +2242,8 @@ class LiveTradingLoop:
                 self._last_entry_broker_ref = (
                     str(order.id) if order.id is not None else None
                 )
+                # Real position persisted upstream; clear the pending intent.
+                _clear_intent_safe()
                 self._notifier.send_trade({
                     "side": action.action,
                     "entry_price": fill_price,
@@ -2512,6 +2586,16 @@ class LiveTradingLoop:
             )
         except Exception as exc:
             logger.exception(f"flatten-on-halt: submit_order failed: {exc}")
+            try:
+                self._notifier.send_error(
+                    f"FLATTEN-ON-HALT FAILED — submit_order raised: {exc}. "
+                    f"Position remains open ({pos.qty} {self._symbol}) past "
+                    f"halt threshold (reason={halt_reason}). MANUAL "
+                    "INTERVENTION REQUIRED.",
+                    context="flatten_on_halt_failed",
+                )
+            except Exception:
+                logger.exception("notifier failed on flatten_on_halt_failed alert")
             return False
         final = self._wait_for_fill(order)
         if final.status != "filled":
@@ -2519,6 +2603,16 @@ class LiveTradingLoop:
                 f"flatten-on-halt close did not fill ({final.status}, "
                 f"{final.filled_qty}/{pos.qty}) — position may remain open"
             )
+            try:
+                self._notifier.send_error(
+                    f"FLATTEN-ON-HALT DID NOT FILL — order status={final.status}, "
+                    f"filled={final.filled_qty}/{pos.qty}. Position {pos.qty} "
+                    f"{self._symbol} remains open past halt threshold "
+                    f"(reason={halt_reason}). MANUAL INTERVENTION REQUIRED.",
+                    context="flatten_on_halt_failed",
+                )
+            except Exception:
+                logger.exception("notifier failed on flatten_on_halt_failed alert")
             return False
         fill_price = (
             final.filled_avg_price if final.filled_avg_price else pos.avg_entry_price
@@ -3290,9 +3384,25 @@ class LiveTradingLoop:
             logger.info(f"Calendar refreshed: {n} events for {today}..{horizon}")
             if n == 0:
                 self._notifier.send_error(
-                    "Provider returned no events; calendar not updated",
+                    "Provider returned no events; calendar not updated — "
+                    "if using gov-direct workflow, refresh "
+                    "config/economic_calendar.json manually from Fed/BLS/"
+                    "BEA/ECB/BoJ/BoE sources (see StaticFileProvider "
+                    "docstring for URLs).",
                     context="weekly_calendar_refresh",
                 )
+                # Still check runway here so the operator sees the same
+                # 'manually refresh' hint when the file is fully expired
+                # (n==0 short-circuited before, hiding the actionable hint).
+                news_cfg = self._config.get("news", {}) if hasattr(self._config, "get") else {}
+                cal_path = news_cfg.get("calendar_path") if isinstance(news_cfg, dict) else None
+                if cal_path:
+                    runway = calendar_runway_days(cal_path, today)
+                    if runway < 0:
+                        logger.error(
+                            "Calendar appears fully expired (no future events). "
+                            "Refresh from gov sources urgently."
+                        )
                 return
             self._clear_repeated_failure("weekly_calendar_refresh")
 
@@ -4304,14 +4414,21 @@ class LiveTradingLoop:
         )
         return msg
 
+    # Sustained reconcile drift counts toward an automatic pause. Audit M3:
+    # equity bot previously only alerted indefinitely while BTC/forex bots
+    # halt on mismatch on startup. After this many consecutive drift
+    # detections the equity bot pauses so the operator can investigate.
+    _RECONCILE_DRIFT_PAUSE_LIMIT: int = 4
+
     def _auto_reconcile(self) -> None:
-        """Periodic parity check — alerts on drift without halting the loop.
+        """Periodic parity check — alerts on drift; pauses after K sustained drifts.
 
         Runs every ~30 min. Halting on every transient mismatch would starve
-        valid trading during partial-fill windows; an alert lets the operator
-        investigate while the loop's own fill-reconciliation logic attempts
-        a clean recovery. Repeated-failure escalation kicks in if drift
-        persists across multiple ticks.
+        valid trading during partial-fill windows. The first few drift
+        detections only alert (operator can investigate without disrupting
+        trading); after _RECONCILE_DRIFT_PAUSE_LIMIT consecutive drifts the
+        loop pauses fail-closed (audit M3 — BTC/forex bots already halt on
+        mismatch but the equity bot used to merely alert indefinitely).
         """
         try:
             in_sync, msg = self._reconcile_status(
@@ -4324,9 +4441,27 @@ class LiveTradingLoop:
             return
         if in_sync:
             self._clear_repeated_failure("auto_reconcile_drift")
+            self._reconcile_drift_streak = 0
             return
         logger.warning(f"auto_reconcile drift: {msg}")
         self._track_repeated_failure("auto_reconcile_drift", msg)
+        # Increment streak and pause if it's been drifting too long.
+        if not hasattr(self, "_reconcile_drift_streak"):
+            self._reconcile_drift_streak = 0
+        self._reconcile_drift_streak += 1
+        if self._reconcile_drift_streak >= self._RECONCILE_DRIFT_PAUSE_LIMIT and not self._paused:
+            try:
+                self._notifier.send_error(
+                    f"auto_reconcile drift persisted for "
+                    f"{self._reconcile_drift_streak} consecutive checks: {msg}. "
+                    "Pausing fail-closed — operator must investigate and "
+                    "resume manually.",
+                    context="auto_reconcile_persistent_drift",
+                )
+            except Exception:
+                logger.exception("notifier failed on persistent-drift pause")
+            self._pause_reason = "auto_reconcile_drift"
+            self._set_paused(True)
 
     def _cmd_shutdown(self, cmd: Command) -> str:
         self._stop_requested = True

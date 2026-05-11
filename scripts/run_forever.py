@@ -135,14 +135,38 @@ def main() -> int:
     config = load_config()
     db_path = config["data"]["db_path"]
 
+    # Refuse to start if another supervisor is already alive for this DB.
+    # Two simultaneous supervisors -> two live loops trading the same
+    # account, racing on the SQLite positions table (audit H3).
+    try:
+        from src.broker.job_manager import _pid_alive
+        _db = Database(db_path)
+        _db.create_tables()
+        existing_pid_raw = _db.get_state("supervisor_pid")
+        if existing_pid_raw:
+            try:
+                existing_pid = int(existing_pid_raw)
+            except (TypeError, ValueError):
+                existing_pid = None
+            if existing_pid and existing_pid != os.getpid() and _pid_alive(existing_pid):
+                logger.error(
+                    "Another supervisor is already running (pid=%d). "
+                    "Refusing to start a second instance — two supervisors "
+                    "would spawn two live loops racing on the same DB. "
+                    "Stop the existing supervisor (via dashboard or PID) "
+                    "before starting a new one.",
+                    existing_pid,
+                )
+                return 2
+    except Exception as exc:
+        logger.warning(f"Could not check existing supervisor PID: {exc}")
+
     # Publish supervisor PID to state so the dashboard can manage processes
     # the user started manually from a terminal (not just dashboard-spawned
     # ones). job_manager.stop_supervisor reads SUPERVISOR_PID_KEY; without
     # this write, manually-started supervisors are invisible to the Stop
     # button — explaining the "stop bot still says LIVE" report.
     try:
-        _db = Database(db_path)
-        _db.create_tables()
         _db.set_state("supervisor_pid", str(os.getpid()))
         _db.set_state("supervisor_started_at", datetime.now(timezone.utc).isoformat())
     except Exception as exc:

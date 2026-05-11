@@ -28,8 +28,17 @@ Design notes:
 import json
 import logging
 import math
+import time
 
 logger = logging.getLogger(__name__)
+
+# TTL for a pending-entry intent. The intent must survive the broker
+# round-trip (typically <5s on MT5 market orders) but not so long that a
+# crashed bot leaves a phantom intent blocking entries indefinitely. 30s
+# is a comfortable upper bound for normal broker latency and short enough
+# that a stuck intent self-clears within a single monitoring interval.
+_PENDING_ENTRY_TTL_S: float = 30.0
+_PENDING_ENTRY_PREFIX: str = "pending_entry:"
 
 # Each bot persists its open position differently:
 #  - Equity bot (provider="mt5"): SQL ``positions`` table via StateManager.save_position;
@@ -95,7 +104,77 @@ def compute_combined_exposure_pct(
     # scanning all open pairs never double-counts ``this_size_pct``.
     combined += _read_forex_exposure_pct(db, equity)
 
+    # Pending-entry intents from other bots — in-flight notional that
+    # hasn't been persisted as a real position yet. Without this, two
+    # bots can both pass the cap check on parallel polls and both submit
+    # orders, putting total exposure over the cap (audit finding H1).
+    combined += _read_pending_intents_pct(db, exclude_provider=this_provider)
+
     return combined
+
+
+def record_pending_entry(db, provider: str, size_pct: float,
+                         ttl_seconds: float = _PENDING_ENTRY_TTL_S) -> None:
+    """Mark an in-flight entry of ``size_pct`` for ``provider``.
+
+    Call BEFORE submit_order so the broker round-trip can't be raced
+    by another bot's cap check. Expiry is set to ``now + ttl_seconds``
+    so a crashed caller doesn't leave a phantom intent that blocks
+    entries forever. Pair with ``clear_pending_entry`` on completion.
+    """
+    expires_at = time.time() + ttl_seconds
+    payload = json.dumps({"size_pct": float(size_pct), "expires_at": expires_at})
+    db.set_state(f"{_PENDING_ENTRY_PREFIX}{provider}", payload)
+
+
+def clear_pending_entry(db, provider: str) -> None:
+    """Remove ``provider``'s pending intent. Idempotent — safe to call
+    when no intent exists."""
+    db.set_state(f"{_PENDING_ENTRY_PREFIX}{provider}", "")
+
+
+def _read_pending_intents_pct(db, *, exclude_provider: str) -> float:
+    """Sum size_pct across pending intents from OTHER providers.
+
+    Expired intents (past expires_at) are skipped — they represent crashed
+    or aborted entries that should not block new entries. ``exclude_provider``
+    is the caller; we never count a bot's own pending intent against itself
+    (it's already represented by ``this_size_pct`` in the cap check).
+    """
+    if not hasattr(db, "list_state_keys"):
+        return 0.0
+    try:
+        keys = db.list_state_keys(_PENDING_ENTRY_PREFIX)
+    except Exception as exc:
+        logger.error(
+            "combined_exposure: pending-intent scan failed: %s — "
+            "fail-CLOSED (returning +inf so caller rejects entry)", exc,
+        )
+        return math.inf
+    now = time.time()
+    total = 0.0
+    for key in keys:
+        # key format: "pending_entry:{provider}"
+        provider = key[len(_PENDING_ENTRY_PREFIX):]
+        if provider == exclude_provider:
+            continue
+        raw = db.get_state(key)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+            expires_at = float(data.get("expires_at", 0.0))
+            if expires_at <= now:
+                continue  # Expired intent — ignore.
+            size_pct = float(data.get("size_pct", 0.0))
+            if size_pct > 0:
+                total += size_pct
+        except Exception as exc:
+            logger.warning(
+                "combined_exposure: could not parse pending intent %s: %s",
+                key, exc,
+            )
+    return total
 
 
 def _read_equity_exposure_pct(db) -> float:
@@ -255,10 +334,23 @@ def check_combined_exposure(
 
     ``allowed`` is True when the projected combined exposure is within the cap.
     ``combined_pct`` is always the computed value regardless of allowed status.
+
+    Special return ``combined_pct = math.inf`` signals a corruption-fail-closed
+    case (legacy forex row or read failure on a sibling provider). Callers
+    should treat that distinctly — it means trading is blocked fleet-wide
+    until an operator clears the corrupted state.
     """
     combined = compute_combined_exposure_pct(db, equity, this_provider, this_size_pct)
     allowed = combined <= cap_pct
-    if not allowed:
+    if math.isinf(combined):
+        logger.error(
+            "combined_exposure FAIL-CLOSED on corrupted state — entries "
+            "blocked fleet-wide until operator clears the offending row "
+            "(provider=%s asking, proposed=%.2f%%). Check WARN/ERROR "
+            "logs above for the specific corrupted key.",
+            this_provider, this_size_pct * 100,
+        )
+    elif not allowed:
         logger.warning(
             "combined_exposure cap breached: combined=%.2f%% cap=%.2f%% "
             "provider=%s proposed=%.2f%%",

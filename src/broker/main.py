@@ -330,6 +330,21 @@ def main() -> None:
             with open(exec_path) as f:
                 tuned_exec = _json.load(f)
             if isinstance(tuned_exec, dict) and tuned_exec:
+                # Audit H7: explicitly log every key that differs from the
+                # settings.yaml value before overwriting. Otherwise the
+                # operator looking at YAML sees one number but the runtime
+                # uses another (e.g. time_stop_bars 104 in YAML → 208 here).
+                yaml_exec = dict(config.get("execution", {}))
+                overrides = []
+                for k, v in tuned_exec.items():
+                    yaml_v = yaml_exec.get(k, "<unset>")
+                    if yaml_v != v:
+                        overrides.append(f"{k}: yaml={yaml_v} -> tuned={v}")
+                if overrides:
+                    logger.warning(
+                        "production_execution.json OVERRIDES settings.yaml: %s",
+                        "; ".join(overrides),
+                    )
                 config.setdefault("execution", {}).update(tuned_exec)
                 logger.info(
                     "Loaded tuned execution params: "

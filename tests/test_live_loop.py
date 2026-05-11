@@ -871,6 +871,59 @@ class TestFillAwareCommit:
         # Engine state cleared after the flatten.
         assert loop._engine.position is None
 
+    def test_flatten_on_halt_alerts_when_close_does_not_fill(self):
+        """When _flatten_on_halt_now's close order returns status != filled,
+        the position remains open past the FTMO halt threshold — that's a
+        CRITICAL operator-action moment. Previous behavior was log-and-return
+        (silent). The fix must send a Discord-style alert prominently labelled
+        as a manual-intervention event."""
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+        from src.broker.adapter import Order, BrokerPosition
+
+        config = _make_config()
+        config["risk"]["flatten_on_halt"] = True
+
+        adapter = MockAdapter(equity=100_000, fill_price=460.0)
+        adapter._positions["SPY"] = BrokerPosition(
+            symbol="SPY", qty=20, side="long",
+            avg_entry_price=475.0, current_price=460.0, unrealized_pnl=-300.0,
+        )
+
+        loop = self._make_loop(config, adapter)
+        loop._notifier.send_error = MagicMock()
+        # Short-circuit _wait_for_fill to return a stuck-open (not-filled) order.
+        # The order itself is irrelevant once _wait_for_fill is patched.
+        loop._wait_for_fill = MagicMock(return_value=Order(
+            id="unfilled-1", symbol="SPY", qty=20, side="sell",
+            status="pending_cancel", filled_avg_price=None, filled_qty=0,
+        ))
+        loop._engine.position = Position(
+            side="long", entry_price=475.0, entry_bar=0,
+            entry_time=datetime(2026, 4, 17, 10, 0), size=0.10,
+            stop_state=StopState.from_entry(
+                side="long", entry_price=475.0, atr=5.0,
+                atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+                trailing_stop_pct=0.015, partial_profit_pct=0.5,
+                partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+            ),
+        )
+
+        result = loop._flatten_on_halt_now(
+            datetime(2026, 4, 17, 10, 0), halt_reason="mtm_kill_switch"
+        )
+
+        assert result is False  # didn't fill
+        # The critical alert MUST fire — position is still open past halt.
+        alert_calls = [
+            c for c in loop._notifier.send_error.call_args_list
+            if c.kwargs.get("context") == "flatten_on_halt_failed"
+        ]
+        assert len(alert_calls) == 1, (
+            f"Expected flatten_on_halt_failed alert, got: "
+            f"{loop._notifier.send_error.call_args_list}"
+        )
+
     def test_mtm_daily_loss_halts_without_flatten_when_disabled(self):
         """flatten_on_halt=False: halt still fires but broker is untouched."""
         from src.execution.engine import Position

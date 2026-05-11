@@ -107,7 +107,14 @@ class StaticFileProvider(CalendarProvider):
                 continue
             if not (start <= d <= end):
                 continue
-            events.append(entry)
+            # Apply event-name normalization so hand-edited entries with
+            # provider-style names ("Fed Funds Rate", "Consumer Price Index")
+            # round-trip to canonical short forms ("FOMC Decision", "CPI")
+            # and consumers searching by canonical name don't miss them.
+            normalized = dict(entry)
+            if "event" in normalized:
+                normalized["event"] = normalize_event_name(normalized["event"])
+            events.append(normalized)
         return events
 
 

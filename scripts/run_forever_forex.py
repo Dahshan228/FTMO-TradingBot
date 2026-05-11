@@ -103,9 +103,28 @@ def main() -> int:
     config = load_config()
     db_path = config["data"]["db_path"]
 
+    # Refuse to start if another forex supervisor is already alive (audit H3).
     try:
+        from src.broker.job_manager import _pid_alive
         _db = Database(db_path)
         _db.create_tables()
+        existing_pid_raw = _db.get_state("forex_supervisor_pid")
+        if existing_pid_raw:
+            try:
+                existing_pid = int(existing_pid_raw)
+            except (TypeError, ValueError):
+                existing_pid = None
+            if existing_pid and existing_pid != os.getpid() and _pid_alive(existing_pid):
+                logger.error(
+                    "Another forex supervisor is already running (pid=%d). "
+                    "Refusing to start a second instance.",
+                    existing_pid,
+                )
+                return 2
+    except Exception as exc:
+        logger.warning(f"Could not check existing forex supervisor PID: {exc}")
+
+    try:
         _db.set_state("forex_supervisor_pid", str(os.getpid()))
         _db.set_state(
             "forex_supervisor_started_at", datetime.now(timezone.utc).isoformat()

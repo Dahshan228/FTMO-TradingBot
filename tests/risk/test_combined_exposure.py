@@ -136,3 +136,113 @@ def test_check_allows_exactly_at_cap(tmp_path):
     )
     assert allowed is True
     assert combined == pytest.approx(0.40)
+
+
+# ---------------------------------------------------------------------------
+# Pending-entry intents (audit H1: cross-bot exposure race)
+# ---------------------------------------------------------------------------
+
+
+def test_pending_intent_visible_to_other_providers_exposure_read(tmp_path):
+    """When BTC has submitted but not yet persisted its position, a parallel
+    forex entry must see the in-flight exposure and count it against the cap.
+    Without this, BTC and forex can both pass the cap check on the same poll
+    and both open, putting total exposure over the cap."""
+    from src.risk.combined_exposure import (
+        record_pending_entry,
+        compute_combined_exposure_pct,
+    )
+    db = _make_db(tmp_path)
+    # BTC is mid-submit, recorded a 15% pending intent.
+    record_pending_entry(db, provider="mt5_btc", size_pct=0.15)
+
+    # Forex's cap-check reads exposure. It should see BTC's pending 15%.
+    combined = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5_forex",
+        this_size_pct=0.10,
+    )
+    # 0.15 (BTC pending) + 0.10 (forex proposed) = 0.25
+    assert combined == pytest.approx(0.25)
+
+
+def test_pending_intent_does_not_double_count_own_pending(tmp_path):
+    """A bot must not count its own pending intent against itself — the
+    proposed size_pct in the call IS the pending intent. Double-counting
+    would block legitimate retries from the same bot."""
+    from src.risk.combined_exposure import (
+        record_pending_entry,
+        compute_combined_exposure_pct,
+    )
+    db = _make_db(tmp_path)
+    record_pending_entry(db, provider="mt5_btc", size_pct=0.15)
+
+    # BTC re-runs its own cap check with its own pending intent already written.
+    combined = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5_btc",
+        this_size_pct=0.15,
+    )
+    # Should be 0.15, not 0.30 — own pending is NOT added on top of own proposal.
+    assert combined == pytest.approx(0.15)
+
+
+def test_expired_pending_intent_ignored(tmp_path):
+    """A pending intent with an expired TTL must be ignored — otherwise a
+    crashed bot would leave a phantom intent that blocks all entries forever."""
+    import json, time
+    from src.risk.combined_exposure import compute_combined_exposure_pct
+    db = _make_db(tmp_path)
+    # Write an intent that expired 1 second ago.
+    expired = {
+        "size_pct": 0.15,
+        "expires_at": time.time() - 1.0,
+    }
+    db.set_state("pending_entry:mt5_btc", json.dumps(expired))
+
+    combined = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5_forex",
+        this_size_pct=0.10,
+    )
+    assert combined == pytest.approx(0.10)  # expired BTC intent ignored
+
+
+def test_clear_pending_entry_removes_intent(tmp_path):
+    """After a successful entry, clear_pending_entry removes the intent so
+    subsequent cap reads see only the persisted real position (not double)."""
+    from src.risk.combined_exposure import (
+        record_pending_entry,
+        clear_pending_entry,
+        compute_combined_exposure_pct,
+    )
+    db = _make_db(tmp_path)
+    record_pending_entry(db, provider="mt5_btc", size_pct=0.15)
+    clear_pending_entry(db, provider="mt5_btc")
+
+    combined = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5_forex",
+        this_size_pct=0.10,
+    )
+    assert combined == pytest.approx(0.10)
+
+
+def test_pending_intent_combined_with_persisted_positions(tmp_path):
+    """The cap-check sees persisted equity positions + pending intents from
+    other bots. Realistic concurrent-entry scenario."""
+    from src.risk.combined_exposure import (
+        record_pending_entry,
+        compute_combined_exposure_pct,
+    )
+    db = _make_db(tmp_path)
+    _seed_equity_position(db, size_pct=0.30)  # equity at 30%
+    record_pending_entry(db, provider="mt5_btc", size_pct=0.15)
+
+    combined = compute_combined_exposure_pct(
+        db, equity=100_000.0,
+        this_provider="mt5_forex",
+        this_size_pct=0.10,
+    )
+    # equity 30 + BTC pending 15 + forex proposed 10 = 55
+    assert combined == pytest.approx(0.55)

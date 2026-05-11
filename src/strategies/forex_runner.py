@@ -140,6 +140,24 @@ class ForexTrendRunner:
         self._pair_params: dict[str, dict] = {p["symbol"]: dict(p) for p in pairs_cfg}
         self._symbols: list[str] = list(self._pair_params.keys())
 
+        # Audit H8: warn if any pair is missing a tuning param. Code defaults
+        # below (50/200, 4.0x, 0.05) are PRE-2026-04-26 slow values; the
+        # current FX_DBL_BTC15 config uses 5/20 (JPY pairs) or 10/30 (CHFJPY)
+        # at 2-3x ATR and 0.10 size. A stale settings.yaml would silently
+        # revert to the old strategy.
+        _required_pair_keys = (
+            "fast_ma_window", "slow_ma_window", "atr_stop_mult", "position_size_pct",
+        )
+        for sym, params in self._pair_params.items():
+            _missing = [k for k in _required_pair_keys if k not in params]
+            if _missing:
+                logger.warning(
+                    "ForexTrendRunner: %s settings.yaml is missing %s — falling "
+                    "back to legacy slow defaults. Pair will trade the OLD "
+                    "strategy until settings.yaml is repaired.",
+                    sym, _missing,
+                )
+
         self._timeframe: str = fx_cfg.get("timeframe", "D1")
         self._monitor_interval: int = int(fx_cfg.get("monitoring_interval_min", 5))
         self._signal_hour: int = int(fx_cfg.get("signal_check_hour_utc", 0))
@@ -170,6 +188,9 @@ class ForexTrendRunner:
         # Counts consecutive equity-fetch failures inside _enforce_ftmo.
         # See btc_runner._ftmo_consecutive_fetch_failures for the rationale.
         self._ftmo_consecutive_fetch_failures: int = 0
+        # Persistent is_connected() raises defeat the MT5-health watchdog;
+        # halt after N consecutive raises (audit finding H12).
+        self._consecutive_conn_check_failures: int = 0
         # Per-pair disabled set: pairs flagged here are skipped by signal
         # checks (no entries) but still flat. Used by startup reconcile when
         # a single pair has dirty state but the rest are healthy. Operator
@@ -348,8 +369,29 @@ class ForexTrendRunner:
             return
         try:
             connected = self._broker.is_connected()
+            self._consecutive_conn_check_failures = 0
         except Exception as exc:
-            logger.warning("ForexTrendRunner: MT5 health check raised: %s", exc)
+            self._consecutive_conn_check_failures += 1
+            logger.warning(
+                "ForexTrendRunner: MT5 health check raised (%d consecutive): %s",
+                self._consecutive_conn_check_failures, exc,
+            )
+            if self._consecutive_conn_check_failures >= 3:
+                logger.error(
+                    "ForexTrendRunner: %d consecutive MT5 health-check raises "
+                    "— halting fail-closed.",
+                    self._consecutive_conn_check_failures,
+                )
+                try:
+                    self._notifier.send_error(
+                        f"Forex bot: {self._consecutive_conn_check_failures} "
+                        f"consecutive MT5 health-check raises (last: {exc}). "
+                        "Halting fail-closed.",
+                        context="forex_mt5_health_raise",
+                    )
+                except Exception:
+                    logger.exception("notifier failed on conn-check-fail halt")
+                self._set_halted()
             return
         if not connected:
             logger.error("ForexTrendRunner: MT5 broker reports disconnected — halting.")
@@ -658,12 +700,23 @@ class ForexTrendRunner:
                 )
                 return
 
+        # Record pending-entry intent BEFORE the broker round-trip so a
+        # concurrent BTC/equity cap check sees this in-flight forex notional
+        # (audit finding H1). Cleared after success or failure below.
+        from src.risk.combined_exposure import (
+            record_pending_entry, clear_pending_entry,
+        )
+        record_pending_entry(self._state._db,
+                             provider=self._state._provider,
+                             size_pct=size_pct)
+
         try:
             order = self._broker.submit_order(
                 side="buy", qty=lots, symbol=symbol,
                 order_type="market", sl=sl_price, tp=None,
             )
         except Exception as exc:
+            clear_pending_entry(self._state._db, provider=self._state._provider)
             # Import deferred so adapter import doesn't pull MetaTrader5 module
             # at runner-module import time.
             from src.broker.adapter import MarketClosedError
@@ -711,6 +764,8 @@ class ForexTrendRunner:
                 "sl_price": sl_price,
             }
             self._persist_position(symbol)
+        # Real position now persisted; clear the pending intent.
+        clear_pending_entry(self._state._db, provider=self._state._provider)
 
         self._notifier.send_trade({
             "bot": "FOREX",
@@ -1347,11 +1402,12 @@ class ForexTrendRunner:
             self._close_position(sym, price, reason=reason)
 
     def _set_halted(self) -> None:
-        self._halted = True
+        # Persist-first ordering (audit M6) — see btc_runner._set_halted.
         try:
             self._state.set_state(_HALTED_KEY, "1")
         except Exception as exc:
             logger.error("ForexTrendRunner: could not persist halt flag: %s", exc)
+        self._halted = True
 
     def _ftmo_daily_baseline_reset(self) -> None:
         """Sync FTMO daily baseline. Same single-source pattern as BTC bot:
@@ -1361,11 +1417,25 @@ class ForexTrendRunner:
         """
         if self._ftmo is None or self._ftmo_store is None:
             return
+        # Freshness guard (audit H4) — see btc_runner._ftmo_daily_baseline_reset
+        # for the rationale.
+        import time as _time
         equity: float | None = None
         try:
             from src.risk.ftmo_compliance import FTMOStateStore as _Store
             equity_store = _Store(self._state._db, provider="mt5")
-            equity = equity_store.load_prev_day_close()
+            for _attempt in range(5):
+                equity, age = equity_store.load_prev_day_close_with_age()
+                if equity is not None and (age is None or age < 600.0):
+                    break
+                logger.warning(
+                    "ForexTrendRunner: equity-bot baseline stale (age=%s) — "
+                    "retrying in 1s (attempt %d/5)",
+                    f"{age:.0f}s" if age is not None else "unknown",
+                    _attempt + 1,
+                )
+                _time.sleep(1.0)
+                equity = None
         except Exception as exc:
             logger.warning(
                 "ForexTrendRunner: could not read equity-bot baseline: %s — "
