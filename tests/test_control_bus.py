@@ -205,6 +205,60 @@ class TestClaimPendingAtomicity:
         db2.close()
 
 
+class TestAutocommitIsolation:
+    """ControlBus's dedicated connection must run in autocommit mode.
+
+    The Database connection runs with ``isolation_level=None`` (autocommit) —
+    every statement commits immediately and explicit ``BEGIN IMMEDIATE`` /
+    ``COMMIT`` blocks are used for atomic batches. If ControlBus's separate
+    connection runs in the Python sqlite3 default (``isolation_level=""``),
+    its INSERT/UPDATE/DELETE statements open implicit transactions that hold
+    the writer lock until the next ``commit()`` — blocking sibling bots'
+    ``BEGIN IMMEDIATE`` for up to ``busy_timeout=5000ms`` and risking
+    SQLITE_BUSY errors under contention.
+    """
+
+    def test_dedicated_connection_is_autocommit(self, tmp_path):
+        db_path = str(tmp_path / "autocommit.db")
+        db = Database(db_path)
+        db.create_tables()
+        try:
+            bus = ControlBus(db)
+            # Force lazy-open of the dedicated connection.
+            _ = bus.conn
+            assert bus._conn is not None, (
+                "Expected ControlBus to open its own connection for a file-backed DB"
+            )
+            assert bus._conn.isolation_level is None, (
+                "ControlBus connection must be in autocommit mode "
+                "(isolation_level=None) to match the rest of the codebase. "
+                f"Got isolation_level={bus._conn.isolation_level!r}."
+            )
+        finally:
+            db.close()
+
+    def test_writes_do_not_hold_implicit_transaction(self, tmp_path):
+        """After a submit() (INSERT), the connection must not have a lingering
+        implicit transaction. In autocommit mode ``in_transaction`` returns
+        False after each statement."""
+        db_path = str(tmp_path / "no_implicit_tx.db")
+        db = Database(db_path)
+        db.create_tables()
+        try:
+            bus = ControlBus(db)
+            bus.submit("pause")
+            # Force the dedicated connection to exist.
+            _ = bus.conn
+            assert bus._conn is not None
+            # Autocommit -> in_transaction must be False after the INSERT.
+            assert not bus._conn.in_transaction, (
+                "After submit(), ControlBus connection still holds an open "
+                "implicit transaction — connection is not in autocommit mode."
+            )
+        finally:
+            db.close()
+
+
 class TestPerBotTargeting:
     """Multi-bot targeting: each bot only claims commands for its own target."""
 

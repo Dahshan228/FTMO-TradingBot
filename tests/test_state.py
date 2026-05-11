@@ -102,6 +102,87 @@ class TestPositionPersistence:
         assert loaded.qty == 0
 
 
+class TestSavePositionAtomicity:
+    """save_position's DELETE + INSERT must be transactional.
+
+    The Database connection runs in autocommit mode (isolation_level=None),
+    so a bare DELETE followed by INSERT is two independent committed
+    statements. A crash (or any exception) between the two leaves the
+    positions table empty even though a real broker position is still open
+    — invisible to load_position on restart.
+
+    The fix wraps DELETE+INSERT in an explicit BEGIN IMMEDIATE / COMMIT
+    (with ROLLBACK on exception), matching the pattern used in
+    set_state_many and Database.insert_bars.
+    """
+
+    def test_exception_between_delete_and_insert_rolls_back(self):
+        """If the INSERT raises, the prior position row must remain intact.
+
+        Without an explicit transaction, the DELETE auto-commits and the
+        old row is lost forever — the bot wakes up on restart thinking it
+        has no position while MT5 still shows one open.
+        """
+        db = _make_db()
+        mgr = StateManager(db)
+
+        # Persist an initial position.
+        original = _make_position()
+        mgr.save_position(original)
+        assert mgr.load_position() is not None
+
+        # Now attempt to overwrite with a new position, but force the INSERT
+        # to fail. We monkey-patch cursor.execute so BEGIN and DELETE run
+        # normally but the INSERT raises. ROLLBACK must still be executable
+        # on the cursor (it's part of save_position's exception handler).
+        real_get_connection = db.get_connection
+
+        class _FailingCursor:
+            def __init__(self, real_cursor):
+                self._real = real_cursor
+
+            def execute(self, sql, *args, **kwargs):
+                sql_upper = sql.strip().upper()
+                if sql_upper.startswith("INSERT"):
+                    raise RuntimeError("simulated crash mid-INSERT")
+                return self._real.execute(sql, *args, **kwargs)
+
+        class _WrappingConn:
+            def __init__(self, real_conn):
+                self._real = real_conn
+
+            def cursor(self):
+                return _FailingCursor(self._real.cursor())
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        db.get_connection = lambda: _WrappingConn(real_get_connection())
+
+        new_position = _make_position()
+        new_position.entry_price = 999.99  # distinguishable from original
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            mgr.save_position(new_position)
+
+        # Restore real connection accessor and verify the ORIGINAL row
+        # survived: the DELETE must have rolled back.
+        db.get_connection = real_get_connection
+        loaded = mgr.load_position()
+        assert loaded is not None, (
+            "save_position is not atomic: DELETE committed before INSERT failed, "
+            "leaving the positions table empty after a mid-batch crash."
+        )
+        assert loaded.entry_price == original.entry_price, (
+            "Expected the original position row to survive the failed write."
+        )
+
+
 class TestRiskStatePersistence:
     def test_save_and_load_risk_state(self):
         db = _make_db()

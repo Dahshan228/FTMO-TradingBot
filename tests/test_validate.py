@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from src.model.validate import run_promotion_gate
@@ -135,3 +137,98 @@ class TestPromotionGate:
             metrics.append(m)
         result = run_promotion_gate(metrics, self._passing_shap())
         assert result["criteria"]["folds_profitable"] is True
+
+
+class TestPromotionGateCPCV:
+    """Promotion gate must honour the CPCV report's verdict when present.
+
+    scripts/cpcv_validation.py writes ``cpcv_report.json`` alongside the
+    production model with a ``verdict`` field in {"ROBUST", "CAUTION",
+    "FRAGILE"}. The promotion gate MUST consult that file: FRAGILE blocks
+    promotion, CAUTION warns but passes, and a missing report warns that
+    CPCV was not run.
+    """
+
+    def _passing_metrics(self):
+        return [
+            {"net_return": 0.05, "sharpe": 0.6, "max_drawdown": 0.08,
+             "win_rate": 0.55, "payoff_ratio": 2.4, "profit_factor": 1.5,
+             "avg_win": 0.024, "avg_loss": 0.010,
+             "num_trades": 20, "test_year": 2013 + i * 2}
+            for i in range(7)
+        ]
+
+    def _passing_shap(self):
+        return {
+            "f0": {"stable": True, "sign_flips": 0},
+            "f1": {"stable": True, "sign_flips": 1},
+            "_all_stable": True,
+        }
+
+    def _write_cpcv_report(self, model_dir, verdict: str):
+        (model_dir / "cpcv_report.json").write_text(
+            json.dumps({"verdict": verdict, "pbo": {"value": 0.4}})
+        )
+
+    def test_fragile_cpcv_blocks_promotion(self, tmp_path):
+        """A FRAGILE verdict must fail the gate with reason 'cpcv_fragile'."""
+        self._write_cpcv_report(tmp_path, "FRAGILE")
+        result = run_promotion_gate(
+            self._passing_metrics(),
+            self._passing_shap(),
+            model_dir=str(tmp_path),
+        )
+        assert result["passed"] is False
+        # A criterion named after the failure reason should be present and False.
+        assert result["criteria"].get("cpcv_robust") is False, (
+            "FRAGILE CPCV verdict must surface as a failed gate criterion"
+        )
+
+    def test_caution_cpcv_passes_with_warning(self, tmp_path, caplog):
+        """CAUTION verdict must NOT block promotion but should warn."""
+        import logging
+
+        self._write_cpcv_report(tmp_path, "CAUTION")
+        with caplog.at_level(logging.WARNING):
+            result = run_promotion_gate(
+                self._passing_metrics(),
+                self._passing_shap(),
+                model_dir=str(tmp_path),
+            )
+        assert result["passed"] is True
+        assert result["criteria"].get("cpcv_robust") is True
+        # Warning must mention CPCV / caution so the operator can act.
+        warnings = " ".join(r.getMessage().lower() for r in caplog.records)
+        assert "cpcv" in warnings or "caution" in warnings
+
+    def test_robust_cpcv_passes_silently(self, tmp_path):
+        """ROBUST verdict passes the criterion cleanly."""
+        self._write_cpcv_report(tmp_path, "ROBUST")
+        result = run_promotion_gate(
+            self._passing_metrics(),
+            self._passing_shap(),
+            model_dir=str(tmp_path),
+        )
+        assert result["passed"] is True
+        assert result["criteria"].get("cpcv_robust") is True
+
+    def test_missing_cpcv_warns_but_passes(self, tmp_path, caplog):
+        """No cpcv_report.json present: warn that CPCV was not run; gate still
+        passes on its 6 original criteria so existing pipelines keep working."""
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            result = run_promotion_gate(
+                self._passing_metrics(),
+                self._passing_shap(),
+                model_dir=str(tmp_path),
+            )
+        assert result["passed"] is True
+        warnings = " ".join(r.getMessage().lower() for r in caplog.records)
+        assert "cpcv" in warnings, "missing CPCV must produce a warning"
+
+    def test_no_model_dir_still_works(self):
+        """Back-compat: callers that don't pass model_dir get a default-OK
+        gate decision (no CPCV check). Existing tests rely on this."""
+        result = run_promotion_gate(self._passing_metrics(), self._passing_shap())
+        assert result["passed"] is True

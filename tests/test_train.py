@@ -193,6 +193,45 @@ class TestWalkForwardSplits:
         assert len(folds) == 1
         assert folds[0]["test_year"] == 2023
 
+    def test_raises_when_lookahead_exceeds_embargo(self):
+        """If a user bumps lookahead_bars to 20 in config but EMBARGO_DAYS stays
+        at 14, the last 14 training rows still carry labels that reference
+        forward returns 20 bars ahead — silent label leakage. Assert the
+        embargo strictly exceeds the max forward dependency."""
+        df, labels = self._make_features()
+        with pytest.raises(ValueError, match="embargo"):
+            walk_forward_splits(df, labels, embargo_days=14, lookahead_bars=20)
+
+    def test_raises_when_triple_barrier_max_holding_exceeds_embargo(self):
+        """Same guard applies to triple-barrier labels' max_holding_bars —
+        the label can take up to max_holding bars to resolve, so embargo
+        must strictly exceed it too."""
+        df, labels = self._make_features()
+        with pytest.raises(ValueError, match="embargo"):
+            walk_forward_splits(
+                df, labels, embargo_days=14,
+                triple_barrier_max_holding_bars=20,
+            )
+
+    def test_passes_when_embargo_strictly_exceeds_horizon(self):
+        """embargo=14 with lookahead=4 and triple_barrier_max=8 is safe
+        (14 > max(4, 8) = 8). Must not raise."""
+        df, labels = self._make_features()
+        folds = walk_forward_splits(
+            df, labels, embargo_days=14,
+            lookahead_bars=4,
+            triple_barrier_max_holding_bars=8,
+        )
+        assert len(folds) > 0
+
+    def test_raises_when_embargo_equals_horizon(self):
+        """embargo must STRICTLY exceed horizon — equal is not enough because
+        a training row at t with label horizon=embargo references the first
+        test bar exactly."""
+        df, labels = self._make_features()
+        with pytest.raises(ValueError, match="embargo"):
+            walk_forward_splits(df, labels, embargo_days=8, lookahead_bars=8)
+
 
 class TestGenerateFoldDefs:
     def test_default_stride_one_covers_every_year_through_2025(self):

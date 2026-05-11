@@ -140,22 +140,22 @@ class ForexTrendRunner:
         self._pair_params: dict[str, dict] = {p["symbol"]: dict(p) for p in pairs_cfg}
         self._symbols: list[str] = list(self._pair_params.keys())
 
-        # Audit H8: warn if any pair is missing a tuning param. Code defaults
-        # below (50/200, 4.0x, 0.05) are PRE-2026-04-26 slow values; the
-        # current FX_DBL_BTC15 config uses 5/20 (JPY pairs) or 10/30 (CHFJPY)
-        # at 2-3x ATR and 0.10 size. A stale settings.yaml would silently
-        # revert to the old strategy.
+        # Audit H8: per-pair tuning keys must be present. Legacy behaviour
+        # silently fell back to PRE-2026-04-26 slow values (50/200, 4.0x,
+        # 0.05) which is a different strategy. Fail-loud at construction
+        # so config drift is caught immediately, not weeks into a live run.
         _required_pair_keys = (
             "fast_ma_window", "slow_ma_window", "atr_stop_mult", "position_size_pct",
         )
         for sym, params in self._pair_params.items():
             _missing = [k for k in _required_pair_keys if k not in params]
             if _missing:
-                logger.warning(
-                    "ForexTrendRunner: %s settings.yaml is missing %s — falling "
-                    "back to legacy slow defaults. Pair will trade the OLD "
-                    "strategy until settings.yaml is repaired.",
-                    sym, _missing,
+                raise RuntimeError(
+                    f"ForexTrendRunner: settings.yaml broker.forex pair {sym} "
+                    f"is missing required keys {_missing}. Refusing to launch "
+                    f"with implicit defaults — would silently trade a stale "
+                    f"strategy. Restore the keys from the documented "
+                    f"FX_DBL_BTC15 config and try again."
                 )
 
         self._timeframe: str = fx_cfg.get("timeframe", "D1")
@@ -326,6 +326,30 @@ class ForexTrendRunner:
             pass
         for sym in self._symbols:
             self._check_signal(sym, log_bars=log_bars)
+        # Publish forex's cross-bot direction ONCE per multi-pair scan, after
+        # every pair has been processed. Per-pair publish (the prior pattern)
+        # exposed BTC/equity to intermediate states between pair 1 and pair 3
+        # and caused torn writes. Audit B finding (forex publish race).
+        self._publish_forex_direction()
+
+    def _publish_forex_direction(self) -> None:
+        try:
+            from src.risk.consensus_sizing import publish_direction
+            with self._position_lock:
+                long_pairs = sum(
+                    1 for sym in self._pair_params
+                    if self._positions.get(sym) is not None
+                )
+            n_pairs = len(self._pair_params)
+            majority_threshold = max(1, n_pairs // 2 + (1 if n_pairs % 2 else 0))
+            forex_dir = 1 if long_pairs >= majority_threshold else 0
+            publish_direction(
+                self._state._db, self._state._provider, forex_dir,
+            )
+        except Exception as exc:
+            logger.warning(
+                "ForexTrendRunner: consensus direction publish failed: %s", exc
+            )
 
     def _daily_signal_check(self) -> None:
         if self._halted:
@@ -568,24 +592,9 @@ class ForexTrendRunner:
 
         # Persist the bot's current per-symbol intent for the dashboard.
         self._persist_last_intent(symbol, bars, current_signal, position_snapshot)
-
-        # Publish forex bot direction to cross-bot consensus store. Forex is
-        # treated as one "vote" — long (+1) if a majority (>=2 of 3) of pairs
-        # are currently in long positions, else flat (0). Best-effort.
-        try:
-            from src.risk.consensus_sizing import publish_direction
-            long_pairs = sum(
-                1 for sym in self._pair_params
-                if self._positions.get(sym) is not None
-            )
-            n_pairs = len(self._pair_params)
-            majority_threshold = max(1, n_pairs // 2 + (1 if n_pairs % 2 else 0))
-            forex_dir = 1 if long_pairs >= majority_threshold else 0
-            publish_direction(self._state._db, self._state._provider, forex_dir)
-        except Exception as exc:
-            logger.warning(
-                "ForexTrendRunner: consensus direction publish failed: %s", exc
-            )
+        # Note: cross-bot direction publish moved to _check_all_signals so it
+        # fires exactly once per multi-pair scan instead of three times in a
+        # row (was a torn-write source — audit "forex publish race").
 
     def _now_utc(self) -> datetime:
         """Wall-clock indirection so tests can pin time without patching the
@@ -670,20 +679,15 @@ class ForexTrendRunner:
         consensus_enabled = bool(
             self._config.get("risk", {}).get("consensus_sizing_enabled", False)
         )
-        try:
-            from src.risk.consensus_sizing import compute_consensus_multiplier
-            mult = compute_consensus_multiplier(
-                db=self._state._db,
-                this_provider=self._state._provider,
-                this_direction=1,  # forex pair entering long
-                enabled=consensus_enabled,
-            )
-        except Exception as exc:
-            logger.warning(
-                "ForexTrendRunner: consensus_multiplier failed (%s) — using "
-                "full size", exc,
-            )
-            mult = 1.0
+        # Fail-CLOSED on exception via the safe wrapper. Consensus is a
+        # defensive layer; a kv glitch should not silently disable it.
+        from src.risk.consensus_sizing import compute_consensus_multiplier_safe
+        mult = compute_consensus_multiplier_safe(
+            db=self._state._db,
+            this_provider=self._state._provider,
+            this_direction=1,  # forex pair entering long
+            enabled=consensus_enabled,
+        )
         effective_size_pct = size_pct * mult
         if mult < 1.0:
             logger.info(
@@ -751,9 +755,11 @@ class ForexTrendRunner:
         from src.risk.combined_exposure import (
             record_pending_entry, clear_pending_entry,
         )
+        # Reserve the EFFECTIVE size (post-consensus), not the base. See BTC
+        # equivalent for full rationale (audit B3).
         record_pending_entry(self._state._db,
                              provider=self._state._provider,
-                             size_pct=size_pct)
+                             size_pct=effective_size_pct)
 
         try:
             order = self._broker.submit_order(

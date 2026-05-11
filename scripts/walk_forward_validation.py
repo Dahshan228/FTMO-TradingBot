@@ -1,7 +1,14 @@
-"""Walk-forward stability check for the new fast configs.
+"""Walk-forward stability check for the live BTC + forex configs.
 
-Critical question: are the chosen 5/75/2x BTC and 5/20/2x forex configs
-genuinely robust, or curve-fit to the 13-year window?
+This script reads live settings.yaml. Do not hardcode strategy params.
+
+The NEW config block per symbol is built from config/settings.yaml so
+pre-deploy walk-forward validation tracks the live production config
+automatically. Required keys must be present — RuntimeError is raised on
+missing keys so config drift surfaces immediately.
+
+Critical question: are the live BTC and forex configs genuinely robust,
+or curve-fit to the 13-year window?
 
 Test:
   Split 2013-2025 into non-overlapping sub-windows. For each (symbol, config)
@@ -28,6 +35,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from src.config import load_config
 from src.strategies.btc_trend import backtest_btc_trend
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -41,25 +49,97 @@ WINDOWS = [
     ("2023-2025", "2023-01-01", "2025-12-31"),
 ]
 
-# (symbol, OLD config, NEW config, costs).
-TESTS = [
-    ("BTC-USD",
-     {"fast": 30, "slow": 150, "atr_mult": 4.0, "size_pct": 0.12},
-     {"fast": 5,  "slow": 75,  "atr_mult": 2.0, "size_pct": 0.12},
-     {"cost_round_trip_bps": 10.0, "slippage_bps_per_side": 5.0}),
-    ("GBPJPY=X",
-     {"fast": 50, "slow": 200, "atr_mult": 3.0, "size_pct": 0.05},
-     {"fast": 5,  "slow": 20,  "atr_mult": 2.0, "size_pct": 0.05},
-     {"cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5}),
-    ("USDJPY=X",
-     {"fast": 50, "slow": 150, "atr_mult": 4.0, "size_pct": 0.05},
-     {"fast": 5,  "slow": 20,  "atr_mult": 2.0, "size_pct": 0.05},
-     {"cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5}),
-    ("GBPUSD=X",
-     {"fast": 20, "slow": 100, "atr_mult": 5.0, "size_pct": 0.05},
-     {"fast": 20, "slow": 75,  "atr_mult": 2.0, "size_pct": 0.05},
-     {"cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5}),
-]
+
+def _require(cfg: dict, dotted_key: str):
+    """Strict nested-dict accessor — fail loud on missing keys."""
+    node = cfg
+    parts = dotted_key.split(".")
+    for i, part in enumerate(parts):
+        if not isinstance(node, dict) or part not in node:
+            trail = ".".join(parts[: i + 1])
+            raise RuntimeError(
+                f"settings.yaml is missing required key '{trail}'. "
+                f"This script reads live config — repair settings.yaml "
+                f"before running walk_forward_validation."
+            )
+        node = node[part]
+    return node
+
+
+def _yf_symbol_for(broker_symbol: str) -> str:
+    """Map MT5 broker symbol (.sim suffix optional) to yfinance ticker."""
+    base = broker_symbol.replace(".sim", "")
+    if base.upper() == "BTCUSD":
+        return "BTC-USD"
+    return f"{base}=X"
+
+
+# Historical "OLD" baseline configs — frozen for comparison. These are the
+# pre-2026-04-26 slow configs that the live (NEW) configs replaced. Not
+# read from settings.yaml because they are intentionally a fixed historical
+# reference; the NEW side is what tracks live config.
+_OLD_BASELINES: dict[str, dict] = {
+    "BTC-USD":  {"fast": 30, "slow": 150, "atr_mult": 4.0},
+    "GBPJPY=X": {"fast": 50, "slow": 200, "atr_mult": 3.0},
+    "USDJPY=X": {"fast": 50, "slow": 150, "atr_mult": 4.0},
+    "GBPUSD=X": {"fast": 20, "slow": 100, "atr_mult": 5.0},
+    "CHFJPY=X": {"fast": 50, "slow": 200, "atr_mult": 4.0},
+}
+_BTC_COSTS = {"cost_round_trip_bps": 10.0, "slippage_bps_per_side": 5.0}
+_FOREX_COSTS = {"cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5}
+
+
+def _build_tests(cfg: dict) -> list[tuple[str, dict, dict, dict]]:
+    """Build the (symbol, OLD, NEW, costs) test tuples from settings.yaml.
+
+    Symbols not currently present in settings.yaml (e.g. GBPUSD, removed
+    2026-05-05) are intentionally skipped — only LIVE pairs are walk-forwarded.
+    """
+    tests: list[tuple[str, dict, dict, dict]] = []
+
+    # BTC
+    btc_cfg = _require(cfg, "broker.btc")
+    btc_symbol = _yf_symbol_for(_require(btc_cfg, "symbol"))
+    btc_new = {
+        "fast": int(_require(btc_cfg, "fast_ma_window")),
+        "slow": int(_require(btc_cfg, "slow_ma_window")),
+        "atr_mult": float(_require(btc_cfg, "atr_stop_mult")),
+        "size_pct": float(_require(btc_cfg, "position_size_pct")),
+    }
+    btc_old = dict(_OLD_BASELINES.get(btc_symbol, _OLD_BASELINES["BTC-USD"]))
+    btc_old["size_pct"] = btc_new["size_pct"]
+    tests.append((btc_symbol, btc_old, btc_new, _BTC_COSTS))
+
+    # Forex pairs (only those currently in settings.yaml; GBPUSD removed
+    # 2026-05-05 is intentionally dropped here).
+    pairs_cfg = _require(cfg, "broker.forex.pairs")
+    if not isinstance(pairs_cfg, list) or len(pairs_cfg) == 0:
+        raise RuntimeError(
+            "settings.yaml broker.forex.pairs must be a non-empty list"
+        )
+    for i, p in enumerate(pairs_cfg):
+        if not isinstance(p, dict):
+            raise RuntimeError(
+                f"settings.yaml broker.forex.pairs[{i}] must be a mapping"
+            )
+        yf_sym = _yf_symbol_for(_require(p, "symbol"))
+        new_cfg = {
+            "fast": int(_require(p, "fast_ma_window")),
+            "slow": int(_require(p, "slow_ma_window")),
+            "atr_mult": float(_require(p, "atr_stop_mult")),
+            "size_pct": float(_require(p, "position_size_pct")),
+        }
+        old_cfg = dict(_OLD_BASELINES.get(yf_sym, {
+            "fast": 50, "slow": 200, "atr_mult": 4.0,
+        }))
+        old_cfg["size_pct"] = new_cfg["size_pct"]
+        tests.append((yf_sym, old_cfg, new_cfg, _FOREX_COSTS))
+
+    return tests
+
+
+_CFG = load_config()
+TESTS = _build_tests(_CFG)
 
 
 def fetch(symbol: str) -> pd.DataFrame:
@@ -106,8 +186,8 @@ def main() -> None:
     for symbol, old_cfg, new_cfg, costs in TESTS:
         bars = fetch(symbol)
         print(f"\n--- {symbol} ---")
-        print(f"  OLD: {old_cfg['fast']}/{old_cfg['slow']}/{old_cfg['atr_mult']:.0f}x   "
-              f"NEW: {new_cfg['fast']}/{new_cfg['slow']}/{new_cfg['atr_mult']:.0f}x")
+        print(f"  OLD: {old_cfg['fast']}/{old_cfg['slow']}/{old_cfg['atr_mult']:.1f}x   "
+              f"NEW: {new_cfg['fast']}/{new_cfg['slow']}/{new_cfg['atr_mult']:.1f}x")
         print(f"  {'Window':>10} | {'OLD Sharpe':>10} {'OLD CAGR':>9} {'OLD DD':>7} {'OLD trd':>8} | "
               f"{'NEW Sharpe':>10} {'NEW CAGR':>9} {'NEW DD':>7} {'NEW trd':>8} | "
               f"{'Verdict':>9}")

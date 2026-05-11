@@ -34,15 +34,44 @@ MIN_EXPECTED_VALUE_PER_TRADE = 0.003  # 30 bps net per trade
 MIN_PROFIT_FACTOR = 1.2
 
 
+def _read_cpcv_verdict(model_dir: str | None) -> str | None:
+    """Return the CPCV verdict ('ROBUST'/'CAUTION'/'FRAGILE') if a report
+    exists at ``model_dir/cpcv_report.json``, else None.
+
+    Errors during read/parse are swallowed and surfaced as a None verdict so
+    the promotion gate degrades to a warning rather than a crash.
+    """
+    if model_dir is None:
+        return None
+    path = Path(model_dir) / "cpcv_report.json"
+    if not path.exists():
+        return None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        verdict = data.get("verdict")
+        if isinstance(verdict, str):
+            return verdict.upper()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning("CPCV report at %s unreadable: %s", path, exc)
+    return None
+
+
 def run_promotion_gate(
     fold_metrics: list[dict],
     shap_report: dict,
+    model_dir: str | None = None,
 ) -> dict:
     """Check all promotion criteria against walk-forward results.
 
     Args:
         fold_metrics: List of per-fold metric dicts from run_walk_forward.
         shap_report: Stability report dict from stability_report.
+        model_dir: Optional directory holding ``cpcv_report.json``. When the
+            report exists with ``verdict=="FRAGILE"`` the gate fails on the
+            ``cpcv_robust`` criterion; CAUTION passes with a warning; missing
+            report passes with a warning (preserves back-compat for callers
+            that have not wired CPCV into their training pipeline yet).
 
     Returns:
         Dict with:
@@ -138,6 +167,31 @@ def run_promotion_gate(
     # informative (noisy feature sets still fail) without false negatives.
     shap_stable = shap_report.get("_majority_stable", shap_report.get("_all_stable", False))
 
+    # 7. CPCV verdict — refuse promotion when out-of-sample probability of
+    # backtest overfitting flags the model as fragile. The CPCV runner writes
+    # ``cpcv_report.json`` next to the model artifact.
+    cpcv_verdict = _read_cpcv_verdict(model_dir)
+    if cpcv_verdict is None:
+        if model_dir is not None:
+            logger.warning(
+                "CPCV report not found in %s — promotion gate cannot verify "
+                "out-of-sample robustness. Run scripts/cpcv_validation.py "
+                "and re-promote.",
+                model_dir,
+            )
+        cpcv_robust = True  # back-compat: callers without CPCV continue to work
+    elif cpcv_verdict == "FRAGILE":
+        logger.warning("CPCV verdict=FRAGILE — promotion blocked.")
+        cpcv_robust = False
+    elif cpcv_verdict == "CAUTION":
+        logger.warning(
+            "CPCV verdict=CAUTION — promotion allowed but treat the model "
+            "as on watch."
+        )
+        cpcv_robust = True
+    else:  # ROBUST or any other label treated as healthy
+        cpcv_robust = True
+
     criteria = {
         "folds_profitable": folds_profitable,
         "sharpe_adequate": sharpe_adequate,
@@ -145,6 +199,7 @@ def run_promotion_gate(
         "positive_edge": positive_edge,
         "profit_factor_adequate": profit_factor_adequate,
         "shap_stable": shap_stable,
+        "cpcv_robust": cpcv_robust,
     }
 
     passed = all(criteria.values())
@@ -163,6 +218,7 @@ def run_promotion_gate(
         "edge_legacy_wr_x_pr": agg_win_rate * agg_payoff,
         "median_profit_factor": median_pf,
         "per_fold_sharpes": sharpes,
+        "cpcv_verdict": cpcv_verdict if cpcv_verdict is not None else "missing",
     }
 
     if not passed:
@@ -178,6 +234,7 @@ def run_promotion_gate(
             "positive_edge": "expected_value_per_trade",
             "profit_factor_adequate": "median_profit_factor",
             "shap_stable": "shap_majority_stable",
+            "cpcv_robust": "cpcv_verdict",
         }
         for k in failed:
             detail_key = criterion_to_detail.get(k, k)

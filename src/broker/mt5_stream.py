@@ -153,9 +153,28 @@ class MT5BarStream:
 
     def _poll_once(self) -> None:
         rates = self._mt5.copy_rates_from_pos(self._symbol, self._tf, 0, 2)
-        if rates is None or len(rates) < 2:
+        if rates is None or len(rates) == 0:
             return
-        # rates[0] = older completed bar; rates[1] = current in-progress bar
+        # rates[0] = older completed bar; rates[1] = current in-progress bar.
+        # On the very first poll after a CFD session opens MT5 sometimes
+        # returns only 1 bar (no prior history yet within the new session
+        # boundary). Without bootstrapping from a 1-bar response the stream
+        # would silently sit idle waiting for a 2-bar return — costing up to
+        # the bar's full timeframe of dead time at Sunday 17:00 ET CFD open.
+        if len(rates) == 1:
+            if self._last_seen_bar_time is None:
+                only = rates[0]
+                self._last_seen_bar_time = int(only["time"])
+                self._last_seen_bar = StreamBar(
+                    symbol=self._symbol,
+                    timestamp=datetime.fromtimestamp(int(only["time"]), tz=timezone.utc),
+                    open=float(only["open"]),
+                    high=float(only["high"]),
+                    low=float(only["low"]),
+                    close=float(only["close"]),
+                    volume=int(only["tick_volume"]),
+                )
+            return
         latest = rates[1]
         latest_time = int(latest["time"])
 

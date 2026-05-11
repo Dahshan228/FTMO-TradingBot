@@ -677,34 +677,76 @@ class HealthChecker:
                 ))
         return out
 
+    # Content-based runway thresholds for the news calendar check. Touching
+    # the file (resave without adding new entries) refreshes mtime but does
+    # not extend coverage — so we measure the age of the *latest scheduled
+    # high-impact event* instead.
+    _NEWS_CAL_WARN_RUNWAY_DAYS = 30
+    _NEWS_CAL_FAIL_RUNWAY_DAYS = 14
+
     def check_news_calendar(self) -> list[CheckResult]:
-        """Calendar mtime must be < 14 days. News gate must be loaded."""
+        """Content-based news-calendar freshness.
+
+        Healthy iff the latest scheduled HIGH-impact event is more than
+        ``_NEWS_CAL_WARN_RUNWAY_DAYS`` days in the future. The old mtime
+        check let "touched but stale" files pass — operator re-saving the
+        JSON without extending coverage would mark the file fresh while
+        every actual event had already passed. Content-driven check closes
+        that silent-pass mode.
+        """
         cal_path = self.project_root / "config" / "economic_calendar.json"
         if not cal_path.exists():
             return [CheckResult("news calendar", FAIL, f"missing: {cal_path}")]
-        age_days = (datetime.now().timestamp() - cal_path.stat().st_mtime) / 86400
         try:
             with open(cal_path, "r") as f:
                 events = json.load(f)
-            n_high = sum(1 for e in events if e.get("impact") == "high")
         except Exception as exc:
             return [CheckResult("news calendar", FAIL, f"parse raised: {exc}")]
-        if age_days > 14:
+
+        now = datetime.now()
+        latest_high_dt: datetime | None = None
+        n_high = 0
+        for entry in events:
+            if entry.get("impact") != "high":
+                continue
+            n_high += 1
+            try:
+                # Tolerate entries missing an explicit time field — fall back
+                # to start-of-day so a typo doesn't pollute the runway calc.
+                date_str = entry["date"]
+                time_str = entry.get("time", "00:00")
+                dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
+            except (KeyError, ValueError):
+                continue
+            if latest_high_dt is None or dt > latest_high_dt:
+                latest_high_dt = dt
+
+        if latest_high_dt is None:
             return [CheckResult(
                 "news calendar",
                 FAIL,
-                f"{age_days:.0f} days old (>14 day staleness threshold) — refresh now",
+                f"no high-impact events parsable; {n_high} high entries seen — refresh now",
             )]
-        elif age_days > 7:
+
+        runway_days = (latest_high_dt - now).total_seconds() / 86400.0
+        if runway_days < self._NEWS_CAL_FAIL_RUNWAY_DAYS:
+            return [CheckResult(
+                "news calendar",
+                FAIL,
+                f"latest high-impact event {runway_days:.0f}d away "
+                f"(<{self._NEWS_CAL_FAIL_RUNWAY_DAYS}d runway) — refresh now",
+            )]
+        if runway_days < self._NEWS_CAL_WARN_RUNWAY_DAYS:
             return [CheckResult(
                 "news calendar",
                 WARN,
-                f"{age_days:.0f} days old; refresh recommended",
+                f"latest high-impact event {runway_days:.0f}d away "
+                f"(<{self._NEWS_CAL_WARN_RUNWAY_DAYS}d runway); refresh recommended",
             )]
         return [CheckResult(
             "news calendar",
             PASS,
-            f"{age_days:.0f}d old, {n_high} high-impact events loaded",
+            f"runway {runway_days:.0f}d, {n_high} high-impact events loaded",
         )]
 
     def check_order_events(self) -> list[CheckResult]:

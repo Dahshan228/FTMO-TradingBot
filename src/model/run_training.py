@@ -207,6 +207,21 @@ def _build_regime_series(ohlc_df: pd.DataFrame) -> pd.Series:
     return pd.Series(out)
 
 
+def _build_regime_series_with_mask(
+    ohlc_df: pd.DataFrame, valid_mask: pd.Series
+) -> pd.Series:
+    """Compute regime labels on the FULL ohlc_df, then slice by ``valid_mask``.
+
+    Necessary because the SMA200 input to ``classify`` is path-dependent.
+    Filtering ohlc_df first and then computing regime restarts the SMA200
+    rolling window from row 0 of the filtered data — so the first 200 kept
+    rows return NaN-SMA classify defaults, disagreeing with the live engine's
+    regime labels at the same calendar dates. Compute first, slice second.
+    """
+    full = _build_regime_series(ohlc_df)
+    return full.loc[valid_mask].reset_index(drop=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train LightGBM walk-forward pipeline")
     parser.add_argument("--tune", action="store_true", help="Run Optuna hyperparameter tuning first")
@@ -326,15 +341,18 @@ def main():
         & labels.notna()
         & atr.notna()
     )
+
+    # Per-bar regime labels (VIX + SMA200) — matches live engine behaviour.
+    # MUST be computed on the FULL ohlc_df before the dropna filter, otherwise
+    # the rolling SMA200 restarts from row 0 of the filtered data and the
+    # first 200 kept rows disagree with the live engine for the same dates.
+    regime_series = _build_regime_series_with_mask(ohlc_df, valid)
+
     features_df = features_df.loc[valid].reset_index(drop=True)
     labels = labels.loc[valid].reset_index(drop=True)
     prices = prices.loc[valid].reset_index(drop=True)
     ohlc_df = ohlc_df.loc[valid].reset_index(drop=True)
     atr = atr.loc[valid].reset_index(drop=True)
-
-    # Per-bar regime labels (VIX + SMA200) — matches live engine behaviour.
-    # Computed here once, sliced per-fold inside run_walk_forward_exec_engine.
-    regime_series = _build_regime_series(ohlc_df)
 
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1]-1} features")
 

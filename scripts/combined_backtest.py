@@ -1,8 +1,17 @@
 """Combined three-bot portfolio backtest (equity + BTC + forex).
 
-Simulates all three bots running on a shared $100K FTMO funded account,
-day-by-day, with shared equity, combined-exposure cap, and FTMO 5% daily
-/ 10% overall loss checks.
+This script reads live settings.yaml. Do not hardcode strategy params.
+
+All strategy parameters (initial equity, exposure cap, BTC MA/ATR/size,
+forex pair list, per-pair MA/ATR/size) are sourced from config/settings.yaml
+via src.config.load_config so pre-deploy backtests automatically track the
+live production config. If a required config key is missing, a RuntimeError
+is raised so the operator notices config drift rather than running with
+stale defaults.
+
+Simulates all three bots running on a shared FTMO funded account
+(challenge_initial_balance from settings.yaml), day-by-day, with shared
+equity, combined-exposure cap, and FTMO 5% daily / 10% overall loss checks.
 
 Data sources:
 - Equity bot: per-year net_return from models_gspc_full_kelly/fold_metrics.json
@@ -12,17 +21,17 @@ Data sources:
   contribution accurately and lets the FTMO daily-limit check operate on a
   realistic combined daily series.
 - BTC bot: backtest_btc_trend on 13 years of yfinance BTC-USD daily bars at
-  the production config (30/150 MA, 12% size, 4x ATR).
-- Forex bot: backtest_btc_trend on each of 3 pairs (GBPJPY, USDJPY, GBPUSD)
-  at their per-pair production configs.  Pulled fresh from yfinance.
+  the production config (from settings.yaml broker.btc).
+- Forex bot: backtest_btc_trend on each pair in settings.yaml broker.forex.pairs
+  at the per-pair production config.
 
 Combined model:
-- Each bot's daily % return is computed independently against its own $100K
+- Each bot's daily % return is computed independently against its own
   notional.  The joint daily return is the SUM of the per-bot contributions
   (each bot is sized off the SHARED equity, so the percentage contributions
   are linear and additive at first order).
-- Combined-exposure cap (60%) is checked at trade-entry time per bot; rare
-  to bind in practice (worst stack 57%).
+- Combined-exposure cap is checked at trade-entry time per bot; rare
+  to bind in practice.
 - FTMO daily limit: if combined daily P&L < -5%, daily P&L is clipped at -5%.
   (In live, the bot would close all positions; here we model the cap as a
   hard floor on the daily return.)
@@ -42,6 +51,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from src.config import load_config
 from src.strategies.btc_trend import backtest_btc_trend
 
 logging.basicConfig(
@@ -51,11 +61,94 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Configuration mirrors config/settings.yaml
+# Configuration sourced from config/settings.yaml — NEVER hardcoded.
 # ---------------------------------------------------------------------------
 
-INITIAL_EQUITY = 100_000.0
-COMBINED_EXPOSURE_CAP_PCT = 0.60
+
+def _require(cfg: dict, dotted_key: str):
+    """Return cfg[a][b][c]... or raise RuntimeError if any key is missing.
+
+    Using a fail-loud lookup so config drift surfaces immediately instead of
+    the script silently running stale defaults.
+    """
+    node = cfg
+    parts = dotted_key.split(".")
+    for i, part in enumerate(parts):
+        if not isinstance(node, dict) or part not in node:
+            trail = ".".join(parts[: i + 1])
+            raise RuntimeError(
+                f"settings.yaml is missing required key '{trail}'. "
+                f"This script reads live config — repair settings.yaml "
+                f"before running combined_backtest."
+            )
+        node = node[part]
+    return node
+
+
+def _yf_symbol_for(broker_symbol: str) -> str:
+    """Map an MT5 broker symbol to its yfinance equivalent.
+
+    Forex pairs in settings.yaml carry the FTMO Demo .sim suffix (e.g. GBPJPY.sim).
+    yfinance uses the =X suffix (e.g. GBPJPY=X). Funded accounts drop .sim, so
+    both forms must round-trip.
+    """
+    base = broker_symbol.replace(".sim", "")
+    if base.upper() == "BTCUSD":
+        return "BTC-USD"
+    return f"{base}=X"
+
+
+def _build_btc_config(cfg: dict) -> dict:
+    """Resolve BTC backtest parameters from settings.yaml broker.btc."""
+    btc_cfg = _require(cfg, "broker.btc")
+    return {
+        "fast": int(_require(btc_cfg, "fast_ma_window")),
+        "slow": int(_require(btc_cfg, "slow_ma_window")),
+        "atr_mult": float(_require(btc_cfg, "atr_stop_mult")),
+        "size_pct": float(_require(btc_cfg, "position_size_pct")),
+        "symbol": str(_require(btc_cfg, "symbol")),
+        # Cost assumptions are not in settings.yaml (they are backtest-only
+        # frictions, not live params). BTC majors via MT5 CFD: ~10 bps RT
+        # spread + 5 bps slip/side per prior measurement.
+        "cost_round_trip_bps": 10.0,
+        "slippage_bps_per_side": 5.0,
+    }
+
+
+def _build_forex_pairs(cfg: dict) -> list[dict]:
+    """Resolve forex pair list from settings.yaml broker.forex.pairs.
+
+    Returns a list of dicts ready for backtest invocation. Per-pair MA, ATR
+    multiplier, and sizing must be present in settings.yaml — fail loud if not.
+    """
+    pairs_cfg = _require(cfg, "broker.forex.pairs")
+    if not isinstance(pairs_cfg, list) or len(pairs_cfg) == 0:
+        raise RuntimeError(
+            "settings.yaml broker.forex.pairs must be a non-empty list"
+        )
+    out: list[dict] = []
+    for i, p in enumerate(pairs_cfg):
+        if not isinstance(p, dict):
+            raise RuntimeError(
+                f"settings.yaml broker.forex.pairs[{i}] must be a mapping"
+            )
+        symbol = _require(p, "symbol")
+        out.append({
+            "yf_symbol": _yf_symbol_for(symbol),
+            "name": str(symbol).replace(".sim", ""),
+            "fast": int(_require(p, "fast_ma_window")),
+            "slow": int(_require(p, "slow_ma_window")),
+            "atr_mult": float(_require(p, "atr_stop_mult")),
+            "size_pct": float(_require(p, "position_size_pct")),
+        })
+    return out
+
+
+# Loaded once at import time so tests can introspect the resolved values.
+_CFG = load_config()
+
+INITIAL_EQUITY = float(_require(_CFG, "broker.mt5.challenge_initial_balance"))
+COMBINED_EXPOSURE_CAP_PCT = float(_require(_CFG, "risk.combined_exposure_cap_pct"))
 FTMO_DAILY_LOSS_PCT = 0.05
 FTMO_OVERALL_LOSS_PCT = 0.10
 TRADER_PROFIT_SPLIT = 0.80  # FTMO funded: trader keeps 80%
@@ -67,22 +160,9 @@ TRADER_PROFIT_SPLIT = 0.80  # FTMO funded: trader keeps 80%
 # inability to fill at exact daily close.  Apply uniformly across bots.
 LIVE_DEGRADATION_MULTIPLIER = 0.60
 
-# BTC: fast trend 5/75/2x at 12%. Switched 2026-04-26 from 30/150/4x.
-# See settings.yaml comment for the rationale.
-BTC_CONFIG = {
-    "fast": 5, "slow": 75, "atr_mult": 2.0, "size_pct": 0.12,
-    "cost_round_trip_bps": 10.0, "slippage_bps_per_side": 5.0,
-}
+BTC_CONFIG = _build_btc_config(_CFG)
 
-# Forex: 3 pairs at 5% each, fast configs from 2026-04-26 frequency diagnostic.
-FOREX_PAIRS = [
-    {"yf_symbol": "GBPJPY=X", "name": "GBPJPY",
-     "fast": 5, "slow": 20, "atr_mult": 2.0, "size_pct": 0.05},
-    {"yf_symbol": "USDJPY=X", "name": "USDJPY",
-     "fast": 5, "slow": 20, "atr_mult": 2.0, "size_pct": 0.05},
-    {"yf_symbol": "GBPUSD=X", "name": "GBPUSD",
-     "fast": 20, "slow": 75, "atr_mult": 2.0, "size_pct": 0.05},
-]
+FOREX_PAIRS = _build_forex_pairs(_CFG)
 FOREX_COSTS = {
     # Forex spreads on majors are 0.5-1 pip; round-trip ~2 bps + 0.5 bps slip/side.
     "cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5,
@@ -144,11 +224,11 @@ def daily_position_flag_from_signals(bars: pd.DataFrame, fast: int, slow: int) -
 def run_btc_backtest(start: str = "2013-01-01") -> tuple[pd.Series, pd.Series]:
     """Daily return + daily in-position-flag series for the BTC bot."""
     logger.info(
-        "Backtesting BTC bot: %d/%d MA, %.0f%% size, %.0fx ATR",
+        "Backtesting BTC bot: %d/%d MA, %.0f%% size, %.1fx ATR",
         BTC_CONFIG["fast"], BTC_CONFIG["slow"],
         BTC_CONFIG["size_pct"] * 100, BTC_CONFIG["atr_mult"],
     )
-    bars = fetch_yfinance("BTC-USD", start=start)
+    bars = fetch_yfinance(_yf_symbol_for(BTC_CONFIG["symbol"]), start=start)
     result = backtest_btc_trend(
         bars,
         position_size_pct=BTC_CONFIG["size_pct"],
@@ -173,7 +253,11 @@ def run_btc_backtest(start: str = "2013-01-01") -> tuple[pd.Series, pd.Series]:
 
 def run_forex_backtest(start: str = "2013-01-01") -> tuple[pd.Series, dict, pd.Series]:
     """Daily return series + total exposure series + per-pair stats."""
-    logger.info("Backtesting forex bot: 3 pairs (GBPJPY, USDJPY, GBPUSD)")
+    logger.info(
+        "Backtesting forex bot: %d pairs (%s)",
+        len(FOREX_PAIRS),
+        ", ".join(p["name"] for p in FOREX_PAIRS),
+    )
     pair_returns: dict[str, pd.Series] = {}
     pair_exposures: dict[str, pd.Series] = {}
     pair_summary = {}
@@ -369,12 +453,12 @@ def report(sim: dict, btc_summary: dict, forex_summary: dict,
     print("=" * 84)
     btc = BTC_CONFIG
     fx_pair_strs = " + ".join(
-        f"{p['name']} {p['fast']}/{p['slow']}/{p['atr_mult']:.0f}x@{p['size_pct']*100:.0f}%"
+        f"{p['name']} {p['fast']}/{p['slow']}/{p['atr_mult']:.1f}x@{p['size_pct']*100:.0f}%"
         for p in FOREX_PAIRS
     )
     print(
         f"  Equity (LightGBM ^GSPC) + "
-        f"BTC ({btc['fast']}/{btc['slow']}/{btc['size_pct']*100:.0f}%/{btc['atr_mult']:.0f}x)"
+        f"BTC ({btc['fast']}/{btc['slow']}/{btc['size_pct']*100:.0f}%/{btc['atr_mult']:.1f}x)"
     )
     print(f"  Forex: {fx_pair_strs}")
 
@@ -423,7 +507,10 @@ def report(sim: dict, btc_summary: dict, forex_summary: dict,
     median_year_gross = float(yearly.median())
     median_year_live = median_year_gross * LIVE_DEGRADATION_MULTIPLIER
 
-    print("\n--- Trader take-home (FTMO 80% profit split on $100K funded) ---")
+    print(
+        f"\n--- Trader take-home (FTMO {TRADER_PROFIT_SPLIT*100:.0f}% profit split on "
+        f"${INITIAL_EQUITY:,.0f} funded) ---"
+    )
     print(f"  Average annual income (gross) : ${annual_income_gross:>10,.0f}/yr")
     print(f"  Average annual income (live)  : ${annual_income_live:>10,.0f}/yr   "
           f"<-- realistic estimate")
@@ -438,10 +525,10 @@ def report(sim: dict, btc_summary: dict, forex_summary: dict,
 
 def exposure_analysis(btc_exp: pd.Series, forex_exp: pd.Series,
                        equity_returns: dict[int, float]) -> None:
-    """Estimate how often the 60% combined-exposure cap would have bound.
+    """Estimate how often the combined-exposure cap would have bound.
 
-    Equity bot is approximated as 30% (max_position_pct) on every trading
-    day — conservative upper bound since most days it's flat.  BTC + forex
+    Equity bot is approximated as max_position_pct on every trading day —
+    conservative upper bound since most days it's flat. BTC + forex
     contribute their actual day-by-day exposure from in-position flags.
     """
     idx = sorted(set(btc_exp.index) | set(forex_exp.index))
@@ -449,7 +536,9 @@ def exposure_analysis(btc_exp: pd.Series, forex_exp: pd.Series,
         "btc": btc_exp.reindex(idx).fillna(0.0),
         "forex": forex_exp.reindex(idx).fillna(0.0),
     })
-    df["equity_max"] = 0.30  # conservative — equity bot's max position cap
+    # Conservative — equity bot's max position cap from settings.yaml.
+    equity_max_pos = float(_require(_CFG, "execution.max_position_pct"))
+    df["equity_max"] = equity_max_pos
     df["combined_max"] = df["btc"] + df["forex"] + df["equity_max"]
     df["combined_btc_forex"] = df["btc"] + df["forex"]
     n_total = len(df)
@@ -463,12 +552,20 @@ def exposure_analysis(btc_exp: pd.Series, forex_exp: pd.Series,
     print(f"  Total trading days analyzed       : {n_total}")
     print(f"  Days BTC + forex alone exceed cap : {n_cap_breach_btc_forex_only}  "
           f"({n_cap_breach_btc_forex_only/n_total*100:.2f}%)")
-    print(f"  Days w/ assumed equity 30% > cap  : {n_cap_breach_with_max_equity}  "
-          f"({n_cap_breach_with_max_equity/n_total*100:.2f}%) "
-          f"<-- worst-case if equity bot always at max")
-    print(f"  Max simultaneous (BTC+forex+30%)  : {max_combined*100:.2f}%")
-    print(f"  Cap headroom (60% - max stack)    : "
-          f"{(COMBINED_EXPOSURE_CAP_PCT - max_combined)*100:+.2f}pp")
+    print(
+        f"  Days w/ assumed equity {equity_max_pos*100:.0f}% > cap  : "
+        f"{n_cap_breach_with_max_equity}  "
+        f"({n_cap_breach_with_max_equity/n_total*100:.2f}%) "
+        f"<-- worst-case if equity bot always at max"
+    )
+    print(
+        f"  Max simultaneous (BTC+forex+{equity_max_pos*100:.0f}%)  : "
+        f"{max_combined*100:.2f}%"
+    )
+    print(
+        f"  Cap headroom ({COMBINED_EXPOSURE_CAP_PCT*100:.0f}% - max stack)    : "
+        f"{(COMBINED_EXPOSURE_CAP_PCT - max_combined)*100:+.2f}pp"
+    )
 
 
 def main() -> None:
@@ -484,7 +581,13 @@ def main() -> None:
     cal = pd.DatetimeIndex(sorted(set(btc_returns.index) | set(forex_returns.index)))
     equity_daily = equity_daily_returns(equity_annual, cal)
 
-    btc_summary = {"config": "30/150/12%/4x"}
+    btc_summary = {
+        "config": (
+            f"{BTC_CONFIG['fast']}/{BTC_CONFIG['slow']}/"
+            f"{BTC_CONFIG['size_pct'] * 100:.0f}%/"
+            f"{BTC_CONFIG['atr_mult']:.1f}x"
+        )
+    }
 
     sim_full = combined_simulation(btc_returns, forex_returns, equity_daily)
     report(sim_full, btc_summary, forex_summary, equity_annual,

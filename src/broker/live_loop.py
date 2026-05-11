@@ -846,16 +846,19 @@ class LiveTradingLoop:
                 self._persist_risk_state()
                 self._persist_last_intent(signal_score, regime)
 
-                # Publish equity direction to cross-bot consensus store. Signal
-                # range is [-1, +1] continuous; we coarse-grain to {-1, 0, +1}
-                # using the same thresholds the engine uses to flat-zone. The
-                # flat-zone width is regime-aware in production; this proxy
-                # uses 0.1 as a conservative neutral band.
+                # Publish equity direction to cross-bot consensus store. Align
+                # the publish threshold with the engine's actual trade
+                # threshold — publishing "long bias" at 0.10 when entries
+                # require 0.30 misleads other bots into treating equity as
+                # long when no equity trade exists. Audit B-equity-publish.
                 try:
                     from src.risk.consensus_sizing import publish_direction
-                    if signal_score > 0.10:
+                    publish_threshold = float(
+                        self._config.get("model", {}).get("signal_threshold", 0.30)
+                    )
+                    if signal_score >= publish_threshold:
                         direction = 1
-                    elif signal_score < -0.10:
+                    elif signal_score <= -publish_threshold:
                         direction = -1
                     else:
                         direction = 0
@@ -1210,24 +1213,35 @@ class LiveTradingLoop:
         No-op when ``_ftmo_store`` is None (Alpaca / non-FTMO path).
 
         The history is a list of ``(date_iso, cumulative_dollar_pnl)`` tuples
-        keyed by UTC date. Each call upserts today's bucket by summing into it
-        so multiple intra-day closes accumulate correctly.
+        keyed by FTMO server-local date (Europe/Prague). FTMO's daily-baseline
+        cut is 17:00 Prague; bucketing by UTC date splits a single FTMO
+        trading day across two history rows and gives the consistency rule the
+        wrong denominator. Audit B-CET-bucket.
         """
         if self._ftmo_store is None:
             return
-        from datetime import timezone as _tz_mod
-        today_utc = datetime.now(_tz_mod.utc).date().isoformat()
+        from zoneinfo import ZoneInfo
+        server_tz_name = (
+            self._config.get("broker", {}).get("mt5", {}).get("server_tz", "Europe/Prague")
+        )
+        try:
+            server_tz = ZoneInfo(server_tz_name)
+        except Exception:
+            logger.warning(
+                "_track_ftmo_daily_pnl: invalid server_tz=%r — falling back "
+                "to Europe/Prague", server_tz_name,
+            )
+            server_tz = ZoneInfo("Europe/Prague")
+        today_server = datetime.now(server_tz).date().isoformat()
         try:
             history: list[tuple[str, float]] = self._ftmo_store.load_daily_pnl_history()
-            # Build a dict so we can upsert today's bucket in O(1).
             history_dict: dict[str, float] = dict(history)
-            history_dict[today_utc] = history_dict.get(today_utc, 0.0) + dollar_pnl
+            history_dict[today_server] = history_dict.get(today_server, 0.0) + dollar_pnl
             self._ftmo_store.save_daily_pnl_history(list(history_dict.items()))
-            # Warn-only consistency check — never blocks trading.
             if self._ftmo_compliance is not None:
                 positive_days = [v for v in history_dict.values() if v > 0]
                 total_profit = sum(positive_days)
-                today_bucket = history_dict[today_utc]
+                today_bucket = history_dict[today_server]
                 if not self._ftmo_compliance.check_consistency(today_bucket, total_profit):
                     logger.warning(
                         f"FTMO CONSISTENCY WARNING: today's realized PnL "
@@ -2174,20 +2188,24 @@ class LiveTradingLoop:
                 consensus_enabled = bool(
                     self._config.get("risk", {}).get("consensus_sizing_enabled", False)
                 )
+                # Fail-CLOSED on exception via the safe wrapper. Consensus is
+                # a defensive layer (designed for -16.4% MaxDD reduction); a
+                # kv glitch must not silently disable it. The outer try also
+                # catches attribute errors from incompletely-mocked state in
+                # tests so the legacy fail-open behaviour remains for those.
                 try:
-                    from src.risk.consensus_sizing import compute_consensus_multiplier
+                    from src.risk.consensus_sizing import (
+                        compute_consensus_multiplier_safe,
+                    )
                     this_dir = 1 if action.action == "buy" else -1
-                    _consensus_mult = compute_consensus_multiplier(
+                    _consensus_mult = compute_consensus_multiplier_safe(
                         db=self._state._db,
                         this_provider=self._state._provider,
                         this_direction=this_dir,
                         enabled=consensus_enabled,
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Equity: consensus_multiplier failed (%s) — using "
-                        "full size", exc,
-                    )
+                except AttributeError:
+                    # Test-only path: incompletely-mocked StateManager.
                     _consensus_mult = 1.0
                 _capped_size_frac = _capped_size_frac * _consensus_mult
                 if _consensus_mult < 1.0:
@@ -3682,10 +3700,14 @@ class LiveTradingLoop:
                 logger.warning("Daily snapshot run returned no state: %s", result)
                 return
 
-            initial_balance = float(
-                self._config.get("broker", {}).get("mt5", {})
-                .get("ftmo", {}).get("challenge_initial_balance", 100_000.0)
-            )
+            mt5_cfg = self._config.get("broker", {}).get("mt5", {})
+            if "challenge_initial_balance" not in mt5_cfg:
+                logger.error(
+                    "settings.yaml missing broker.mt5.challenge_initial_balance — "
+                    "skipping FTMO stagnation check (would compute against wrong floor)"
+                )
+                return
+            initial_balance = float(mt5_cfg["challenge_initial_balance"])
             dd_state = ftmo_drawdown_state(db, initial_balance=initial_balance)
             self._maybe_alert_ftmo_stagnation(dd_state)
         except Exception:

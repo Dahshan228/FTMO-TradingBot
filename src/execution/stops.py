@@ -159,6 +159,15 @@ def check_stops(
             # would leave the dashboard display and any state-restore round-
             # trip showing a looser level than the engine actually exits at.
             state.trailing_stop_price = trail_price
+            # Post-partial: ratchet SL up to track trail. Without this, after
+            # partial re-anchors SL to entry, a subsequent retrace that breaks
+            # both trail AND entry on the same bar exits at SL=entry rather
+            # than at the (higher) trail_price — silent profit leakage of
+            # whatever the trail had already locked in. SL is checked first
+            # in this function, so it must already be at trail level before
+            # the bar that retraces.
+            if state.partial_taken and trail_price > state.stop_loss_price:
+                state.stop_loss_price = trail_price
             # Daily-bar mode: don't fire on the bar where activation happened.
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
@@ -183,6 +192,9 @@ def check_stops(
             trail_price = ref_low * (1.0 + state.trailing_stop_pct)
             # Persist same level we fire-check against (see long-side note).
             state.trailing_stop_price = trail_price
+            # Post-partial ratchet (short side: SL tightens DOWN to trail).
+            if state.partial_taken and trail_price < state.stop_loss_price:
+                state.stop_loss_price = trail_price
             same_bar_activation = daily_bar_mode and not was_active
             if not same_bar_activation:
                 if open_ is not None and open_ >= trail_price:
@@ -198,11 +210,15 @@ def check_stops(
             threshold_price = state.entry_price * (1.0 + state.partial_profit_threshold)
             if high >= threshold_price:
                 state.partial_taken = True
-                # Re-anchor SL to breakeven after locking in partial profit.
-                # A winner should not be allowed to close below entry — the
-                # trailing stop still tightens further as price rises but can
-                # never loosen below this floor.
-                state.stop_loss_price = state.entry_price
+                # Lift SL floor: at least entry (the documented break-even
+                # floor) but ALSO at least the current trail price if trail
+                # is active. Anchoring only to entry while trail sits at a
+                # higher level means a same-bar retrace exits at entry rather
+                # than the (better) trail — silent profit leakage.
+                floor_candidates = [state.entry_price]
+                if state.trailing_active and state.trailing_stop_price is not None:
+                    floor_candidates.append(state.trailing_stop_price)
+                state.stop_loss_price = max(floor_candidates)
                 return StopResult(
                     reason="partial_profit",
                     exit_price=threshold_price,
@@ -212,8 +228,12 @@ def check_stops(
             threshold_price = state.entry_price * (1.0 - state.partial_profit_threshold)
             if low <= threshold_price:
                 state.partial_taken = True
-                # Re-anchor SL to breakeven (entry price) for the short side.
-                state.stop_loss_price = state.entry_price
+                # Short-side: SL floor is the MIN of entry and current trail
+                # (lower price = tighter for short). See long-side comment.
+                floor_candidates = [state.entry_price]
+                if state.trailing_active and state.trailing_stop_price is not None:
+                    floor_candidates.append(state.trailing_stop_price)
+                state.stop_loss_price = min(floor_candidates)
                 return StopResult(
                     reason="partial_profit",
                     exit_price=threshold_price,

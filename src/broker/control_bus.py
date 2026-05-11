@@ -65,6 +65,18 @@ class ControlBus:
             # Tests / single-thread paths: share connection.
             return self.db.conn
         self._conn = sqlite3.connect(path, check_same_thread=False)
+        # Autocommit mode (isolation_level=None) matches Database's connection:
+        # every statement commits immediately, so we never hold the SQLite
+        # writer lock between statements. Without this, Python sqlite3's
+        # default (``isolation_level=""``) opens an implicit transaction on
+        # any DML and only releases the lock on ``commit()`` — blocking
+        # sibling bots' ``BEGIN IMMEDIATE`` for up to busy_timeout=5000ms.
+        # The explicit ``BEGIN IMMEDIATE`` / ``COMMIT`` block in
+        # claim_pending continues to work correctly under autocommit, and the
+        # ``conn.commit()`` calls in submit/mark_*/reap_stuck become harmless
+        # no-ops (commit on an autocommit connection with no open tx is a
+        # documented no-op).
+        self._conn.isolation_level = None
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")

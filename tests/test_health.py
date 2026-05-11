@@ -323,16 +323,94 @@ def test_news_calendar_fail_when_missing(tmp_path):
     assert out[0].status == FAIL
 
 
-def test_news_calendar_pass_when_fresh(tmp_path):
+def _write_calendar_with_future_event(tmp_path, days_ahead: int) -> None:
+    """Write a single high-impact event ``days_ahead`` days from today."""
     cal = tmp_path / "config" / "economic_calendar.json"
-    cal.parent.mkdir()
+    cal.parent.mkdir(exist_ok=True)
+    target = datetime.now() + timedelta(days=days_ahead)
     cal.write_text(json.dumps([
-        {"date": "2026-04-30", "time": "08:30", "impact": "high", "event": "NFP"},
+        {
+            "date": target.strftime("%Y-%m-%d"),
+            "time": "08:30",
+            "impact": "high",
+            "event": "FUTURE_EVENT",
+        }
     ]))
+
+
+def test_news_calendar_pass_when_content_runway_healthy(tmp_path):
+    """Latest scheduled event >30 days ahead → calendar has healthy runway."""
+    _write_calendar_with_future_event(tmp_path, days_ahead=45)
     db = _make_db_with_state(tmp_path)
     hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
     out = hc.check_news_calendar()
     assert out[0].status == PASS
+
+
+def test_news_calendar_warn_when_runway_thin(tmp_path):
+    """Latest event 7-30 days ahead → WARN (refresh soon)."""
+    _write_calendar_with_future_event(tmp_path, days_ahead=20)
+    db = _make_db_with_state(tmp_path)
+    hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
+    out = hc.check_news_calendar()
+    assert out[0].status == WARN
+
+
+def test_news_calendar_fail_when_runway_critically_short(tmp_path):
+    """Latest event within 14 days → FAIL (refresh now)."""
+    _write_calendar_with_future_event(tmp_path, days_ahead=7)
+    db = _make_db_with_state(tmp_path)
+    hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
+    out = hc.check_news_calendar()
+    assert out[0].status == FAIL
+
+
+def test_news_calendar_fail_when_all_events_past(tmp_path):
+    """All scheduled events are in the past — calendar has zero runway."""
+    cal = tmp_path / "config" / "economic_calendar.json"
+    cal.parent.mkdir()
+    # Use today's date minus a year so all entries are unambiguously past
+    past = (datetime.now() - timedelta(days=365)).strftime("%Y-%m-%d")
+    cal.write_text(json.dumps([
+        {"date": past, "time": "08:30", "impact": "high", "event": "OLD_NFP"},
+    ]))
+    db = _make_db_with_state(tmp_path)
+    hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
+    out = hc.check_news_calendar()
+    assert out[0].status == FAIL
+
+
+def test_news_calendar_fail_when_recently_edited_but_no_future_events(tmp_path):
+    """A calendar edited today but containing zero future events MUST fail.
+
+    This is the silent-pass mode the mtime-based check missed: operator
+    touches the file (re-saved JSON without adding new entries), mtime is
+    fresh, but no upcoming events exist."""
+    cal = tmp_path / "config" / "economic_calendar.json"
+    cal.parent.mkdir()
+    past = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+    cal.write_text(json.dumps([
+        {"date": past, "time": "08:30", "impact": "high", "event": "PAST_CPI"},
+    ]))
+    db = _make_db_with_state(tmp_path)
+    hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
+    out = hc.check_news_calendar()
+    assert out[0].status == FAIL
+
+
+def test_news_calendar_fail_when_no_high_impact_events(tmp_path):
+    """File loads but contains only medium/low-impact entries: still FAIL —
+    we only block on high-impact, so 'no high-impact runway' = unsafe."""
+    cal = tmp_path / "config" / "economic_calendar.json"
+    cal.parent.mkdir()
+    future = (datetime.now() + timedelta(days=45)).strftime("%Y-%m-%d")
+    cal.write_text(json.dumps([
+        {"date": future, "time": "10:00", "impact": "medium", "event": "Retail"},
+    ]))
+    db = _make_db_with_state(tmp_path)
+    hc = HealthChecker(db=db, config=_config(), project_root=tmp_path)
+    out = hc.check_news_calendar()
+    assert out[0].status == FAIL
 
 
 # ----------------------------------------------------------------------

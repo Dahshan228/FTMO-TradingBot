@@ -15,8 +15,11 @@ pure-logic gates and the state holder.
 """
 
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -94,11 +97,19 @@ class FTMOCompliance:
         store: "FTMOStateStore",
         daily_loss_pct: float = 0.05,
         overall_loss_pct: float = 0.10,
+        max_age_hours: float = 26.0,
     ) -> "FTMOCompliance":
         """Rehydrate an FTMOCompliance instance from a persisted store.
 
         The prev_day_close_equity is loaded from the store so that the daily
         loss baseline is restored correctly across process restarts.
+
+        ``max_age_hours`` guards against a multi-day outage rehydrating a
+        stale ``prev_day_close`` as today's floor. If the persisted row's
+        age exceeds the threshold, the baseline falls back to
+        ``initial_balance`` and a warning is logged. The default of 26
+        hours leaves a 2-hour margin past the 17:00 Europe/Prague daily
+        reset cadence to absorb cron jitter on a healthy system.
         """
         fc = cls(
             initial_balance=initial_balance,
@@ -106,9 +117,24 @@ class FTMOCompliance:
             daily_loss_pct=daily_loss_pct,
             overall_loss_pct=overall_loss_pct,
         )
-        prev_close = store.load_prev_day_close()
-        if prev_close is not None:
-            fc._prev_day_close_equity = prev_close
+        prev_close, age_seconds = store.load_prev_day_close_with_age()
+        if prev_close is None:
+            return fc
+        # If we can't determine age (None), trust the value rather than
+        # discard it — older stores didn't carry timestamps and we don't
+        # want a schema migration to silently widen the daily floor.
+        if age_seconds is not None and age_seconds > max_age_hours * 3600:
+            logger.warning(
+                "FTMOCompliance.from_store: ignoring stale prev_day_close "
+                "(age %.1fh > %.1fh) for provider=%r — falling back to "
+                "initial_balance=%s as daily-loss baseline",
+                age_seconds / 3600.0,
+                max_age_hours,
+                getattr(store, "_provider", "?"),
+                initial_balance,
+            )
+            return fc
+        fc._prev_day_close_equity = prev_close
         return fc
 
 

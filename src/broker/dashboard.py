@@ -1151,7 +1151,7 @@ def _render_recent_trades_table(db: Database) -> None:
     st.dataframe(disp, use_container_width=True, hide_index=True)
 
 
-def _render_performance_section(db: Database) -> None:
+def _render_performance_section(db: Database, initial_balance: float) -> None:
     """Headline KPIs + equity curve + per-symbol breakdown.
 
     Reads from ``daily_snapshots`` and ``closed_trades`` (populated by the
@@ -1159,7 +1159,7 @@ def _render_performance_section(db: Database) -> None:
     isn't written by production paths, so this is the real perf view.
     """
     _render_inactivity_pill(db)
-    _render_ftmo_drawdown_pill(db)
+    _render_ftmo_drawdown_pill(db, initial_balance)
 
     summary = performance_summary(db)
     if summary["n_trades"] == 0:
@@ -1179,7 +1179,7 @@ def _render_performance_section(db: Database) -> None:
     )
 
 
-def _render_ftmo_drawdown_pill(db: Database) -> None:
+def _render_ftmo_drawdown_pill(db: Database, initial_balance: float) -> None:
     """FTMO 8-10% stagnation tracker.
 
     Clause 12.2.3(b) of FTMO US T&C terminates the account if equity stays
@@ -1191,7 +1191,7 @@ def _render_ftmo_drawdown_pill(db: Database) -> None:
     No auto-flatten on entry to the band: locking realized losses + pausing
     new entries is exactly how stagnation termination is triggered.
     """
-    state = ftmo_drawdown_state(db)
+    state = ftmo_drawdown_state(db, initial_balance=initial_balance)
     status = state["status"]
     if status == "unknown" or state["drawdown_pct"] is None:
         st.caption(
@@ -2063,7 +2063,9 @@ def _render_advanced_view(
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     st.markdown("<p class='styled-subheader'>Performance</p>",
                 unsafe_allow_html=True)
-    _render_performance_section(db)
+    _mt5_cfg_perf = config.get("broker", {}).get("mt5", {})
+    _initial_balance_perf = float(_mt5_cfg_perf.get("challenge_initial_balance", starting_equity))
+    _render_performance_section(db, initial_balance=_initial_balance_perf)
 
     st.markdown("<hr class='section-divider'>", unsafe_allow_html=True)
     st.markdown("<p class='styled-subheader'>Reference</p>",

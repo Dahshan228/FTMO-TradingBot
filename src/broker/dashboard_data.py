@@ -57,7 +57,7 @@ def equity_curve(db: Database, starting_equity: float) -> pd.DataFrame:
     return df[["exit_time", "pnl", "equity"]]
 
 
-def ftmo_drawdown_state(db: Database, initial_balance: float = 100_000.0) -> dict:
+def ftmo_drawdown_state(db: Database, initial_balance: float) -> dict:
     """Track equity drawdown vs FTMO bands and 30-day stagnation timer.
 
     Clause 12.2.3(b) of FTMO US T&C terminates the account if equity stays

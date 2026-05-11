@@ -22,6 +22,16 @@ class NewsGate:
     # doesn't halt trading. Caller surfaces the flag via ``is_stale``.
     STALE_HORIZON_DAYS = 14
 
+    # Distinct (but numerically equal) threshold used by the
+    # latest-event-age check: even when SOME upcoming events fall inside
+    # ``STALE_HORIZON_DAYS``, the calendar is still treated as stale if the
+    # *latest* scheduled event is closer than ``CALENDAR_STALE_THRESHOLD_DAYS``
+    # to ``now``. That catches "operator skipped the quarterly refresh and the
+    # file is running out of coverage" — the silent-pass mode where the
+    # forward-looking horizon check would otherwise pass on a few near-term
+    # events while the rest of the calendar is empty.
+    CALENDAR_STALE_THRESHOLD_DAYS = 14
+
     def __init__(self, calendar_path: str, block_before_min: int, block_after_min: int,
                  tz: ZoneInfo | None = None) -> None:
         self._block_before = timedelta(minutes=block_before_min)
@@ -64,6 +74,25 @@ class NewsGate:
                 return False
         return True
 
+    def latest_event_age_days(self, now: datetime | None = None) -> float:
+        """Return ``(latest_event_time - now).total_seconds() / 86400``.
+
+        Positive means the latest scheduled event is in the future (calendar
+        still has runway). Negative means the file's last event has already
+        passed (calendar has zero forward coverage).
+
+        Returns ``-inf`` if there are no events at all so the caller's
+        ``< threshold`` check fails-closed unambiguously.
+        """
+        if not self._events:
+            return float("-inf")
+        ref = now or datetime.now(self._tz)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=self._tz)
+        latest_event_time = max(t for t, _ in self._events)
+        delta = latest_event_time - ref
+        return delta.total_seconds() / 86400.0
+
     def reload(self) -> None:
         """Re-read the calendar file from disk. Updates ``is_loaded``."""
         self._events = self._load_calendar(self._calendar_path)
@@ -96,11 +125,19 @@ class NewsGate:
         else:
             ts = timestamp.astimezone(self._tz)
 
-        # Stale check: if no events fall within the freshness horizon of
+        # Stale check 1: if no events fall within the freshness horizon of
         # the given timestamp, the file is too old to trust. This is the
         # silent-failure mode where the operator skipped a quarterly
         # refresh and the file itself still loads.
         if self.is_stale(now=ts):
+            return True, "calendar_stale"
+
+        # Stale check 2: even when SOME events fall inside the forward
+        # horizon, the calendar can still be running out of coverage if the
+        # *latest* scheduled event is too close to now. A forward-looking
+        # horizon check alone would silently pass with just one near-term
+        # event while the operator has not refreshed the file in months.
+        if self.latest_event_age_days(now=ts) < self.CALENDAR_STALE_THRESHOLD_DAYS:
             return True, "calendar_stale"
 
         for event_time, event_name in self._events:

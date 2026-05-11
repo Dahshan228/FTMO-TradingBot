@@ -156,7 +156,7 @@ def test_load_ftmo_progress_consistency_violation_flagged(tmp_path):
 
     from datetime import date
     today = date.today().isoformat()
-    # Total $1000, today $600 → 600/1000 = 60% > 50%.
+    # Total $1000, today $600 -> 600/1000 = 60% > 50%.
     store.save_daily_pnl_history([("2026-04-24", 400.0), (today, 600.0)])
 
     progress = load_ftmo_progress(
@@ -170,3 +170,118 @@ def test_load_ftmo_progress_consistency_violation_flagged(tmp_path):
     assert progress["consistency_violation"] is True
     assert progress["today_realized_pnl"] == pytest.approx(600.0)
     assert progress["total_profit"] == pytest.approx(1000.0)
+
+
+# ---------------------------------------------------------------------------
+# Fix 4 — from_store staleness guard on prev_day_close_equity
+# ---------------------------------------------------------------------------
+
+
+def _backdate_prev_day_close(db, provider: str, hours: float) -> None:
+    """Force the persisted prev_day_close_equity row's updated_at into the past."""
+    from datetime import datetime, timedelta, timezone
+    past = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE ftmo_state SET updated_at = ? "
+            "WHERE provider = ? AND key = ?",
+            (past, provider, "prev_day_close_equity"),
+        )
+        conn.commit()
+
+
+def test_from_store_ignores_stale_prev_day_close(tmp_path, caplog):
+    """A prev_day_close older than max_age_hours falls back to initial_balance.
+
+    A multi-day process outage must not rehydrate a stale "yesterday close"
+    that locks the daily-loss floor to a number unrelated to today's reality.
+    """
+    import logging
+
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+    store.save_prev_day_close(108_500.0)
+    _backdate_prev_day_close(db, "mt5", hours=72)  # 3 days old
+
+    with caplog.at_level(logging.WARNING, logger="src.risk.ftmo_compliance"):
+        fc = FTMOCompliance.from_store(
+            initial_balance=100_000.0,
+            profit_target_pct=0.10,
+            store=store,
+        )
+
+    # Stale value ignored: baseline reverts to initial_balance.
+    assert fc.daily_loss_baseline == 100_000.0
+    # Warning must mention staleness.
+    stale_warnings = [
+        rec for rec in caplog.records
+        if rec.levelno == logging.WARNING and "stale" in rec.getMessage().lower()
+    ]
+    assert stale_warnings, "expected a staleness warning on rehydration"
+
+
+def test_from_store_uses_fresh_prev_day_close(tmp_path):
+    """A fresh prev_day_close (newer than max_age_hours) is used normally."""
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+    store.save_prev_day_close(108_500.0)
+
+    fc = FTMOCompliance.from_store(
+        initial_balance=100_000.0,
+        profit_target_pct=0.10,
+        store=store,
+    )
+    assert fc.daily_loss_baseline == 108_500.0
+
+
+def test_from_store_respects_custom_max_age_hours(tmp_path):
+    """The max_age_hours parameter is honored when overridden."""
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+    store.save_prev_day_close(108_500.0)
+    _backdate_prev_day_close(db, "mt5", hours=5)  # 5 hours old
+
+    # Default 26h would keep this; explicit 4h must reject it.
+    fc = FTMOCompliance.from_store(
+        initial_balance=100_000.0,
+        profit_target_pct=0.10,
+        store=store,
+        max_age_hours=4,
+    )
+    assert fc.daily_loss_baseline == 100_000.0
+
+
+def test_from_store_handles_missing_age_metadata(tmp_path):
+    """Rows with no recoverable age still rehydrate without crashing.
+
+    If the helper can't determine age (None), we treat the value as fresh
+    rather than dropping it. This matches the pre-fix behavior for stores
+    that don't carry timestamps.
+    """
+    from src.risk.ftmo_compliance import FTMOCompliance, FTMOStateStore
+
+    db = _make_test_db(tmp_path)
+    store = FTMOStateStore(db, provider="mt5")
+    store.save_prev_day_close(108_500.0)
+    # Corrupt the updated_at to an unparseable string.
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE ftmo_state SET updated_at = ? "
+            "WHERE provider = ? AND key = ?",
+            ("not-a-timestamp", "mt5", "prev_day_close_equity"),
+        )
+        conn.commit()
+
+    fc = FTMOCompliance.from_store(
+        initial_balance=100_000.0,
+        profit_target_pct=0.10,
+        store=store,
+    )
+    # Age unknown -> use the value (don't blindly discard).
+    assert fc.daily_loss_baseline == 108_500.0

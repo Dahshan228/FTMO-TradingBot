@@ -303,6 +303,86 @@ class TestPartialProfit:
         assert result3 is not None
         assert result3.reason == "stop_loss"
 
+    def test_partial_lifts_sl_to_trail_when_trail_active_long(self):
+        """When trail is already active at partial-fire time, SL must lift to
+        max(entry, trail_price). Without this, a same-bar retrace exits at
+        entry rather than at the higher trail level (silent profit leakage)."""
+        # trail_pct=0.015 -> activates at 3% gain; partial fires at 4%.
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.015,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        # Bar that fires partial. Trail activates same bar at 104*0.985=102.44.
+        # low=103.0 stays above trail to avoid same-bar trail exit, so partial
+        # fires as the explicit check we're testing.
+        result = check_stops(state, bar_idx=1, high=104.5, low=103.0, close=104.0)
+        assert result is not None
+        assert result.reason == "partial_profit"
+        # Trail at 104.5 * 0.985 = 102.9325. SL floor = max(100, 102.93) = 102.93.
+        assert state.stop_loss_price == pytest.approx(104.5 * 0.985, rel=1e-3)
+        assert state.stop_loss_price > 100.0
+
+    def test_partial_then_trail_ratchets_sl_up_long(self):
+        """On subsequent bars after partial, when trail tightens above SL,
+        SL must ratchet up. Otherwise SL stays stuck at the partial-time level
+        and same-bar retraces lose the tightening trail provides."""
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.015,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        # Bar 1: partial fires at high=104.5. SL lifts to trail (102.9325).
+        r1 = check_stops(state, bar_idx=1, high=104.5, low=103.0, close=104.0)
+        assert r1.reason == "partial_profit"
+        sl_after_partial = state.stop_loss_price
+
+        # Bar 2: price climbs further to 108. The trail uses PRIOR high (104.5)
+        # this bar — same trail price as bar 1 — so no SL change yet.
+        r2 = check_stops(state, bar_idx=2, high=108.0, low=107.0, close=107.5)
+        assert r2 is None
+
+        # Bar 3: trail now references the prior-bar high of 108, tightening to
+        # 108 * 0.985 = 106.38. SL must ratchet up to this level — without
+        # the ratchet, SL would stay at 102.93 and a same-bar retrace through
+        # both levels would exit at 102.93 instead of the better 106.38.
+        r3 = check_stops(state, bar_idx=3, high=108.5, low=107.5, close=108.0)
+        assert r3 is None
+        assert state.stop_loss_price == pytest.approx(108.0 * 0.985, rel=1e-3)
+        assert state.stop_loss_price > sl_after_partial
+
+    def test_partial_does_not_lift_sl_when_trail_inactive(self):
+        """When trail has not activated by partial-fire time, SL re-anchors to
+        entry (the documented break-even floor) — preserves original
+        behaviour."""
+        # trail_pct=0.50 -> activates at 100% gain (never).
+        state = _make_state(
+            side="long",
+            entry_price=100.0,
+            atr=2.0,
+            atr_stop_loss_mult=100.0,
+            atr_take_profit_mult=100.0,
+            trailing_stop_pct=0.50,
+            partial_profit_pct=0.50,
+            partial_profit_threshold=0.04,
+            time_stop_bars=100,
+        )
+        result = check_stops(state, bar_idx=1, high=104.5, low=104.0, close=104.2)
+        assert result.reason == "partial_profit"
+        assert state.stop_loss_price == pytest.approx(100.0)  # entry, not above
+
     def test_partial_only_fires_once(self):
         # After first partial, same price shouldn't fire again.
         state = _make_state(

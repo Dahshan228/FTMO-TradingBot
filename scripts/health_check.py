@@ -148,17 +148,25 @@ def main() -> int:
 
     mt5_mod = None if args.no_mt5 else _connect_mt5()
 
+    mt5_cfg = config.get("broker", {}).get("mt5", {})
+    if "challenge_initial_balance" not in mt5_cfg:
+        raise RuntimeError(
+            "settings.yaml is missing broker.mt5.challenge_initial_balance — "
+            "health_check refuses to run with an unverified FTMO floor."
+        )
+    risk_cfg = config.get("risk", {})
+    if "combined_exposure_cap_pct" not in risk_cfg:
+        raise RuntimeError(
+            "settings.yaml is missing risk.combined_exposure_cap_pct — "
+            "health_check refuses to run with an unverified exposure cap."
+        )
     checker = HealthChecker(
         db=db,
         config=config,
         mt5_module=mt5_mod,
         project_root=project_root,
-        initial_balance=float(
-            config.get("broker", {}).get("mt5", {}).get("ftmo_initial_balance", 100_000.0)
-        ),
-        combined_cap_pct=float(
-            config.get("risk", {}).get("combined_exposure_cap_pct", 0.60)
-        ),
+        initial_balance=float(mt5_cfg["challenge_initial_balance"]),
+        combined_cap_pct=float(risk_cfg["combined_exposure_cap_pct"]),
     )
     results = checker.run_all()
     counts = summarize(results)

@@ -102,6 +102,8 @@ def walk_forward_splits(
     embargo_days: int = EMBARGO_DAYS,
     fold_defs: list[tuple[int, int]] | None = None,
     stride: int = DEFAULT_WALK_FORWARD_STRIDE,
+    lookahead_bars: int | None = None,
+    triple_barrier_max_holding_bars: int | None = None,
 ) -> list[dict]:
     """Generate purged walk-forward CV splits.
 
@@ -114,12 +116,49 @@ def walk_forward_splits(
         stride: Year step between consecutive test folds when fold_defs is
             auto-derived. Default 1 (every year OOS); pass 2 for the legacy
             every-other-year scheme.
+        lookahead_bars: Fixed-horizon label lookahead (config key
+            ``model.lookahead_bars``). When provided, asserted strictly less
+            than ``embargo_days`` so label leakage is impossible. Pass None
+            to skip the assertion (e.g. unit-test fixtures with no config).
+        triple_barrier_max_holding_bars: Triple-barrier label maximum holding
+            window (config key ``model.triple_barrier_max_holding_bars``).
+            Same assertion semantics as ``lookahead_bars``. Whichever of the
+            two horizons is larger drives the actual forward dependency.
 
     Returns:
         List of fold dicts, each with:
             X_train, y_train, X_test, y_test (DataFrames/arrays)
             train_end_year, test_year (ints for logging)
+
+    Raises:
+        ValueError: If ``embargo_days`` does NOT strictly exceed the max of
+            the provided horizon parameters. The walk-forward embargo must
+            cover the entire forward dependency window of the label
+            generator; otherwise the last ``horizon`` training rows carry
+            labels that peek into the test set and silently leak signal
+            into the fold metrics that drive promotion.
     """
+    # Runtime guard against silent label leakage. The default EMBARGO_DAYS=14
+    # is calibrated for lookahead_bars=4 and triple_barrier_max_holding_bars=8
+    # (both below 14). If a user bumps either config value past EMBARGO_DAYS
+    # without updating the embargo, training rows close to the train/test
+    # boundary would carry labels whose forward window overlaps the test set.
+    # Fail loudly here so misconfigurations never reach a promotion decision.
+    horizons = [h for h in (lookahead_bars, triple_barrier_max_holding_bars) if h is not None]
+    if horizons:
+        max_horizon = max(horizons)
+        if embargo_days <= max_horizon:
+            raise ValueError(
+                f"walk_forward_splits: embargo_days={embargo_days} must "
+                f"strictly exceed max label horizon ({max_horizon}: "
+                f"lookahead_bars={lookahead_bars}, "
+                f"triple_barrier_max_holding_bars={triple_barrier_max_holding_bars}). "
+                f"Without this, the last {max_horizon} training rows carry "
+                f"labels that overlap the test window and silently leak "
+                f"forward signal into fold metrics. Either lower the label "
+                f"horizon or raise EMBARGO_DAYS in src/model/train.py."
+            )
+
     ts = pd.to_datetime(features_df["timestamp"])
     feature_cols = [c for c in features_df.columns if c != "timestamp"]
 
@@ -274,6 +313,8 @@ def run_walk_forward(
     signal_threshold: float = 0.3,
     cost_bps: float = 10,
     stride: int = DEFAULT_WALK_FORWARD_STRIDE,
+    lookahead_bars: int | None = None,
+    triple_barrier_max_holding_bars: int | None = None,
 ) -> dict:
     """Run full walk-forward CV: train each fold, backtest, collect metrics.
 
@@ -295,7 +336,11 @@ def run_walk_forward(
             fold_predictions: list of signal score arrays
     """
     prices = prices.reset_index(drop=True)
-    folds = walk_forward_splits(features_df, labels, stride=stride)
+    folds = walk_forward_splits(
+        features_df, labels, stride=stride,
+        lookahead_bars=lookahead_bars,
+        triple_barrier_max_holding_bars=triple_barrier_max_holding_bars,
+    )
     ts = pd.to_datetime(features_df["timestamp"])
 
     fold_metrics = []
@@ -359,6 +404,8 @@ def run_walk_forward_exec_engine(
     save_dir: str | None = None,
     stride: int = DEFAULT_WALK_FORWARD_STRIDE,
     regimes: pd.Series | None = None,
+    lookahead_bars: int | None = None,
+    triple_barrier_max_holding_bars: int | None = None,
 ) -> dict:
     """Walk-forward CV using the real ExecutionEngine (stops, cooldown, sizing).
 
@@ -389,7 +436,11 @@ def run_walk_forward_exec_engine(
     atr = atr.reset_index(drop=True)
     if regimes is not None:
         regimes = regimes.reset_index(drop=True)
-    folds = walk_forward_splits(features_df, labels, stride=stride)
+    folds = walk_forward_splits(
+        features_df, labels, stride=stride,
+        lookahead_bars=lookahead_bars,
+        triple_barrier_max_holding_bars=triple_barrier_max_holding_bars,
+    )
     ts = pd.to_datetime(features_df["timestamp"])
     valid_labels = labels.notna()
 
@@ -659,6 +710,8 @@ def tune_hyperparameters(
     config: dict,
     n_trials: int = 100,
     regimes: pd.Series | None = None,
+    lookahead_bars: int | None = None,
+    triple_barrier_max_holding_bars: int | None = None,
 ) -> dict:
     """Find best LightGBM hyperparameters via Optuna.
 
@@ -732,6 +785,8 @@ def tune_hyperparameters(
             config=trial_config,
             params=params,
             regimes=regimes,
+            lookahead_bars=lookahead_bars,
+            triple_barrier_max_holding_bars=triple_barrier_max_holding_bars,
         )
 
         all_fold_metrics = result["fold_metrics"]

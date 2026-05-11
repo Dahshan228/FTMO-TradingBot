@@ -94,27 +94,27 @@ class BTCTrendRunner:
         btc_cfg = config["broker"]["btc"]
         self._symbol: str = btc_cfg["symbol"]
         self._timeframe: str = btc_cfg.get("timeframe", "D1")
-        # Audit H8: BTC defaults below match the PRE-2026-05-03 SLOW config
-        # (0.10, 3.0, 50, 200). The live config flipped to FAST values (0.15,
-        # 2.0, 5, 75) but if a stale settings.yaml is missing a key, this bot
-        # would silently revert to the slow strategy. Warn loudly so the
-        # operator can fix the config rather than running a different
-        # strategy than intended.
+        # Audit H8: required strategy keys must be present. The legacy
+        # behaviour silently defaulted missing keys to the PRE-2026-05-03 SLOW
+        # config (0.10/3.0/50/200), trading a totally different strategy
+        # than the operator intended. Fail-loud: refuse to start when a key
+        # is missing so config drift surfaces immediately instead of as
+        # quiet performance divergence weeks later.
         _required_btc_keys = (
             "position_size_pct", "atr_stop_mult", "fast_ma_window", "slow_ma_window",
         )
         _missing = [k for k in _required_btc_keys if k not in btc_cfg]
         if _missing:
-            logger.warning(
-                "BTCTrendRunner: settings.yaml is missing %s — falling back to "
-                "PRE-FX_DBL_BTC15 defaults. Bot will trade the OLD slow-config "
-                "strategy until settings.yaml is repaired.",
-                _missing,
+            raise RuntimeError(
+                f"BTCTrendRunner: settings.yaml broker.btc is missing required "
+                f"keys {_missing}. Refusing to launch with implicit defaults — "
+                f"would silently trade a stale strategy. Restore the keys from "
+                f"the documented Wave 2B config and try again."
             )
-        self._position_size_pct: float = float(btc_cfg.get("position_size_pct", 0.10))
-        self._atr_stop_mult: float = float(btc_cfg.get("atr_stop_mult", 3.0))
-        self._fast_window: int = int(btc_cfg.get("fast_ma_window", 50))
-        self._slow_window: int = int(btc_cfg.get("slow_ma_window", 200))
+        self._position_size_pct: float = float(btc_cfg["position_size_pct"])
+        self._atr_stop_mult: float = float(btc_cfg["atr_stop_mult"])
+        self._fast_window: int = int(btc_cfg["fast_ma_window"])
+        self._slow_window: int = int(btc_cfg["slow_ma_window"])
         self._signal_hour: int = int(btc_cfg.get("signal_check_hour_utc", 0))
         self._signal_minute: int = int(btc_cfg.get("signal_check_minute_utc", 15))
         self._monitor_interval: int = int(btc_cfg.get("monitoring_interval_min", 5))
@@ -675,22 +675,17 @@ class BTCTrendRunner:
         consensus_enabled = bool(
             self._config.get("risk", {}).get("consensus_sizing_enabled", False)
         )
-        try:
-            from src.risk.consensus_sizing import compute_consensus_multiplier
-            mult = compute_consensus_multiplier(
-                db=self._state._db,
-                this_provider=self._state._provider,
-                this_direction=1,  # BTC entering long
-                enabled=consensus_enabled,
-            )
-        except Exception as exc:
-            # Fail-open: if consensus calc raises, use full size. Worse to
-            # silently miss entries than to fire at full size on a kv glitch.
-            logger.warning(
-                "BTCTrendRunner: consensus_multiplier failed (%s) — using "
-                "full size", exc,
-            )
-            mult = 1.0
+        # Fail-CLOSED on exception: consensus is a defensive layer (designed
+        # for -16.4% MaxDD reduction). A kv glitch should not silently disable
+        # it. The _safe wrapper returns the most-defensive 0.50x multiplier
+        # rather than risking full-size during the glitch.
+        from src.risk.consensus_sizing import compute_consensus_multiplier_safe
+        mult = compute_consensus_multiplier_safe(
+            db=self._state._db,
+            this_provider=self._state._provider,
+            this_direction=1,  # BTC entering long
+            enabled=consensus_enabled,
+        )
         effective_size_pct = self._position_size_pct * mult
         if mult < 1.0:
             logger.info(
@@ -763,9 +758,13 @@ class BTCTrendRunner:
         from src.risk.combined_exposure import (
             record_pending_entry, clear_pending_entry,
         )
+        # Reserve the EFFECTIVE size (post-consensus), not the base. Reserving
+        # base would project BTC at 15% during the broker round-trip when the
+        # actual order is sized at 7.5% under consensus shrink — falsely
+        # blocking legitimate parallel forex/equity entries.
         record_pending_entry(self._state._db,
                              provider=self._state._provider,
-                             size_pct=self._position_size_pct)
+                             size_pct=effective_size_pct)
 
         try:
             order = self._broker.submit_order(
@@ -1620,6 +1619,24 @@ class BTCTrendRunner:
             )
             return
 
+        # Re-check under the lock immediately before calling modify_stops.
+        # Without this, _close_position (death cross / inner-kill / FTMO) could
+        # have closed and even reused the ticket between the snapshot read and
+        # the broker call — modifying SL on a stale/recycled ticket. Audit
+        # B7. The lock is held only across the snapshot check, NOT across the
+        # broker round-trip (would serialize the bot's hot path).
+        with self._position_lock:
+            if self._position is None:
+                return
+            current_ref = self._position.get("broker_ref")
+            if current_ref != broker_ref:
+                logger.warning(
+                    "BTCTrendRunner: main BE move skipped — broker_ref "
+                    "changed (snapshot=%s current=%s); position cycled "
+                    "during the SOP check window", broker_ref, current_ref,
+                )
+                return
+
         try:
             self._broker.modify_stops(position_ref=broker_ref, sl=entry_price)
         except Exception as exc:
@@ -1630,11 +1647,20 @@ class BTCTrendRunner:
             return
 
         # Persist the flag under the lock. Re-check that the position still
-        # exists; a race with _close_position could have flattened it between
-        # the trigger check and now.
+        # exists AND still has the same broker_ref; the broker round-trip
+        # could have allowed a concurrent _close_position to slip through.
         with self._position_lock:
             if self._position is None:
                 # Position closed concurrently — nothing to update.
+                return
+            if self._position.get("broker_ref") != broker_ref:
+                # Different broker_ref means a new position was opened during
+                # our modify_stops call. The new position's SL is whatever it
+                # was opened with; we must NOT stamp main_be_fired on it.
+                logger.warning(
+                    "BTCTrendRunner: BE persist skipped — broker_ref drift "
+                    "during modify_stops window"
+                )
                 return
             self._position["main_be_fired"] = True
             self._position["sl_price"] = entry_price

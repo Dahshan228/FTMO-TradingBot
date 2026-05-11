@@ -24,16 +24,25 @@ SAMPLE_EVENTS = [
     {"date": "2026-05-07", "time": "14:00", "event": "FOMC Decision", "impact": "high"},
     {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
     {"date": "2026-05-15", "time": "10:00", "event": "Retail Sales", "impact": "medium"},
+    # Far-future high-impact entry keeps the calendar past the
+    # CALENDAR_STALE_THRESHOLD_DAYS=14 latest-event-age check when probes
+    # are taken in early-May 2026. Tests that explicitly probe staleness
+    # use bespoke fixtures with no future events.
+    {"date": "2026-09-17", "time": "14:00", "event": "Future FOMC", "impact": "high"},
 ]
 
 
 class TestNewsGateStaleness:
     def test_stale_when_no_events_in_horizon(self):
-        # All events in SAMPLE_EVENTS are in May 2026. Probe 'now' in June
+        # All events in this fixture are May 2026; probe 'now' in October
         # 2026 — nothing within the 14-day horizon.
-        path = _write_calendar(SAMPLE_EVENTS)
+        events = [
+            {"date": "2026-05-07", "time": "14:00", "event": "FOMC", "impact": "high"},
+            {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        path = _write_calendar(events)
         gate = NewsGate(path, block_before_min=30, block_after_min=15)
-        now = datetime(2026, 6, 1, 12, 0)
+        now = datetime(2026, 10, 1, 12, 0)
         assert gate.is_stale(now=now) is True
 
     def test_not_stale_when_future_event_in_horizon(self):
@@ -138,7 +147,11 @@ class TestNewsGateEdgeCases:
         """Calendar parses fine but every event is in the past relative
         to now. is_stale=True → should_block returns calendar_stale.
         """
-        path = _write_calendar(SAMPLE_EVENTS)  # all in May 2026
+        events = [
+            {"date": "2026-05-07", "time": "14:00", "event": "FOMC", "impact": "high"},
+            {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        path = _write_calendar(events)
         gate = NewsGate(path, block_before_min=30, block_after_min=15)
         # Probe in June 2026 — past all events, no upcoming within horizon
         ts = datetime(2026, 6, 1, 12, 0)
@@ -188,6 +201,9 @@ class TestNewsGateEdgeCases:
         events = [
             {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
             {"date": "2026-05-13", "time": "14:00", "event": "FOMC Minutes", "impact": "high"},
+            # Far-future high-impact entry keeps the latest-event-age check
+            # from tripping when probes are on 2026-05-13.
+            {"date": "2026-09-17", "time": "14:00", "event": "Future FOMC", "impact": "high"},
         ]
         path = _write_calendar(events)
         gate = NewsGate(path, block_before_min=30, block_after_min=15)
@@ -210,6 +226,10 @@ class TestNewsGateEdgeCases:
         """
         events = [
             {"date": "2026-05-13", "time": "08:30", "event": "CPI", "impact": "high"},
+            # Far-future entry keeps the calendar past the latest-event-age
+            # threshold so the partial-corruption assertion below trips the
+            # CPI window, not the staleness gate.
+            {"date": "2026-09-17", "time": "14:00", "event": "Future FOMC", "impact": "high"},
             {"date": "BADDATE", "impact": "high"},  # missing 'time' and 'event'
         ]
         path = _write_calendar(events)
@@ -221,3 +241,79 @@ class TestNewsGateEdgeCases:
         blocked, reason = gate.should_block(datetime(2026, 5, 13, 8, 30))
         assert blocked is True
         assert "CPI" in reason
+
+
+class TestNewsGateLatestEventStaleness:
+    """Latest-event-age staleness: even when SOME upcoming events exist within
+    14 days, the calendar must fail-closed if the *latest* scheduled event is
+    too close — that means coverage is running out (operator missed a refresh).
+    """
+
+    def test_latest_event_age_days_returns_days_to_latest(self):
+        events = [
+            {"date": "2026-05-15", "time": "08:30", "event": "CPI", "impact": "high"},
+            {"date": "2026-06-15", "time": "08:30", "event": "FOMC", "impact": "high"},
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        now = datetime(2026, 5, 1, 12, 0)
+        # Latest event is 2026-06-15 08:30 — about 44 days from 2026-05-01 12:00.
+        age = gate.latest_event_age_days(now)
+        assert 43 <= age <= 45
+
+    def test_latest_event_age_days_negative_when_all_past(self):
+        events = [
+            {"date": "2026-04-15", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        now = datetime(2026, 5, 1, 12, 0)
+        # Latest event is 16 days BEFORE now → negative.
+        age = gate.latest_event_age_days(now)
+        assert age < 0
+
+    def test_passes_when_latest_event_30_days_away(self):
+        """Calendar with latest event 30 days in future passes staleness check."""
+        events = [
+            {"date": "2026-05-15", "time": "08:30", "event": "CPI", "impact": "high"},
+            {"date": "2026-06-10", "time": "08:30", "event": "FOMC", "impact": "high"},
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        # Probe at 2026-05-11 12:00 — latest event 6/10 is 30 days out.
+        ts = datetime(2026, 5, 11, 12, 0)
+        blocked, reason = gate.should_block(ts)
+        # Not in any event window AND latest event is 30 days away → passes.
+        assert blocked is False, f"unexpected block, reason={reason}"
+
+    def test_fails_closed_when_latest_event_within_threshold(self):
+        """When latest scheduled event is within 14 days, calendar is stale —
+        coverage is running out, operator must refresh."""
+        events = [
+            {"date": "2026-05-15", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        # Probe at 2026-05-08 — latest event is only 7 days out.
+        ts = datetime(2026, 5, 8, 12, 0)
+        blocked, reason = gate.should_block(ts)
+        assert blocked is True
+        assert reason == "calendar_stale"
+
+    def test_fails_closed_when_latest_event_in_past(self):
+        """All events in past — latest is negative days away. Fail-closed."""
+        events = [
+            {"date": "2026-04-15", "time": "08:30", "event": "CPI", "impact": "high"},
+        ]
+        path = _write_calendar(events)
+        gate = NewsGate(path, block_before_min=30, block_after_min=15)
+        ts = datetime(2026, 5, 8, 12, 0)
+        blocked, reason = gate.should_block(ts)
+        assert blocked is True
+        assert reason == "calendar_stale"
+
+    def test_calendar_stale_threshold_constant_exists(self):
+        """The threshold is exposed as a class constant for visibility."""
+        from src.broker.news_gate import NewsGate
+        assert hasattr(NewsGate, "CALENDAR_STALE_THRESHOLD_DAYS")
+        assert NewsGate.CALENDAR_STALE_THRESHOLD_DAYS == 14

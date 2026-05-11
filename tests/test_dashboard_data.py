@@ -1168,7 +1168,7 @@ class TestLastTradeActivity:
 class TestFtmoDrawdownState:
     def test_no_snapshots_returns_unknown(self):
         db = _make_db()
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "unknown"
         assert out["drawdown_pct"] is None
         assert out["days_in_danger"] == 0
@@ -1176,7 +1176,7 @@ class TestFtmoDrawdownState:
     def test_green_band_above_5pct_buffer(self):
         db = _make_db()
         _insert_snapshot(db, date.today(), 100000.0, 99500.0)  # -0.5%
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "green"
         assert out["drawdown_pct"] == pytest.approx(0.005)
         assert out["days_in_danger"] == 0
@@ -1184,14 +1184,14 @@ class TestFtmoDrawdownState:
     def test_yellow_band_5_to_8pct(self):
         db = _make_db()
         _insert_snapshot(db, date.today(), 100000.0, 93000.0)  # -7%
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "yellow"
         assert out["days_in_danger"] == 0
 
     def test_orange_band_8pct_short_timer(self):
         db = _make_db()
         _insert_snapshot(db, date.today(), 100000.0, 91500.0)  # -8.5%
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "orange"
         assert out["days_in_danger"] == 1
 
@@ -1201,7 +1201,7 @@ class TestFtmoDrawdownState:
         for i in range(25):
             d = date.today() - timedelta(days=24 - i)
             _insert_snapshot(db, d, 100000.0, 91000.0)
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "red"
         assert out["days_in_danger"] == 25
 
@@ -1218,7 +1218,7 @@ class TestFtmoDrawdownState:
         for i in range(4):
             d = date.today() - timedelta(days=4 - i)
             _insert_snapshot(db, d, 100000.0, 91000.0)
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["status"] == "orange"
         # Counter only sees the most-recent run of 4 below threshold
         assert out["days_in_danger"] == 4
@@ -1234,6 +1234,6 @@ class TestFtmoDrawdownState:
         """An equity ABOVE initial means zero DD, not negative."""
         db = _make_db()
         _insert_snapshot(db, date.today(), 100000.0, 105000.0)
-        out = ftmo_drawdown_state(db)
+        out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["drawdown_pct"] == 0.0
         assert out["status"] == "green"

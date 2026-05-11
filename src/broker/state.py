@@ -188,43 +188,58 @@ class StateManager:
     # ------------------------------------------------------------------
 
     def save_position(self, position: Position | None) -> None:
-        """Persist (or clear) the current open position for this provider."""
+        """Persist (or clear) the current open position for this provider.
+
+        DELETE + INSERT are wrapped in an explicit ``BEGIN IMMEDIATE`` /
+        ``COMMIT`` so a crash (or any exception) between the two statements
+        rolls back the DELETE — preserving the prior row. The Database
+        connection runs in autocommit mode (``isolation_level=None``), so a
+        bare DELETE auto-commits independently of the INSERT, which would
+        otherwise leave the positions table empty after a torn write while
+        the real broker still has a position open. This mirrors the pattern
+        used in ``Database.set_state_many`` and ``Database.insert_bars``.
+        """
         with self._db.get_connection() as conn:
             cursor = conn.cursor()
-            # Always remove the existing row for this provider first so that
-            # save_position(None) reliably clears state and save_position(pos)
-            # never accumulates duplicates.
-            cursor.execute(
-                "DELETE FROM positions WHERE provider = ?",
-                (self._provider,),
-            )
-            if position is not None:
-                ss = position.stop_state
-                stop_state_json = json.dumps(dataclasses.asdict(ss))
+            cursor.execute("BEGIN IMMEDIATE")
+            try:
+                # Always remove the existing row for this provider first so that
+                # save_position(None) reliably clears state and save_position(pos)
+                # never accumulates duplicates.
                 cursor.execute(
-                    """
-                    INSERT INTO positions
-                        (provider, side, entry_price, entry_bar, entry_time,
-                         size, qty, sl_price, tp_price, atr, broker_ref,
-                         stop_state_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        self._provider,
-                        position.side,
-                        position.entry_price,
-                        position.entry_bar,
-                        position.entry_time.isoformat(),
-                        position.size,
-                        float(position.qty),
-                        ss.stop_loss_price,
-                        ss.take_profit_price,
-                        ss.atr,  # real ATR value used at entry
-                        position.broker_ref,
-                        stop_state_json,
-                    ),
+                    "DELETE FROM positions WHERE provider = ?",
+                    (self._provider,),
                 )
-            conn.commit()
+                if position is not None:
+                    ss = position.stop_state
+                    stop_state_json = json.dumps(dataclasses.asdict(ss))
+                    cursor.execute(
+                        """
+                        INSERT INTO positions
+                            (provider, side, entry_price, entry_bar, entry_time,
+                             size, qty, sl_price, tp_price, atr, broker_ref,
+                             stop_state_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            self._provider,
+                            position.side,
+                            position.entry_price,
+                            position.entry_bar,
+                            position.entry_time.isoformat(),
+                            position.size,
+                            float(position.qty),
+                            ss.stop_loss_price,
+                            ss.take_profit_price,
+                            ss.atr,  # real ATR value used at entry
+                            position.broker_ref,
+                            stop_state_json,
+                        ),
+                    )
+            except Exception:
+                cursor.execute("ROLLBACK")
+                raise
+            cursor.execute("COMMIT")
 
     def load_position(self) -> Position | None:
         """Restore the persisted open position for this provider, or None."""

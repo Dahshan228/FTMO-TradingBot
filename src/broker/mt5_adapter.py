@@ -915,6 +915,11 @@ class MT5Adapter(BrokerAdapter):
 
     def _is_non_retryable(self, retcode: int) -> bool:
         m = self._mt5
+        # Codes 10018/10020/10024/10025/10026 added 2026-05-11 after audit
+        # showed retry-with-sleep on these burns 7s+ per occurrence — long
+        # enough during FTMO fast markets to trip the daily-loss limit. The
+        # caller's next loop iteration refreshes price/state and resubmits
+        # cleanly, which is the correct behaviour for price-stale rejects.
         return retcode in {
             m.TRADE_RETCODE_INVALID_VOLUME,
             m.TRADE_RETCODE_NO_MONEY,
@@ -922,6 +927,11 @@ class MT5Adapter(BrokerAdapter):
             getattr(m, "TRADE_RETCODE_INVALID_PRICE", 10015),
             getattr(m, "TRADE_RETCODE_INVALID_STOPS", 10016),
             getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017),
+            getattr(m, "TRADE_RETCODE_PRICE_OFF", 10018),
+            getattr(m, "TRADE_RETCODE_PRICE_CHANGED", 10020),
+            getattr(m, "TRADE_RETCODE_TOO_MANY_REQUESTS", 10024),
+            getattr(m, "TRADE_RETCODE_FROZEN", 10025),
+            getattr(m, "TRADE_RETCODE_TRADE_NOT_ALLOWED", 10026),
             getattr(m, "TRADE_RETCODE_LIMIT_ORDERS", 10027),
             getattr(m, "TRADE_RETCODE_LIMIT_VOLUME", 10028),
             getattr(m, "TRADE_RETCODE_REJECT", 10006),
