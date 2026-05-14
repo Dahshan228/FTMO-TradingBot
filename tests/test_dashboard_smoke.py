@@ -3,6 +3,7 @@ from __future__ import annotations
 """Smoke test — run the dashboard headlessly against a populated test DB and confirm
 no exceptions are raised and the expected sections render."""
 
+import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -85,6 +86,14 @@ def _make_app(tmp_path, monkeypatch, *, seed: bool):
     # dashboard sleeps and reruns every REFRESH_SECONDS, which would block
     # the test for 30s and then raise RerunException.
     monkeypatch.setenv("SPY_BOT_DASHBOARD_NO_REFRESH", "1")
+    # Isolate from host process table. The dashboard's main() calls
+    # ``jm.adopt_running_supervisors()`` which scans the OS for
+    # ``python -m scripts.run_forever``-like cmdlines and writes their PIDs
+    # to the test's fresh DB — flipping ``sup_running`` to True and rendering
+    # the wrong primary action button. With this patch the dashboard always
+    # sees a clean process table inside tests.
+    import src.broker.job_manager as _jm_module
+    monkeypatch.setattr(_jm_module, "_find_bot_processes", lambda module: [])
     return AppTest.from_file(str(Path("src/broker/dashboard.py").resolve()),
                              default_timeout=30)
 
@@ -186,6 +195,47 @@ def test_dashboard_creates_db_when_missing(tmp_path, monkeypatch):
     # so the operator can launch without any CLI command.
     text = _all_text(at)
     assert "Start Bot" in text
+
+
+def test_dashboard_isolated_from_external_supervisor_processes(
+    tmp_path, monkeypatch
+):
+    """Test isolation guard.
+
+    The dashboard's ``adopt_running_supervisors()`` scans the OS for
+    processes matching ``python -m scripts.run_forever`` and writes their
+    PIDs into the state DB. If the developer or CI host has a real bot
+    supervisor running while pytest executes, the dashboard test for a
+    fresh DB used to flake — the bot was adopted from outside and the
+    Basic view rendered "Stop Bot" instead of "Start Bot".
+
+    ``_make_app`` MUST default-mock ``_find_bot_processes`` to return
+    ``[]`` so test runs are deterministic regardless of the host's process
+    table.
+    """
+    import src.broker.job_manager as jm_module
+
+    # Simulate the host running a real supervisor (its own pytest PID is
+    # guaranteed alive). Without isolation in _make_app, this would be
+    # adopted into the fresh test DB and render "Stop Bot".
+    def fake_find(module: str) -> list[int]:
+        if module == "scripts.run_forever":
+            return [os.getpid()]
+        return []
+    monkeypatch.setattr(jm_module, "_find_bot_processes", fake_find)
+
+    # _make_app should override our fake to return [] for ALL kinds, so
+    # the dashboard sees no external supervisors regardless.
+    at = _make_app(tmp_path, monkeypatch, seed=False)
+    at.run()
+
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+    text = _all_text(at)
+    assert "Start Bot" in text, (
+        "_make_app did not isolate the test from external supervisor "
+        "processes — adopt_running_supervisors picked up a host PID and "
+        "the Basic view rendered the wrong primary action button."
+    )
 
 
 def test_equity_bot_section_renders(tmp_path, monkeypatch):
