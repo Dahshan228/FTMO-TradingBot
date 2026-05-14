@@ -313,3 +313,57 @@ def test_forex_bot_card_renders_per_pair_lines(tmp_path, monkeypatch):
     assert "GBPJPY" in text
     assert "USDJPY" in text
     assert "CHFJPY" in text
+
+
+def test_forex_pair_lines_show_ma_values_and_gap(tmp_path, monkeypatch):
+    """FLAT pairs render fast/slow MA values and percent gap to crossover.
+
+    Real intents persisted by `_persist_last_intent` always carry
+    `key_metric.value` (fast MA) and `threshold.value` (slow MA). The card
+    surfaces those numbers and the percent gap so the operator can see at a
+    glance how close each pair is to crossing.
+    """
+    import json as _json
+    import yaml as _yaml
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+
+    settings_path = tmp_path / "settings.yaml"
+    cfg = _yaml.safe_load(settings_path.read_text())
+    cfg["broker"]["forex"] = {
+        "pairs": [
+            {"symbol": "GBPJPY", "fast_ma_window": 5, "slow_ma_window": 20},
+            {"symbol": "USDJPY", "fast_ma_window": 5, "slow_ma_window": 20},
+        ],
+    }
+    settings_path.write_text(_yaml.safe_dump(cfg))
+
+    db = Database(str(tmp_path / "smoke.db"))
+    # GBPJPY: clearly below crossover.  USDJPY: above crossover (long-eligible
+    # but no position open) — exercises the FLAT+positive-gap branch.
+    db.set_state("mt5_forex:last_intent:GBPJPY", _json.dumps({
+        "direction": "flat",
+        "reason": "GBPJPY: fast MA 213.071 vs slow MA 214.032 -- no crossover",
+        "key_metric": {"name": "fast_ma", "value": 213.071, "fmt": "price"},
+        "threshold": {"name": "slow_ma", "value": 214.032, "fmt": "price"},
+        "next_check_utc": "00:20", "ts": "2026-05-14T00:20:00+00:00",
+    }))
+    db.set_state("mt5_forex:last_intent:USDJPY", _json.dumps({
+        "direction": "long",
+        "reason": "Golden cross USDJPY -- fast above slow",
+        "key_metric": {"name": "fast_ma", "value": 158.40, "fmt": "price"},
+        "threshold": {"name": "slow_ma", "value": 157.95, "fmt": "price"},
+        "next_check_utc": "00:20", "ts": "2026-05-14T00:20:00+00:00",
+    }))
+    db.close()
+
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+    text = _all_text(at)
+    # GBPJPY: fast 213.071, slow 214.032, gap = -0.449%
+    assert "213.071" in text
+    assert "214.032" in text
+    assert "-0.45%" in text
+    # USDJPY: fast 158.400, slow 157.950, gap = +0.285%
+    assert "158.400" in text
+    assert "157.950" in text
+    assert "+0.28%" in text

@@ -357,11 +357,33 @@ def _intent_is_stale_halt(intent: dict | None, bot_halted: bool) -> bool:
     return (intent.get("direction") or "").lower() == "halted"
 
 
+def _ma_suffix(intent: dict | None) -> str:
+    """Render '— fast X / slow Y (±Z%)' from intent's key_metric/threshold.
+
+    The forex runner stores fast and slow MA values on every signal check
+    (`_persist_last_intent`). Surfacing them on the card turns 'FLAT' into
+    'FLAT, 0.45% below the crossover' at a glance. Returns empty string when
+    metrics are absent (halted state, legacy data).
+    """
+    if intent is None:
+        return ""
+    fast = (intent.get("key_metric") or {}).get("value")
+    slow = (intent.get("threshold") or {}).get("value")
+    if not isinstance(fast, (int, float)) or not isinstance(slow, (int, float)):
+        return ""
+    if not slow:
+        return ""
+    gap_pct = (fast - slow) / slow * 100.0
+    sign = "+" if gap_pct >= 0 else ""
+    return f" — fast {fast:.3f} / slow {slow:.3f} ({sign}{gap_pct:.2f}%)"
+
+
 def _format_pair_line(bare_sym: str, intent: dict | None, pos: dict | None) -> str:
     """One-line summary for a single forex pair on the bot card."""
+    suffix = _ma_suffix(intent)
     if pos is not None:
         entry = pos.get("entry_price", 0.0)
-        return f"**{bare_sym}**: :green[LONG] @ {entry:.5f}"
+        return f"**{bare_sym}**: :green[LONG] @ {entry:.5f}{suffix}"
     if intent is None:
         return f"**{bare_sym}**: :gray[no signal yet]"
     # Filter out stale halted-direction intents — bot-level halt is False here.
@@ -372,10 +394,7 @@ def _format_pair_line(bare_sym: str, intent: dict | None, pos: dict | None) -> s
              "short": "red", "held_short": "red",
              "halted": "red", "flat": "gray"}.get(direction, "gray")
     label = direction.replace("_", " ").upper()
-    # Skip the redundant " · reason" suffix entirely — the intent reasons
-    # are too long to fit on one card line and the direction badge
-    # already conveys the operator-actionable signal.
-    return f"**{bare_sym}**: :{color}[{label}]"
+    return f"**{bare_sym}**: :{color}[{label}]{suffix}"
 
 
 def _render_bot_cards(db: Database, config: dict) -> None:
