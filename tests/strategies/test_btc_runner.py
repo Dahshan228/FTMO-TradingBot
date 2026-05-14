@@ -1192,21 +1192,131 @@ def test_inner_kill_does_not_fire_when_loss_below_threshold(tmp_db_path):
 # ---------------------------------------------------------------------------
 
 
-def test_check_mt5_connection_halts_on_disconnect(tmp_db_path):
-    """_check_mt5_connection sets _halted when broker.is_connected() returns False."""
+def test_check_mt5_connection_does_not_halt_on_first_disconnect(tmp_db_path):
+    """A single not-connected observation must not trigger halt.
+
+    A 60-second blip (terminal restart, momentary network hiccup) shouldn't
+    require manual halt-clear. The not-connected path now requires 3
+    consecutive observations before halting, mirroring the is_connected()
+    raise path that already required 3 consecutive failures.
+    """
     from src.broker.mock_mt5_adapter import MockMT5Adapter
 
     broker = MockMT5Adapter(price=50_000.0)
-    broker.simulate_disconnect()  # is_connected() will return False
+    broker.simulate_disconnect()
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
 
+    runner._check_mt5_connection()
+
+    assert runner._halted is False, "Single disconnect must not halt"
+    notifier.send_error.assert_not_called()
+
+
+def test_check_mt5_connection_halts_after_three_consecutive_disconnects(tmp_db_path):
+    """Three consecutive disconnect observations trigger fail-closed halt."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    broker.simulate_disconnect()
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._check_mt5_connection()
+    assert runner._halted is False
+    runner._check_mt5_connection()
+    assert runner._halted is False
     runner._check_mt5_connection()
 
     assert runner._halted is True
     notifier.send_error.assert_called()
     ctx = notifier.send_error.call_args[1].get("context", "")
     assert ctx == "btc_mt5_disconnect"
+
+
+def test_check_mt5_connection_resets_disconnect_counter_on_reconnect(tmp_db_path):
+    """A successful connection between disconnects clears the counter so two
+    transient blips spaced apart don't accumulate into a halt."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    broker = MockMT5Adapter(price=50_000.0)
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    broker.simulate_disconnect()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+    assert runner._halted is False
+    broker.restore_connection()
+    runner._check_mt5_connection()  # counter resets here
+    assert runner._halted is False
+    broker.simulate_disconnect()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+
+    assert runner._halted is False, (
+        "After a successful reconnect the counter must reset; "
+        "2 + 2 disconnects with reconnect between should not halt"
+    )
+
+
+def test_set_halted_persists_reason_and_time(tmp_db_path):
+    """_set_halted(reason='...') must write halt_reason and halt_time to DB
+    so the dashboard can render a real diagnostic instead of the generic
+    'kill switch or MT5 disconnect' fallback."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.data.database import Database
+
+    runner = _make_runner(tmp_db_path, broker=MockMT5Adapter(price=50_000.0))
+
+    runner._set_halted(reason="MT5 broker reports disconnected (3 consecutive)")
+
+    db = Database(tmp_db_path)
+    assert db.get_state("mt5_btc:halted") == "1"
+    assert db.get_state("mt5_btc:halt_reason") == \
+        "MT5 broker reports disconnected (3 consecutive)"
+    halt_time = db.get_state("mt5_btc:halt_time")
+    assert halt_time is not None and halt_time != ""
+    # Timestamp must parse as ISO with timezone
+    from datetime import datetime
+    parsed = datetime.fromisoformat(halt_time)
+    assert parsed.tzinfo is not None, "halt_time must be timezone-aware ISO"
+
+
+def test_set_halted_no_reason_back_compat(tmp_db_path):
+    """Existing call sites that don't pass reason still work; halt_reason is
+    None or empty so dashboard falls back to legacy generic copy."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.data.database import Database
+
+    runner = _make_runner(tmp_db_path, broker=MockMT5Adapter(price=50_000.0))
+
+    runner._set_halted()
+
+    db = Database(tmp_db_path)
+    assert db.get_state("mt5_btc:halted") == "1"
+    assert runner._halted is True
+
+
+def test_check_mt5_connection_disconnect_halt_records_reason(tmp_db_path):
+    """When the disconnect counter trips the halt, halt_reason should
+    identify MT5 disconnect specifically (not generic)."""
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.data.database import Database
+
+    broker = MockMT5Adapter(price=50_000.0)
+    broker.simulate_disconnect()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=MagicMock())
+
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+
+    db = Database(tmp_db_path)
+    halt_reason = db.get_state("mt5_btc:halt_reason") or ""
+    assert "disconnect" in halt_reason.lower(), (
+        f"halt_reason should mention disconnect, got: {halt_reason!r}"
+    )
 
 
 def test_check_mt5_connection_no_action_when_connected(tmp_db_path):

@@ -191,6 +191,11 @@ class ForexTrendRunner:
         # Persistent is_connected() raises defeat the MT5-health watchdog;
         # halt after N consecutive raises (audit finding H12).
         self._consecutive_conn_check_failures: int = 0
+        # Consecutive observations of broker.is_connected() returning False.
+        # A 60-second blip (terminal restart, momentary network) shouldn't
+        # require manual halt-clear. Halt after N consecutive observations,
+        # mirroring the conn-check-raise pattern above.
+        self._consecutive_disconnect_observations: int = 0
         # Per-pair disabled set: pairs flagged here are skipped by signal
         # checks (no entries) but still flat. Used by startup reconcile when
         # a single pair has dirty state but the rest are healthy. Operator
@@ -415,16 +420,48 @@ class ForexTrendRunner:
                     )
                 except Exception:
                     logger.exception("notifier failed on conn-check-fail halt")
-                self._set_halted()
+                self._set_halted(
+                    reason=(
+                        f"MT5 health check raised "
+                        f"{self._consecutive_conn_check_failures} consecutive "
+                        f"times (last: {exc})"
+                    )
+                )
             return
         if not connected:
-            logger.error("ForexTrendRunner: MT5 broker reports disconnected — halting.")
+            self._consecutive_disconnect_observations += 1
+            logger.warning(
+                "ForexTrendRunner: MT5 broker reports disconnected "
+                "(%d consecutive)",
+                self._consecutive_disconnect_observations,
+            )
+            if self._consecutive_disconnect_observations < 3:
+                # Transient blip — don't halt yet. Counter will reset on next
+                # successful is_connected().
+                return
+            logger.error(
+                "ForexTrendRunner: %d consecutive MT5 disconnect observations "
+                "— halting fail-closed.",
+                self._consecutive_disconnect_observations,
+            )
             self._notifier.send_error(
-                "Forex bot: MT5 connection lost. Bot halted. "
-                "Operator must clear halt after MT5 reconnects.",
+                f"Forex bot: MT5 connection lost ("
+                f"{self._consecutive_disconnect_observations} consecutive "
+                "checks). Bot halted. Operator must clear halt after MT5 "
+                "reconnects.",
                 context="forex_mt5_disconnect",
             )
-            self._set_halted()
+            self._set_halted(
+                reason=(
+                    f"MT5 broker reports disconnected ("
+                    f"{self._consecutive_disconnect_observations} consecutive "
+                    "observations)"
+                )
+            )
+            return
+        # Successful connection check resets the disconnect counter so a
+        # transient blip followed by recovery doesn't accumulate into a halt.
+        self._consecutive_disconnect_observations = 0
 
     def _check_stops_and_ftmo(self) -> None:
         with self._position_lock:
@@ -1319,9 +1356,24 @@ class ForexTrendRunner:
                 slow_ma_now = 0.0
 
         if halted:
+            # Prefer the persisted halt_reason+halt_time diagnostic over
+            # the legacy generic copy. The halt is bot-wide so all symbols
+            # render the same diagnostic message.
+            halt_reason_persisted = (
+                self._state.get_state("mt5_forex:halt_reason") or ""
+            )
+            halt_time_persisted = (
+                self._state.get_state("mt5_forex:halt_time") or ""
+            )
+            if halt_reason_persisted:
+                reason_msg = f"Halted: {halt_reason_persisted}"
+                if halt_time_persisted:
+                    reason_msg = f"{reason_msg} (at {halt_time_persisted})"
+            else:
+                reason_msg = "Forex bot halted (kill switch or MT5 disconnect)"
             intent = build_intent(
                 direction="halted",
-                reason="Forex bot halted (kill switch or MT5 disconnect)",
+                reason=reason_msg,
                 next_check_utc=next_check,
             )
         elif position_snapshot is not None:
@@ -1452,10 +1504,23 @@ class ForexTrendRunner:
             price = self._get_current_price(sym) or pos.get("entry_price", 0.0)
             self._close_position(sym, price, reason=reason)
 
-    def _set_halted(self) -> None:
+    def _set_halted(self, reason: str | None = None) -> None:
+        """Persist halt flag (and optional diagnostic) to KV store.
+
+        ``reason`` is persisted to ``mt5_forex:halt_reason`` with an ISO
+        timestamp at ``mt5_forex:halt_time``. Dashboard reads both for the
+        operator-facing diagnostic instead of the legacy generic message.
+        """
         # Persist-first ordering (audit M6) — see btc_runner._set_halted.
+        from datetime import datetime, timezone
         try:
             self._state.set_state(_HALTED_KEY, "1")
+            if reason:
+                self._state.set_state("mt5_forex:halt_reason", reason)
+                self._state.set_state(
+                    "mt5_forex:halt_time",
+                    datetime.now(timezone.utc).isoformat(),
+                )
         except Exception as exc:
             logger.error("ForexTrendRunner: could not persist halt flag: %s", exc)
         self._halted = True

@@ -59,6 +59,9 @@ class MultiSymbolMockAdapter(BrokerAdapter):
     def simulate_disconnect(self) -> None:
         self._connected = False
 
+    def restore_connection(self) -> None:
+        self._connected = True
+
     # ---- BrokerAdapter contract ----
 
     def submit_order(self, side, qty, symbol, order_type="market",
@@ -828,7 +831,9 @@ def test_unknown_command_marked_failed(tmp_db_path):
 # ---------------------------------------------------------------------------
 
 
-def test_check_mt5_connection_halts_on_disconnect(tmp_db_path):
+def test_check_mt5_connection_does_not_halt_on_first_disconnect(tmp_db_path):
+    """Single not-connected observation must not trigger halt — see
+    btc_runner equivalent for the rationale."""
     broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
     broker.simulate_disconnect()
     notifier = MagicMock()
@@ -836,8 +841,42 @@ def test_check_mt5_connection_halts_on_disconnect(tmp_db_path):
 
     runner._check_mt5_connection()
 
+    assert runner._halted is False
+    notifier.send_error.assert_not_called()
+
+
+def test_check_mt5_connection_halts_after_three_consecutive_disconnects(tmp_db_path):
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    broker.simulate_disconnect()
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+
     assert runner._halted is True
     notifier.send_error.assert_called()
+    ctx = notifier.send_error.call_args[1].get("context", "")
+    assert ctx == "forex_mt5_disconnect"
+
+
+def test_check_mt5_connection_resets_disconnect_counter_on_reconnect(tmp_db_path):
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    broker.simulate_disconnect()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+    assert runner._halted is False
+    broker.restore_connection()
+    runner._check_mt5_connection()
+    broker.simulate_disconnect()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+
+    assert runner._halted is False
 
 
 def test_check_mt5_connection_no_action_when_connected(tmp_db_path):
@@ -846,6 +885,44 @@ def test_check_mt5_connection_no_action_when_connected(tmp_db_path):
 
     runner._check_mt5_connection()
     assert runner._halted is False
+
+
+def test_set_halted_persists_reason_and_time(tmp_db_path):
+    """_set_halted(reason='...') must persist halt_reason and halt_time so
+    the dashboard renders a real diagnostic instead of generic copy."""
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    runner = _make_runner(tmp_db_path, broker=broker)
+
+    runner._set_halted(reason="MT5 broker reports disconnected (3 consecutive)")
+
+    from src.data.database import Database
+    db = Database(tmp_db_path)
+    assert db.get_state("mt5_forex:halted") == "1"
+    assert db.get_state("mt5_forex:halt_reason") == \
+        "MT5 broker reports disconnected (3 consecutive)"
+    halt_time = db.get_state("mt5_forex:halt_time")
+    assert halt_time is not None and halt_time != ""
+    from datetime import datetime
+    parsed = datetime.fromisoformat(halt_time)
+    assert parsed.tzinfo is not None
+
+
+def test_check_mt5_connection_disconnect_halt_records_reason(tmp_db_path):
+    """Disconnect-counter halt records halt_reason mentioning disconnect."""
+    broker = MultiSymbolMockAdapter(symbols=["EURUSD.sim", "GBPJPY.sim"])
+    broker.simulate_disconnect()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=MagicMock())
+
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+    runner._check_mt5_connection()
+
+    from src.data.database import Database
+    db = Database(tmp_db_path)
+    halt_reason = db.get_state("mt5_forex:halt_reason") or ""
+    assert "disconnect" in halt_reason.lower(), (
+        f"halt_reason should mention disconnect, got: {halt_reason!r}"
+    )
 
 
 # ---------------------------------------------------------------------------

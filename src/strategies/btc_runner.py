@@ -173,6 +173,11 @@ class BTCTrendRunner:
         # A persistent exception here defeats the entire MT5-health watchdog
         # (it just warns-and-returns). Halt after N consecutive raises.
         self._consecutive_conn_check_failures: int = 0
+        # Consecutive observations of broker.is_connected() returning False.
+        # A 60-second blip (terminal restart, momentary network) shouldn't
+        # require manual halt-clear. Halt after N consecutive observations,
+        # mirroring the conn-check-raise pattern above.
+        self._consecutive_disconnect_observations: int = 0
 
         # Scheduler reference stored so _cmd_shutdown can stop it.
         self._scheduler = None
@@ -387,18 +392,48 @@ class BTCTrendRunner:
                     )
                 except Exception:
                     logger.exception("notifier failed on conn-check-fail halt")
-                self._set_halted()
+                self._set_halted(
+                    reason=(
+                        f"MT5 health check raised "
+                        f"{self._consecutive_conn_check_failures} consecutive "
+                        f"times (last: {exc})"
+                    )
+                )
             return
         if not connected:
+            self._consecutive_disconnect_observations += 1
+            logger.warning(
+                "BTCTrendRunner: MT5 broker reports disconnected "
+                "(%d consecutive)",
+                self._consecutive_disconnect_observations,
+            )
+            if self._consecutive_disconnect_observations < 3:
+                # Transient blip — don't halt yet. Counter will reset on next
+                # successful is_connected().
+                return
             logger.error(
-                "BTCTrendRunner: MT5 broker reports disconnected — halting."
+                "BTCTrendRunner: %d consecutive MT5 disconnect observations "
+                "— halting fail-closed.",
+                self._consecutive_disconnect_observations,
             )
             self._notifier.send_error(
-                "BTC bot: MT5 connection lost. Bot halted. "
-                "Operator must clear halt after MT5 reconnects.",
+                f"BTC bot: MT5 connection lost ("
+                f"{self._consecutive_disconnect_observations} consecutive "
+                "checks). Bot halted. Operator must clear halt after MT5 "
+                "reconnects.",
                 context="btc_mt5_disconnect",
             )
-            self._set_halted()
+            self._set_halted(
+                reason=(
+                    f"MT5 broker reports disconnected ("
+                    f"{self._consecutive_disconnect_observations} consecutive "
+                    "observations)"
+                )
+            )
+            return
+        # Successful connection check resets the disconnect counter so a
+        # transient blip followed by recovery doesn't accumulate into a halt.
+        self._consecutive_disconnect_observations = 0
 
     def _check_signal(self, *, log_bars: bool = False, _from_yfinance: bool = False) -> None:
         """Fetch daily bars, compute crossover, and enter or exit as needed."""
@@ -1311,9 +1346,26 @@ class BTCTrendRunner:
                 slow_ma_now = 0.0
 
         if halted:
+            # Prefer the persisted halt_reason+halt_time diagnostic so the
+            # dashboard surfaces the actual cause instead of generic copy.
+            # Falls back to the legacy generic message for halts that
+            # predate the diagnostic capture (or where _set_halted was
+            # called without a reason).
+            halt_reason_persisted = (
+                self._state.get_state("mt5_btc:halt_reason") or ""
+            )
+            halt_time_persisted = (
+                self._state.get_state("mt5_btc:halt_time") or ""
+            )
+            if halt_reason_persisted:
+                reason_msg = f"Halted: {halt_reason_persisted}"
+                if halt_time_persisted:
+                    reason_msg = f"{reason_msg} (at {halt_time_persisted})"
+            else:
+                reason_msg = "BTC bot halted (kill switch or MT5 disconnect)"
             intent = build_intent(
                 direction="halted",
-                reason="BTC bot halted (kill switch or MT5 disconnect)",
+                reason=reason_msg,
                 next_check_utc=next_check,
             )
         elif position_snapshot is not None:
@@ -1450,7 +1502,7 @@ class BTCTrendRunner:
 
         return True
 
-    def _set_halted(self) -> None:
+    def _set_halted(self, reason: str | None = None) -> None:
         """Persist the halt flag to the KV store, then set the in-memory flag.
 
         Persist-first ordering (audit M6): a crash between in-memory-set and
@@ -1459,9 +1511,23 @@ class BTCTrendRunner:
         crash before it's reflected in-memory; the brief window where the
         DB says halted but memory doesn't is safe (only WORSE direction
         for trading would be unsafe).
+
+        ``reason`` is persisted to ``mt5_btc:halt_reason`` along with an
+        ISO timestamp at ``mt5_btc:halt_time``. Dashboard reads both to
+        render a real diagnostic instead of the legacy generic
+        "kill switch or MT5 disconnect" copy. Pass None for halt sources
+        that don't have a useful diagnostic — readers fall back to the
+        generic message.
         """
+        from datetime import datetime, timezone
         try:
             self._state.set_state(_HALTED_KEY, "1")
+            if reason:
+                self._state.set_state("mt5_btc:halt_reason", reason)
+                self._state.set_state(
+                    "mt5_btc:halt_time",
+                    datetime.now(timezone.utc).isoformat(),
+                )
         except Exception as exc:
             logger.error("BTCTrendRunner: could not persist halt flag: %s", exc)
         # Set after persist so an exception path doesn't leave the bot
