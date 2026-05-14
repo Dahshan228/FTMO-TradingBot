@@ -22,6 +22,7 @@ from src.broker.dashboard_data import (
     load_btc_state,
     load_forex_state,
     load_ftmo_progress,
+    load_open_exposure_pct,
     loop_status,
     open_position_summary,
     recent_commands,
@@ -134,7 +135,7 @@ def _render_status_hero(
     equity = info["equity"]
     pct_from_start = (equity - initial_balance) / initial_balance * 100
 
-    # Today's P&L (broker-side baseline, scoped to mt5 provider)
+    # FTMO floor distances (broker-side baseline, scoped to mt5 provider).
     try:
         progress = load_ftmo_progress(
             db,
@@ -143,17 +144,20 @@ def _render_status_hero(
             initial_balance=initial_balance,
             profit_target_pct=float(broker.get("mt5", {}).get("profit_target_pct", 0.10)),
         )
-        daily_pnl = progress.get("today_realized_pnl", 0.0)
         daily_loss_dist_pct = progress.get("distance_to_daily_loss_pct")
         overall_loss_dist_pct = progress.get("distance_to_overall_loss_pct")
-        prev_day_close = progress.get("daily_loss_baseline") or initial_balance
     except Exception:
-        daily_pnl = 0.0
         daily_loss_dist_pct = None
         overall_loss_dist_pct = None
-        prev_day_close = initial_balance
 
-    daily_pnl_pct = (daily_pnl / prev_day_close * 100) if prev_day_close else 0.0
+    # Open exposure across all bots (replaces Today's P&L — for a trend-
+    # following stack, today's realized P&L is $0 the vast majority of days
+    # because positions hold for weeks/months; current exposure is the
+    # actionable "what is happening right now" KPI).
+    exposure_pct = load_open_exposure_pct(db, equity)
+    combined_cap_pct = float(
+        config.get("risk", {}).get("combined_exposure_cap_pct", 0.75)
+    )
 
     # 4 KPI metrics
     c1, c2, c3, c4 = st.columns(4)
@@ -168,13 +172,30 @@ def _render_status_hero(
         )
 
     with c2:
-        st.metric(
-            label="Today's P&L",
-            value=_fmt_money(daily_pnl, sign=True),
-            delta=_fmt_pct(daily_pnl_pct),
-            delta_color="normal" if daily_pnl >= 0 else "inverse",
-            help="vs broker server-day baseline (Europe/Prague 17:00 cut)",
-        )
+        if exposure_pct is not None:
+            headroom_pp = max(0.0, combined_cap_pct - exposure_pct) * 100.0
+            st.metric(
+                label="Open Exposure",
+                value=f"{exposure_pct * 100:.1f}%",
+                delta=f"{headroom_pp:.1f}pp to cap",
+                # Closer than 10 percentage points to the combined cap flips
+                # the delta to red — operator should expect bots to start
+                # backing off new entries.
+                delta_color="normal" if headroom_pp > 10 else "inverse",
+                help=(
+                    f"Sum of open-position notionals across all bots, as % of "
+                    f"equity. Combined cap = {combined_cap_pct*100:.0f}%."
+                ),
+            )
+        else:
+            st.metric(
+                label="Open Exposure",
+                value="—",
+                help=(
+                    "Combined exposure unavailable — corrupted legacy position "
+                    "row (e.g. forex row missing size_pct). Check ERROR logs."
+                ),
+            )
 
     with c3:
         # Distance to FTMO 5% daily loss floor

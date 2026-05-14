@@ -870,6 +870,39 @@ def load_ftmo_progress(
     return result
 
 
+def load_open_exposure_pct(db: Database, equity: float) -> float | None:
+    """Sum of open-position notionals across all bots, as fraction of equity.
+
+    Aggregates the equity bot's SQL ``positions`` row, the BTC KV blob (incl.
+    scale-on-profit addon), and every forex per-pair KV blob (incl. addons)
+    plus in-flight pending-entry intents. The underlying
+    ``compute_combined_exposure_pct`` is the same function the entry path
+    uses for its cap check, so the dashboard reading and the live cap check
+    can never drift.
+
+    Returns ``None`` when:
+      - the combined-exposure helper fails closed with ``+inf`` (corrupted
+        legacy state, e.g. a forex row missing ``size_pct``), or
+      - the call raises (defensive — should not happen on a fresh DB but
+        keeps the hero panel from crashing the page).
+    The dashboard renders a '—' in either case rather than blocking.
+    """
+    import math
+    from src.risk.combined_exposure import compute_combined_exposure_pct
+
+    if equity <= 0:
+        return None
+    try:
+        exposure = compute_combined_exposure_pct(
+            db, equity=equity, this_provider="dashboard", this_size_pct=0.0,
+        )
+    except Exception:
+        return None
+    if not isinstance(exposure, (int, float)) or math.isinf(exposure):
+        return None
+    return float(exposure)
+
+
 def load_btc_state(db: Database) -> dict:
     """Load BTC bot state for the dashboard panel.
 

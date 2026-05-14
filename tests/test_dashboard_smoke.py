@@ -149,7 +149,7 @@ def test_dashboard_renders_without_exceptions(tmp_path, monkeypatch):
     assert "Mission Control" in text
     # KPI hero metrics
     assert "Account Equity" in text
-    assert "Today's P&L" in text
+    assert "Open Exposure" in text
     assert "Daily Floor" in text
     assert "Overall Floor" in text
     # 3 bot cards always rendered
@@ -313,6 +313,22 @@ def test_forex_bot_card_renders_per_pair_lines(tmp_path, monkeypatch):
     assert "GBPJPY" in text
     assert "USDJPY" in text
     assert "CHFJPY" in text
+
+
+def test_open_exposure_metric_renders_value_not_dash(tmp_path, monkeypatch):
+    """Open Exposure replaces 'Today's P&L'. On a fresh DB with no open
+    positions, exposure is 0.0% and the metric must render that value
+    (not the '—' corrupted-state fallback)."""
+    at = _make_app(tmp_path, monkeypatch, seed=False)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    metrics = {m.label: m.value for m in at.metric}
+    assert "Open Exposure" in metrics, "Open Exposure metric not rendered"
+    # Fresh DB has no positions across any provider -> exposure = 0.0%.
+    assert metrics["Open Exposure"] == "0.0%", (
+        f"Expected 0.0% on a fresh DB, got {metrics['Open Exposure']!r}"
+    )
 
 
 def test_ftmo_floor_metrics_render_real_values(tmp_path, monkeypatch):
