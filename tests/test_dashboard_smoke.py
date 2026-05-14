@@ -139,7 +139,7 @@ def _all_text(at) -> str:
 
 def test_dashboard_renders_without_exceptions(tmp_path, monkeypatch):
     """Mission Control single-page view: header, KPI hero, 3 bot cards,
-    SPY chart, action row, diagnostics expander. All rendered in one pass."""
+    action row, diagnostics expander. All rendered in one pass."""
     at = _make_app(tmp_path, monkeypatch, seed=True)
     at.run()
 
@@ -156,8 +156,6 @@ def test_dashboard_renders_without_exceptions(tmp_path, monkeypatch):
     assert "Equity Bot" in text
     assert "BTC Bot" in text
     assert "Forex Bot" in text
-    # SPY chart subheader
-    assert "SPY" in text and "5 days" in text
     # Action row
     assert "Close Position" in text
     assert "KILL SWITCH" in text
@@ -179,7 +177,6 @@ def test_dashboard_diagnostics_expander_includes_all_sections(tmp_path, monkeypa
     # Sections inside the diagnostics expander (markdown subheaders also
     # render even when expander is collapsed under AppTest).
     assert "Open Position" in text
-    assert "Equity Curve" in text
     assert "Recent Trades" in text
     assert "Maintenance Jobs" in text
     assert "Per-Bot Controls" in text

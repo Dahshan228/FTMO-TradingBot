@@ -1,19 +1,5 @@
 from __future__ import annotations
 
-"""Streamlit dashboard — Mission Control for the FTMO multi-bot stack.
-
-Single-page operator view. No nested tabs, no view selector. Top section is
-glanceable status (account, FTMO floors, 3 bot cards). Middle is the SPY
-price chart. Bottom is the action row plus a single Diagnostics expander
-that contains everything else (positions, curves, tables, controls, logs).
-
-Run with:
-    streamlit run src/broker/dashboard.py -- --config config/settings.yaml
-
-Reads from the SQLite DB the live loops write to. Submits commands via the
-control bus the loops poll every 5s. Does NOT submit broker orders.
-"""
-
 import argparse
 import sys
 import time
@@ -31,23 +17,14 @@ import streamlit as st
 from src.broker.control_bus import ControlBus
 from src.broker.dashboard_data import (
     account_info,
-    autonomy_state,
     closed_trades_recent,
-    daily_equity_curve,
-    env_check,
-    ftmo_drawdown_state,
-    last_trade_activity,
     load_bot_intent,
     load_btc_state,
     load_forex_state,
     load_ftmo_progress,
     loop_status,
     open_position_summary,
-    performance_summary,
     recent_commands,
-    recent_orders,
-    recent_trades,
-    spy_intraday_bars,
     system_status,
 )
 from src.broker.job_manager import JobManager, SUPERVISOR_KINDS
@@ -416,40 +393,6 @@ def _render_bot_cards(db: Database, config: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _render_spy_chart(db: Database) -> None:
-    st.markdown("##### SPY · 5 days · 15min bars")
-    bars = spy_intraday_bars(db)
-    if bars is None or bars.empty:
-        st.info("No SPY bars available yet.")
-        return
-    try:
-        import plotly.graph_objects as go
-        fig = go.Figure(
-            data=[
-                go.Candlestick(
-                    x=bars.index,
-                    open=bars["open"],
-                    high=bars["high"],
-                    low=bars["low"],
-                    close=bars["close"],
-                    name="SPY",
-                    increasing_line_color="#34D399",
-                    decreasing_line_color="#F87171",
-                )
-            ]
-        )
-        fig.update_layout(
-            height=350,
-            margin=dict(l=0, r=0, t=10, b=0),
-            xaxis_rangeslider_visible=False,
-            showlegend=False,
-            template="plotly_dark",
-        )
-        st.plotly_chart(fig, use_container_width=True)
-    except Exception as exc:
-        st.warning(f"Chart render failed: {exc}")
-
-
 # ---------------------------------------------------------------------------
 # Action row — primary controls
 # ---------------------------------------------------------------------------
@@ -702,11 +645,9 @@ def _render_diagnostics(
     log_path: str,
     is_live_mode: bool,
 ) -> None:
-    with st.expander("Diagnostics — open positions, curves, trades, controls, logs",
+    with st.expander("Diagnostics — open positions, trades, controls, logs",
                      expanded=False):
         _render_open_positions(db, config)
-        st.divider()
-        _render_equity_curve_section(db, starting_equity)
         st.divider()
         _render_recent_trades_table(db)
         st.divider()
@@ -759,32 +700,6 @@ def _render_open_positions(db: Database, config: dict) -> None:
         st.caption("No open positions.")
         return
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-
-def _render_equity_curve_section(db: Database, starting_equity: float) -> None:
-    st.markdown("##### Equity Curve")
-    df = daily_equity_curve(db, n_days=120)
-    if df is None or df.empty:
-        st.caption("No daily snapshots yet. Equity curve populates after the daily snapshot job runs.")
-        return
-    try:
-        import plotly.graph_objects as go
-        fig = go.Figure(
-            data=[go.Scatter(
-                x=df.index, y=df["equity"], mode="lines",
-                line=dict(color="#60A5FA", width=2),
-                name="Equity",
-            )]
-        )
-        fig.update_layout(
-            height=300,
-            margin=dict(l=0, r=0, t=10, b=0),
-            template="plotly_dark",
-            showlegend=False,
-        )
-        st.plotly_chart(fig, use_container_width=True)
-    except Exception as exc:
-        st.warning(f"Curve render failed: {exc}")
 
 
 def _render_recent_trades_table(db: Database) -> None:
@@ -916,8 +831,6 @@ def main() -> None:
     _render_status_hero(db, config, starting_equity=args.starting_equity)
     st.divider()
     _render_bot_cards(db, config)
-    st.divider()
-    _render_spy_chart(db)
     st.divider()
     _render_action_row(bus, jm, status=status, has_position=has_position)
     st.divider()
