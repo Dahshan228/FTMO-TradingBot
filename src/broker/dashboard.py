@@ -144,9 +144,9 @@ def _render_status_hero(
             profit_target_pct=float(broker.get("mt5", {}).get("profit_target_pct", 0.10)),
         )
         daily_pnl = progress.get("today_realized_pnl", 0.0)
-        daily_loss_dist_pct = progress.get("daily_loss_distance_pct")
-        overall_loss_dist_pct = progress.get("overall_loss_distance_pct")
-        prev_day_close = progress.get("prev_day_close") or initial_balance
+        daily_loss_dist_pct = progress.get("distance_to_daily_loss_pct")
+        overall_loss_dist_pct = progress.get("distance_to_overall_loss_pct")
+        prev_day_close = progress.get("daily_loss_baseline") or initial_balance
     except Exception:
         daily_pnl = 0.0
         daily_loss_dist_pct = None

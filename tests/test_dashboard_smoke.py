@@ -315,6 +315,37 @@ def test_forex_bot_card_renders_per_pair_lines(tmp_path, monkeypatch):
     assert "CHFJPY" in text
 
 
+def test_ftmo_floor_metrics_render_real_values(tmp_path, monkeypatch):
+    """Daily Floor and Overall Floor metrics must surface the headroom
+    percentage from FTMOCompliance.progress(), not the '—' fallback.
+
+    Regression for a prior key-name mismatch: the dashboard was reading
+    ``daily_loss_distance_pct`` / ``overall_loss_distance_pct`` but the
+    source-of-truth keys in ``FTMOCompliance.progress()`` are
+    ``distance_to_daily_loss_pct`` / ``distance_to_overall_loss_pct``.
+    Both ``.get()`` calls always returned None, so the floors were
+    permanently stuck on '—' regardless of equity state.
+    """
+    at = _make_app(tmp_path, monkeypatch, seed=False)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    floors = {m.label: m.value for m in at.metric
+              if m.label in ("Daily Floor", "Overall Floor")}
+    assert "Daily Floor" in floors, "Daily Floor metric not rendered"
+    assert "Overall Floor" in floors, "Overall Floor metric not rendered"
+    assert floors["Daily Floor"] != "—", (
+        f"Daily Floor stuck on em-dash fallback — key-name bug regressed. "
+        f"Got value={floors['Daily Floor']!r}"
+    )
+    assert floors["Overall Floor"] != "—", (
+        f"Overall Floor stuck on em-dash fallback — key-name bug regressed. "
+        f"Got value={floors['Overall Floor']!r}"
+    )
+    assert "%" in floors["Daily Floor"]
+    assert "%" in floors["Overall Floor"]
+
+
 def test_forex_pair_lines_show_ma_values_and_gap(tmp_path, monkeypatch):
     """FLAT pairs render fast/slow MA values and percent gap to crossover.
 
