@@ -23,6 +23,7 @@ from src.broker.dashboard_data import (
     load_forex_state,
     load_ftmo_progress,
     load_open_exposure_pct,
+    load_shadow_summary,
     loop_status,
     open_position_summary,
     recent_commands,
@@ -697,6 +698,8 @@ def _render_diagnostics(
         st.divider()
         _render_command_history(db)
         st.divider()
+        _render_shadow_strategies(db)
+        st.divider()
         _render_log_tail(log_path)
 
 
@@ -809,6 +812,31 @@ def _render_command_history(db: Database) -> None:
         st.caption("No commands sent yet.")
         return
     st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def _render_shadow_strategies(db: Database) -> None:
+    st.markdown("##### Shadow Strategies")
+    rows = load_shadow_summary(db)
+    if not rows:
+        st.caption("No shadow trades yet — runner has not produced any closes.")
+        return
+    df = pd.DataFrame(rows)
+    df["total_pnl_pct"] = df["total_pnl"] * 100.0
+    df["avg_pnl_pct"] = df["avg_pnl"] * 100.0
+    df["win_rate_pct"] = df["win_rate"] * 100.0
+    st.dataframe(
+        df[["strategy_name", "n_trades", "total_pnl_pct", "avg_pnl_pct",
+            "win_rate_pct", "last_close"]]
+        .rename(columns={
+            "strategy_name": "Strategy",
+            "n_trades": "Trades",
+            "total_pnl_pct": "Total P&L (%)",
+            "avg_pnl_pct": "Avg P&L (%)",
+            "win_rate_pct": "Win rate (%)",
+            "last_close": "Last close",
+        }),
+        use_container_width=True, hide_index=True,
+    )
 
 
 def _render_log_tail(log_path: str) -> None:

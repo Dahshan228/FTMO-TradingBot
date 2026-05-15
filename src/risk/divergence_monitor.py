@@ -1,0 +1,247 @@
+"""Live-vs-backtest divergence monitor — pure computation layer.
+
+Reads `data/trading.db` (closed_trades, daily_snapshots, execution_events,
+state) and evaluates 5 rules per bot, returning structured findings. No I/O
+side effects beyond DB reads — `scripts/divergence_alert.py` owns the
+JSON snapshot + Discord webhook.
+"""
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+EQUITY_SYMBOLS = frozenset({"US500.sim", "US500"})
+BTC_SYMBOLS = frozenset({"BTCUSD.sim", "BTCUSD"})
+FOREX_SYMBOLS = frozenset({
+    "GBPJPY.sim", "GBPJPY", "USDJPY.sim", "USDJPY",
+    "CHFJPY.sim", "CHFJPY", "GBPUSD.sim", "GBPUSD",
+})
+
+BOTS = ("equity", "btc", "forex")
+
+
+def _bot_for(symbol: str) -> str:
+    if symbol in EQUITY_SYMBOLS:
+        return "equity"
+    if symbol in BTC_SYMBOLS:
+        return "btc"
+    if symbol in FOREX_SYMBOLS:
+        return "forex"
+    return "other"
+
+
+@dataclass(frozen=True)
+class DivergenceFinding:
+    rule: str
+    bot: str
+    severity: str  # "ok" | "warn" | "alert"
+    observed: float
+    expected: float
+    delta_pct: float
+    message: str
+
+
+@dataclass(frozen=True)
+class DivergenceConfig:
+    as_of: str  # YYYY-MM-DD
+    expected_yearly: dict[str, float]
+    thresholds: dict[str, float]
+    initial_equity: float
+    backtest_swap_per_day: dict[str, float] = field(
+        default_factory=lambda: {"btc": 0.00072}
+    )
+    backtest_trades_per_year: dict[str, float] = field(
+        default_factory=lambda: {"equity": 28.0, "btc": 12.0, "forex": 30.0}
+    )
+
+
+def _connect(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _r1_pnl_pace(conn: sqlite3.Connection, cfg: DivergenceConfig
+                 ) -> list[DivergenceFinding]:
+    end_dt = datetime.fromisoformat(cfg.as_of)
+    start_dt = end_dt - timedelta(days=30)
+    rows = conn.execute(
+        "SELECT symbol, net_pnl FROM closed_trades "
+        "WHERE close_time >= ? AND close_time <= ?",
+        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+    ).fetchall()
+    by_bot: dict[str, float] = defaultdict(float)
+    for r in rows:
+        by_bot[_bot_for(r["symbol"])] += r["net_pnl"]
+
+    out: list[DivergenceFinding] = []
+    min_pct = cfg.thresholds["pnl_pace_min_pct"]
+    for bot in BOTS:
+        expected = cfg.expected_yearly.get(bot, 0.0) * 30.0 / 365.0
+        observed = by_bot.get(bot, 0.0)
+        if expected <= 0:
+            continue
+        pct = observed / expected * 100.0 if expected != 0 else 0.0
+        sev = "alert" if pct < min_pct * 0.5 else (
+            "warn" if pct < min_pct else "ok")
+        out.append(DivergenceFinding(
+            rule="R1", bot=bot, severity=sev,
+            observed=observed, expected=expected, delta_pct=pct - 100.0,
+            message=f"30d net P&L ${observed:,.0f} vs expected ${expected:,.0f} "
+                    f"({pct:.0f}% of pace)",
+        ))
+    return out
+
+
+def _r2_slippage(conn: sqlite3.Connection, cfg: DivergenceConfig
+                 ) -> list[DivergenceFinding]:
+    rows = conn.execute(
+        "SELECT symbol, slippage_bps FROM execution_events "
+        "WHERE slippage_bps IS NOT NULL "
+        "ORDER BY timestamp DESC LIMIT 200"
+    ).fetchall()
+    by_bot: dict[str, list[float]] = defaultdict(list)
+    for r in rows:
+        by_bot[_bot_for(r["symbol"])].append(float(r["slippage_bps"]))
+
+    out: list[DivergenceFinding] = []
+    cap = 5.0 * cfg.thresholds["slippage_max_multiplier"]
+    for bot in BOTS:
+        vals = by_bot.get(bot, [])[-20:]
+        if not vals:
+            continue
+        avg = sum(vals) / len(vals)
+        sev = "alert" if avg > cap * 1.5 else (
+            "warn" if avg > cap else "ok")
+        out.append(DivergenceFinding(
+            rule="R2", bot=bot, severity=sev,
+            observed=avg, expected=5.0,
+            delta_pct=(avg / 5.0 - 1.0) * 100.0,
+            message=f"slippage {avg:.1f} bps vs backtest 5.0 bps "
+                    f"(cap {cap:.1f})",
+        ))
+    return out
+
+
+def _r3_swap_drift(conn: sqlite3.Connection, cfg: DivergenceConfig,
+                   mt5_mod: Any | None) -> list[DivergenceFinding]:
+    out: list[DivergenceFinding] = []
+    expected_pct = cfg.backtest_swap_per_day.get("btc", 0.00072)
+    if expected_pct <= 0:
+        return out
+    rows = conn.execute(
+        "SELECT symbol, open_time, close_time, open_price, volume, swap "
+        "FROM closed_trades WHERE symbol IN ('BTCUSD', 'BTCUSD.sim') "
+        "ORDER BY close_time DESC LIMIT 10"
+    ).fetchall()
+    if not rows:
+        return out
+    pcts = []
+    for r in rows:
+        try:
+            o = datetime.fromisoformat(r["open_time"].replace("Z", "+00:00"))
+            c = datetime.fromisoformat(r["close_time"].replace("Z", "+00:00"))
+            days = max((c - o).total_seconds() / 86400.0, 0.5)
+        except Exception:
+            continue
+        notional = float(r["open_price"]) * float(r["volume"])
+        if notional <= 0:
+            continue
+        pct_per_day = abs(float(r["swap"])) / notional / days
+        pcts.append(pct_per_day)
+    if not pcts:
+        return out
+    observed = sum(pcts) / len(pcts)
+    delta_pct = (observed / expected_pct - 1.0) * 100.0
+    threshold = cfg.thresholds["swap_max_divergence_pct"]
+    sev = "alert" if abs(delta_pct) > threshold * 2 else (
+        "warn" if abs(delta_pct) > threshold else "ok")
+    out.append(DivergenceFinding(
+        rule="R3", bot="btc", severity=sev,
+        observed=observed, expected=expected_pct, delta_pct=delta_pct,
+        message=f"BTC swap rate {observed*100:.4f}%/day vs backtest "
+                f"{expected_pct*100:.4f}%/day ({delta_pct:+.0f}%)",
+    ))
+    return out
+
+
+def _r4_trade_freq(conn: sqlite3.Connection, cfg: DivergenceConfig
+                   ) -> list[DivergenceFinding]:
+    end_dt = datetime.fromisoformat(cfg.as_of)
+    start_dt = end_dt - timedelta(days=30)
+    rows = conn.execute(
+        "SELECT symbol, COUNT(*) AS n FROM closed_trades "
+        "WHERE close_time >= ? AND close_time <= ? GROUP BY symbol",
+        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+    ).fetchall()
+    by_bot: dict[str, int] = defaultdict(int)
+    for r in rows:
+        by_bot[_bot_for(r["symbol"])] += int(r["n"])
+
+    out: list[DivergenceFinding] = []
+    lo = cfg.thresholds["trade_freq_min_pct"]
+    hi = cfg.thresholds["trade_freq_max_pct"]
+    for bot in BOTS:
+        expected = cfg.backtest_trades_per_year.get(bot, 0.0) * 30.0 / 365.0
+        observed = float(by_bot.get(bot, 0))
+        if expected <= 0:
+            continue
+        pct = observed / expected * 100.0 if expected != 0 else 0.0
+        sev = "alert" if (pct < lo * 0.5 or pct > hi * 1.5) else (
+            "warn" if (pct < lo or pct > hi) else "ok")
+        out.append(DivergenceFinding(
+            rule="R4", bot=bot, severity=sev,
+            observed=observed, expected=expected, delta_pct=pct - 100.0,
+            message=f"trades/30d {int(observed)} vs expected "
+                    f"{expected:.1f} ({pct:.0f}% of pace)",
+        ))
+    return out
+
+
+def _r5_floor_proximity(conn: sqlite3.Connection, cfg: DivergenceConfig
+                        ) -> list[DivergenceFinding]:
+    end_dt = datetime.fromisoformat(cfg.as_of)
+    start_dt = end_dt - timedelta(days=30)
+    rows = conn.execute(
+        "SELECT MIN(equity) AS min_eq FROM daily_snapshots "
+        "WHERE snapshot_date >= ? AND snapshot_date <= ?",
+        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+    ).fetchone()
+    if not rows or rows["min_eq"] is None:
+        return []
+    initial = cfg.initial_equity
+    worst_dd_pct = (initial - float(rows["min_eq"])) / initial * 100.0
+    distance_5 = 5.0 - worst_dd_pct
+    distance_10 = 10.0 - worst_dd_pct
+    pp = cfg.thresholds["floor_proximity_pp"]
+    sev = "alert" if distance_5 < pp * 0.5 else (
+        "warn" if distance_5 < pp else "ok")
+    return [DivergenceFinding(
+        rule="R5", bot="combined", severity=sev,
+        observed=worst_dd_pct, expected=5.0,
+        delta_pct=worst_dd_pct - 5.0,
+        message=f"30d worst DD {worst_dd_pct:.2f}% — "
+                f"distance to 5% floor {distance_5:+.2f}pp, "
+                f"to 10% floor {distance_10:+.2f}pp",
+    )]
+
+
+def evaluate(db_path: str, cfg: DivergenceConfig, mt5_mod: Any | None = None
+             ) -> list[DivergenceFinding]:
+    """Run all 5 rules, return findings sorted by severity then rule."""
+    conn = _connect(db_path)
+    try:
+        out: list[DivergenceFinding] = []
+        out.extend(_r1_pnl_pace(conn, cfg))
+        out.extend(_r2_slippage(conn, cfg))
+        out.extend(_r3_swap_drift(conn, cfg, mt5_mod))
+        out.extend(_r4_trade_freq(conn, cfg))
+        out.extend(_r5_floor_proximity(conn, cfg))
+    finally:
+        conn.close()
+    severity_order = {"alert": 0, "warn": 1, "ok": 2}
+    out.sort(key=lambda f: (severity_order[f.severity], f.rule, f.bot))
+    return out

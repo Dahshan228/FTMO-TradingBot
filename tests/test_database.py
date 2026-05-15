@@ -184,3 +184,25 @@ def test_set_state_many_atomic_under_autocommit(tmp_db):
     # Failed batch must have written nothing
     assert db.get_state("a") is None
     db.close()
+
+
+def test_shadow_trades_schema(tmp_db):
+    from src.data.database import Database
+    db = Database(tmp_db)
+    db.create_tables()
+    cols = {
+        r[1]
+        for r in db.conn.execute("PRAGMA table_info(shadow_trades)").fetchall()
+    }
+    assert {"strategy_name", "symbol", "side", "open_time", "close_time",
+            "open_price", "close_price", "volume", "simulated_pnl",
+            "cost_paid", "swap_paid", "days_held", "exit_reason",
+            "is_shadow"}.issubset(cols)
+    idx = [
+        r[0] for r in db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name='shadow_trades'"
+        ).fetchall()
+    ]
+    assert "idx_shadow_strategy_close" in idx
+    db.close()

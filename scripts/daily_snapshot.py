@@ -235,6 +235,16 @@ def main() -> int:
     finally:
         mt5.shutdown()
 
+    # Chain divergence alerter — never blocks snapshot success
+    try:
+        from scripts.divergence_alert import main as _da_main
+        _da_main()
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            logger.warning("divergence_alert raised SystemExit(%s)", exc.code)
+    except Exception as exc:
+        logger.warning("divergence_alert raised: %s (non-fatal)", exc)
+
     if not result.get("snapshot_written"):
         logger.error("Snapshot run failed: %s", result.get("error"))
         return 1

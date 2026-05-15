@@ -1252,3 +1252,27 @@ def load_open_position_marker(db: Database, state_key: str) -> dict | None:
         }
     except Exception:
         return None
+
+
+def load_shadow_summary(db: Database) -> list[dict]:
+    """Per-strategy shadow trade aggregates for dashboard panel."""
+    rows = db.conn.execute(
+        "SELECT strategy_name, COUNT(*) AS n_trades, "
+        "SUM(simulated_pnl) AS total_pnl, "
+        "MAX(close_time) AS last_close, "
+        "AVG(simulated_pnl) AS avg_pnl, "
+        "SUM(CASE WHEN simulated_pnl > 0 THEN 1 ELSE 0 END) AS wins "
+        "FROM shadow_trades GROUP BY strategy_name "
+        "ORDER BY total_pnl DESC"
+    ).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "strategy_name": r[0],
+            "n_trades": int(r[1]),
+            "total_pnl": float(r[2] or 0.0),
+            "last_close": r[3] or "",
+            "avg_pnl": float(r[4] or 0.0),
+            "win_rate": (int(r[5]) / int(r[1])) if r[1] else 0.0,
+        })
+    return out

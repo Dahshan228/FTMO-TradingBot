@@ -123,6 +123,26 @@ class Database:
                 net_pnl REAL NOT NULL,
                 captured_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS shadow_trades (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_name   TEXT NOT NULL,
+                symbol          TEXT NOT NULL,
+                side            TEXT NOT NULL,
+                open_time       TEXT NOT NULL,
+                close_time      TEXT NOT NULL,
+                open_price      REAL NOT NULL,
+                close_price     REAL NOT NULL,
+                volume          REAL NOT NULL,
+                simulated_pnl   REAL NOT NULL,
+                cost_paid       REAL NOT NULL,
+                swap_paid       REAL NOT NULL,
+                days_held       INTEGER NOT NULL,
+                exit_reason     TEXT NOT NULL,
+                is_shadow       INTEGER DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_shadow_strategy_close
+                ON shadow_trades(strategy_name, close_time);
         """)
         self.conn.commit()
 

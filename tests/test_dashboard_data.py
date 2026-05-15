@@ -1237,3 +1237,32 @@ class TestFtmoDrawdownState:
         out = ftmo_drawdown_state(db, initial_balance=100_000.0)
         assert out["drawdown_pct"] == 0.0
         assert out["status"] == "green"
+
+
+def test_load_shadow_strategy_summary(tmp_db):
+    from src.broker.dashboard_data import load_shadow_summary
+    from src.data.database import Database
+
+    db = Database(tmp_db)
+    db.create_tables()
+    db.conn.execute(
+        "INSERT INTO shadow_trades (strategy_name, symbol, side, open_time, "
+        "close_time, open_price, close_price, volume, simulated_pnl, cost_paid, "
+        "swap_paid, days_held, exit_reason) VALUES "
+        "('test_strat', 'BTCUSD.sim', 'long', '2026-05-01', '2026-05-05', "
+        "60000, 60500, 0.15, 0.012, 0.001, 0.0001, 4, 'signal_flip')"
+    )
+    db.conn.execute(
+        "INSERT INTO shadow_trades (strategy_name, symbol, side, open_time, "
+        "close_time, open_price, close_price, volume, simulated_pnl, cost_paid, "
+        "swap_paid, days_held, exit_reason) VALUES "
+        "('test_strat', 'BTCUSD.sim', 'long', '2026-05-06', '2026-05-08', "
+        "60500, 60200, 0.15, -0.005, 0.001, 0.0001, 2, 'signal_flip')"
+    )
+    summary = load_shadow_summary(db)
+    assert "test_strat" in {row["strategy_name"] for row in summary}
+    row = next(r for r in summary if r["strategy_name"] == "test_strat")
+    assert row["n_trades"] == 2
+    assert row["total_pnl"] > 0
+    assert row["win_rate"] == 0.5
+    db.close()

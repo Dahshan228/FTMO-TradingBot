@@ -1,0 +1,72 @@
+# Shadow validation framework — strategies evaluated on live bars with
+# simulated execution. Trades written to `shadow_trades` table; no broker
+# orders sent. Promotion criterion: N>=30 trades AND realized Sharpe >=
+# backtest Sharpe x 0.7 (manual operator decision).
+
+strategies:
+  - name: eth_btc_stack
+    # ETH-USD with BTC's full production stack. Tests whether ETH actually
+    # delivers in live what the rejected backtest said it didn't (only 1/4
+    # walk-forward windows passed Sharpe>0.5; lifetime income concentrated
+    # in 2020-2022). If 12mo live shows real income, revisit rejection.
+    symbol: ETH-USD
+    bar_source: yfinance
+    position_size_pct: 0.15
+    signal:
+      type: golden_cross
+      fast: 3
+      slow: 50
+      atr_window: 14
+      atr_stop_mult: 1.5
+    addon:
+      enabled: true
+      trigger_atr: 1.0
+      addon_fraction: 0.5
+      lock_main_at_be: true
+    cost_round_trip_bps: 10.0
+    slippage_bps_per_side: 5.0
+    swap_pct_per_day: 0.00072
+
+  - name: btc_5_75_legacy
+    # Old BTC config running side-by-side with current 3/50 production.
+    # Validates that the 2026-05-11 ship of 3/50 was correct in live. If
+    # 5/75 outperforms in live we know to revisit.
+    symbol: BTCUSD.sim
+    bar_source: mt5
+    position_size_pct: 0.15
+    signal:
+      type: golden_cross
+      fast: 5
+      slow: 75
+      atr_window: 14
+      atr_stop_mult: 2.0
+    addon:
+      enabled: true
+      trigger_atr: 1.0
+      addon_fraction: 0.5
+      lock_main_at_be: false
+    cost_round_trip_bps: 10.0
+    slippage_bps_per_side: 5.0
+    swap_pct_per_day: 0.00072
+
+  - name: btc_b6_addon_75
+    # BTC 3/50 stack but with addon_fraction=0.75 (forex shipped 0.75; BTC
+    # currently 0.5). Validates whether BTC could also benefit from the
+    # higher addon fraction the per-pair forex sweep recommended.
+    symbol: BTCUSD.sim
+    bar_source: mt5
+    position_size_pct: 0.15
+    signal:
+      type: golden_cross
+      fast: 3
+      slow: 50
+      atr_window: 14
+      atr_stop_mult: 1.5
+    addon:
+      enabled: true
+      trigger_atr: 1.0
+      addon_fraction: 0.75
+      lock_main_at_be: true
+    cost_round_trip_bps: 10.0
+    slippage_bps_per_side: 5.0
+    swap_pct_per_day: 0.00072

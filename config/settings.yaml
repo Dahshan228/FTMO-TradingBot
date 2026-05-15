@@ -464,3 +464,22 @@ live:
     widen_multiplier: 1.5
     max_multiplier: 2.0
     min_trades: 30
+
+# Daily live-vs-backtest divergence alerter (chained at end of daily_snapshot.py).
+# Five rules per bot: 30d P&L pace, slippage, swap drift, trade frequency,
+# FTMO floor proximity. Alerts via Discord webhook (DISCORD_WEBHOOK_URL env var).
+divergence_alert:
+  enabled: true
+  snapshot_dir: data/divergence_snapshots
+  initial_equity: 200000.0
+  expected_yearly:
+    equity: 6249.0
+    btc: 6510.0
+    forex: 326.0
+  thresholds:
+    pnl_pace_min_pct: 50.0
+    slippage_max_multiplier: 2.0
+    swap_max_divergence_pct: 25.0
+    trade_freq_min_pct: 50.0
+    trade_freq_max_pct: 200.0
+    floor_proximity_pp: 1.0
