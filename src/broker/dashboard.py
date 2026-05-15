@@ -598,21 +598,24 @@ def _render_action_row(
 
     cols = st.columns(5)
 
+    n_kinds = len(SUPERVISOR_KINDS)
     with cols[0]:
         if not all_running:
             if st.button("▶ Start Bot", use_container_width=True, type="primary",
-                         help="Spawn all 3 bot supervisors"):
+                         help=f"Spawn all {n_kinds} bot supervisors"):
                 _do_with_status(
-                    label="Starting all 3 bot supervisors...",
+                    label=f"Starting all {n_kinds} bot supervisors...",
                     work=jm.start_all_supervisors,
                     success_label="Started all bots",
                     error_label_prefix="Start failed",
                 )
         else:
             if st.button("■ Stop Bot", use_container_width=True,
-                         help="Stop all 3 bot supervisors (up to ~15s grace per bot)"):
+                         help=f"Stop all {n_kinds} bot supervisors "
+                              "(up to ~15s grace per bot)"):
                 _do_with_status(
-                    label="Stopping all 3 bot supervisors (up to ~15s grace per bot)...",
+                    label=f"Stopping all {n_kinds} bot supervisors "
+                          "(up to ~15s grace per bot)...",
                     work=jm.stop_all_supervisors,
                     success_label="Stopped all bots",
                     error_label_prefix="Stop failed",
