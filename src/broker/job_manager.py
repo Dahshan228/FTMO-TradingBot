@@ -98,6 +98,16 @@ SUPERVISOR_KINDS: dict[str, dict[str, str]] = {
         "last_reason_key": "forex_supervisor_last_reason",
         "label": "Forex (multi-pair)",
     },
+    "shadow": {
+        "module": "scripts.run_forever_shadow",
+        "bot_module": "src.broker.shadow_main",
+        "pid_key": "shadow_supervisor_pid",
+        "started_at_key": "shadow_supervisor_started_at",
+        "restart_count_key": "shadow_supervisor_restarts",
+        "last_restart_iso_key": "shadow_supervisor_last_restart_iso",
+        "last_reason_key": "shadow_supervisor_last_reason",
+        "label": "Shadow (validation)",
+    },
 }
 
 

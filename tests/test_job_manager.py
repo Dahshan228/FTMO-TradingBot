@@ -1112,7 +1112,9 @@ class TestAdoptRunningSupervisors:
     def test_no_processes_returns_all_none(self, jm):
         with patch("src.broker.job_manager._find_bot_processes", return_value=[]):
             adopted = jm.adopt_running_supervisors()
-        assert adopted == {"equity": None, "btc": None, "forex": None}
+        # 4th kind "shadow" added 2026-05-15.
+        assert adopted == {"equity": None, "btc": None, "forex": None,
+                           "shadow": None}
 
     def test_skips_kind_when_existing_pid_alive(self, jm, db):
         """If state DB already records a live PID, do not overwrite it."""

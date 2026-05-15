@@ -37,7 +37,8 @@ def jm(tmp_path):
 
 
 def test_three_supervisor_kinds_registered():
-    assert set(SUPERVISOR_KINDS) == {"equity", "btc", "forex"}
+    # 4th kind "shadow" added 2026-05-15 for shadow validation framework.
+    assert set(SUPERVISOR_KINDS) == {"equity", "btc", "forex", "shadow"}
 
 
 def test_unknown_kind_raises():
@@ -237,14 +238,15 @@ def test_stop_forex_clears_forex_pid_only(jm):
 
 def test_all_supervisor_status_returns_one_row_per_kind(jm):
     statuses = jm.all_supervisor_status()
-    assert set(statuses.keys()) == {"equity", "btc", "forex"}
+    # 4th kind "shadow" added 2026-05-15.
+    assert set(statuses.keys()) == {"equity", "btc", "forex", "shadow"}
     for kind, s in statuses.items():
         assert s["kind"] == kind
         assert s["running"] is False  # nothing seeded
 
 
 def test_start_all_spawns_three_processes(jm):
-    fake_pids = iter([10001, 10002, 10003])
+    fake_pids = iter([10001, 10002, 10003, 10004])
 
     def fake_spawn(cmd):
         m = MagicMock()
@@ -256,15 +258,15 @@ def test_start_all_spawns_three_processes(jm):
                side_effect=lambda pid: pid is not None and pid > 10000):
         results = jm.start_all_supervisors()
 
-    assert mock_spawn.call_count == 3
-    # Three different modules launched.
+    assert mock_spawn.call_count == 4  # equity + btc + forex + shadow
     modules = {call.args[0][2] for call in mock_spawn.call_args_list}
     assert modules == {
         "scripts.run_forever",
         "scripts.run_forever_btc",
         "scripts.run_forever_forex",
+        "scripts.run_forever_shadow",
     }
-    for kind in ("equity", "btc", "forex"):
+    for kind in ("equity", "btc", "forex", "shadow"):
         assert results[kind]["running"] is True
 
 
