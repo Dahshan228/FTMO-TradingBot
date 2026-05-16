@@ -1,0 +1,485 @@
+broker:
+  provider: mt5                    # alpaca | mt5
+  retry_attempts: 3
+  retry_backoff_base: 1.0
+
+  alpaca:
+    mode: paper                    # paper | live (live = REAL MONEY)
+    base_url: https://paper-api.alpaca.markets
+    symbol: SPY
+    timeframe: 15Min
+
+  mt5:
+    mode: demo                     # demo | challenge | funded (funded = REAL MONEY)
+    symbol: US500.sim              # FTMO Free Trial Demo symbol (.sim suffix);
+                                   # funded accounts drop the suffix to plain US500.
+    timeframe: M15
+    server: FTMO-Demo
+    contract_size_per_lot: 1.0
+    bar_poll_interval_s: 5
+    order_poll_interval_s: 2
+    sl_modify_min_delta_bps: 5
+    challenge_initial_balance: 200000
+    profit_target_pct: 0.10
+    server_tz: Europe/Prague
+    reconcile_qty_tolerance: 0
+    reconcile_price_tolerance_bps: 25.0
+
+  btc:
+    symbol: BTCUSD.sim             # FTMO Demo crypto symbol; funded accounts use BTCUSD
+    timeframe: D1                  # daily bars for MA computation
+    # Switched 2026-04-26 from 30/150/4x slow trend to 5/75/2x fast trend
+    # after frequency diagnostic exposed the slow config was undertrading.
+    # Side-by-side scenario backtest (2015-2025, 80% trader split, 60% live mult):
+    #   30/150/4x (slow): mean $16.6K/yr, MEDIAN $5K/yr, Sharpe 0.34, Max DD 10.1%
+    #   5/75/2x (fast):   mean $11.6K/yr, MEDIAN $10K/yr, Sharpe 0.99, Max DD 6.7%
+    # Trade-off: lose the BTC parabolic-blowoff capture (2017 +614% -> +98%);
+    # gain consistency (2021 +52% vs +5%, 2019 +36% vs +9%, 2018 chop is -6%
+    # under FTMO-safe 10% floor) and a much smoother equity curve. For an FTMO
+    # funded account where staying funded matters more than peak earnings,
+    # smoother is the right call. Mature BTC (post-institutional) is unlikely
+    # to reproduce 2017-magnitude blowoffs anyway. Re-run the comparison via
+    # `python -m scripts.scenario_backtest`.
+    # Bumped 0.12 -> 0.15 on 2026-05-03 after the FX_DBL_BTC15 redeploy
+    # backtest. Together with forex 5% -> 10% (positive carry offsets BTC's
+    # extra swap drag, net swap impact +0.05%/yr), adds ~$1.1K/yr live income
+    # on $100K. Worst-case 2018 chop max DD goes 4.95% -> 6.47% — leaves a
+    # 1.5pp margin under FTMO 8% stagnation alarm. Re-validate via
+    # `python -m scripts.forex_redeploy_backtest`.
+    position_size_pct: 0.15        # 15% of equity per trade
+    # ATR stop tightened 2026-05-11 from 2.0 to 1.5 after sweep on 3/50 MA stack:
+    # +$281/yr at $100K, Sharpe 1.431->1.465, MaxDD 10.8%->9.5%, 3/3 sub-windows positive.
+    # See memory/project_research_finish_everything_2026_05_11.md.
+    atr_stop_mult: 1.5             # tight stop; tuned to fast MA cadence
+    # MA windows changed 2026-05-11 from 5/75 to 3/50 after walk-forward
+    # validation: OOS 2020-2026 delta +$2,003/yr at $100K (+$4,007 at $200K),
+    # OOS Sharpe 1.182 (vs 1.054 for 5/75), 3/4 regime windows positive.
+    # See memory/project_swap_research_2026_05_11.md. Reproduce via
+    # `python -m scripts.test_btc_ma_walkforward`.
+    fast_ma_window: 3              # 3-day MA — faster response, captures trends earlier
+    slow_ma_window: 50             # ~10-week MA — sweet spot for trend-vs-whipsaw balance
+    signal_check_hour_utc: 0       # check fresh signal once per day at 00:15 UTC (15 min after midnight allows daily bar to settle)
+    signal_check_minute_utc: 15
+    monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
+    inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
+    # Scale-on-profit add-on (Wave 2A research, 2026-05-08).
+    # Disabled by default — opt in per environment after demo validation.
+    # When enabled: once price clears entry + threshold_atr * ATR_at_entry, the
+    # bot adds (addon_fraction * position_size_pct) of equity to the position
+    # with the add-on's stop placed at the original entry price (break-even on
+    # the add). Distinct from the failed pyramiding test (Test #13): break-even
+    # stop caps add-on worst-case at zero gross PnL. Walk-forward 4/4 windows.
+    scale_on_profit:
+      enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
+      threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
+      addon_fraction: 0.5          # add 50% of original size (0.75 = aggressive)
+      # Main-position BE lock — when the +threshold_atr trigger fires, also
+      # move the MAIN position's SL to entry price (break-even). Composes
+      # with the addon: on a retrace, BOTH legs close near BE instead of
+      # just the addon. Backtest 2026-05-11 shows +$310/yr live at $100K,
+      # 0pp DD impact. ENABLED 2026-05-11 for demo validation alongside B6.
+      lock_main_at_be: true
+
+  forex:
+    # Switched to fast MA configs 2026-04-26 after frequency diagnostic showed
+    # the original slow configs (50/200, 50/150, 20/100) were leaving alpha on
+    # the table. Per-pair Sharpe lift from the switch:
+    #   GBPJPY: 0.81 -> 0.93  (5/20/2x, 8 trades/yr vs 0.9)
+    #   USDJPY: 0.71 -> 1.20  (5/20/2x, 8 trades/yr vs 1.1)
+    #   GBPUSD: 0.50 -> 0.71  (20/75/2x, 3 trades/yr vs 1.4)
+    # Combined dollar impact at portfolio level is small (forex is a 15%
+    # exposure slice), but the fast configs give 5-15x more activity per pair
+    # without raising risk — DD per pair stays under 1.5% in 13-year backtest.
+    # Re-tested via `python -m scripts.forex_frequency_diagnostic`.
+    pairs:
+      # Per-pair sizing 0.10 (was 0.05 pre-2026-05-03 redeploy).
+      # GBPUSD removed 2026-05-05 after deeper swap-aware walk-forward
+      # analysis: GBPUSD was essentially flat across 16 years (-0.08% CAGR
+      # 2010-2017, +0.08% 2018-2025) and CONTRIBUTED -$117 to the 2022 hedge
+      # year (vs +$1,030 USDJPY and +$73 GBPJPY). The hedge value is
+      # concentrated in the JPY pairs. Cutting GBPUSD costs ~$40/yr live but
+      # reduces concentration risk and frees 10% of the exposure budget as
+      # cap headroom. See scripts/forex_deep.py for the analysis.
+      # Combined exposure: 30% + 15% + 30% = 75% (after CHFJPY add 2026-05-08); cap stays at 75%.
+      # CHFJPY added 2026-05-08 per scripts/test_jpy_expansion.py:
+      # safe-haven cross with near-zero correlation to GBPJPY/USDJPY (-0.03/+0.01),
+      # 0.58 standalone Sharpe (above USDJPY's 0.49), and +$554 hedge in 2022.
+      # 10/30 MA / 3x ATR was the best swept config.
+      - symbol: GBPJPY.sim
+        fast_ma_window: 5
+        slow_ma_window: 20
+        atr_stop_mult: 2.0
+        position_size_pct: 0.10
+      - symbol: USDJPY.sim
+        fast_ma_window: 5
+        slow_ma_window: 20
+        atr_stop_mult: 2.0
+        position_size_pct: 0.10
+      - symbol: CHFJPY.sim
+        fast_ma_window: 10
+        slow_ma_window: 30
+        atr_stop_mult: 3.0
+        position_size_pct: 0.10
+    timeframe: D1
+    signal_check_hour_utc: 0       # daily fresh signal at 00:20 UTC (5 min offset from BTC at 00:15)
+    signal_check_minute_utc: 20
+    monitoring_interval_min: 5     # MTM/stop/FTMO monitoring cadence (minutes)
+    inner_kill_pct: 0.04           # per-position emergency exit at -4% unrealized loss
+    # FTMO forbidden-practices rule: no new entries within this many minutes
+    # of the Friday 17:00 ET forex close. Forex closes ~65h over the weekend,
+    # which qualifies as a "close that lasts >=2 hours". Existing positions
+    # and stops are unaffected. Set 0 to disable.
+    pre_close_entry_buffer_minutes: 120
+    # Scale-on-profit add-on (Wave 2A research, 2026-05-08), applied per pair.
+    # Disabled by default — opt in per environment after demo validation.
+    # When enabled: once a pair's price clears entry + threshold_atr * ATR_at_entry,
+    # the bot adds (addon_fraction * pair_size_pct) of equity with the add-on's
+    # stop placed at that pair's original entry price (break-even on the add).
+    # Same threshold and addon_fraction apply to all pairs. Walk-forward 4/4
+    # windows on each of GBPJPY/USDJPY/CHFJPY individually.
+    scale_on_profit:
+      enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
+      threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
+      # Forex per-pair sweep 2026-05-11: ALL 3 pairs (GBPJPY/USDJPY/CHFJPY)
+      # show Sharpe AND income improvements at addon=0.75 vs 0.5:
+      #   GBPJPY: +$85/yr, Sharpe 0.600 -> 0.680
+      #   USDJPY: +$105/yr, Sharpe 0.832 -> 0.923
+      #   CHFJPY: +$100/yr, Sharpe 0.825 -> 0.880
+      # Combined: +$290/yr @ $100K, +$580/yr @ $200K. Distinct from BTC where
+      # larger addon LOWERS Sharpe — forex's positive carry makes bigger
+      # in-trend positions more profitable.
+      addon_fraction: 0.75         # bumped from 0.5 (0.75 also tested aggressive on BTC = sharpe hit)
+
+data:
+  # Tickers to fetch historical data for
+  tickers:
+    - SPY
+    - ^VIX
+    - ^VIX9D
+    - ^VIX3M
+    - TLT
+    - HYG
+    - LQD
+    - DXY=F
+    # Options-implied — VVIX (vol-of-VIX, 2007+) and SKEW (CBOE Skew, 1990+).
+    # Carry orthogonal information from options markets — VVIX captures
+    # uncertainty-of-uncertainty (vol regime instability), SKEW measures
+    # tail-risk premium (out-of-money put demand). Both reliably accessible
+    # via yfinance unlike CBOE PUT/CALL ratios which are 404'd.
+    - ^VVIX
+    - ^SKEW
+  history_start: "2006-01-01"
+  db_path: data/trading.db
+  # Raw prices match Alpaca's live feed — training/live must agree on
+  # adjustment or ATR / features / labels diverge from executed fills. Flip
+  # to true only if history_start predates a split (SPY's last was 2005);
+  # after toggling, delete trading.db so adjustment regimes don't mix.
+  auto_adjust: false
+
+model:
+  # run_training.py promotes the latest passing fold to this stable path atomically.
+  # Pointing at models_gspc_full_kelly/ — the ^GSPC model retrained at full-Kelly
+  # sizing (kelly_fraction=1.0, max_position_pct=0.30 in execution config).
+  # Optuna re-tuned all execution params for the new sizing; gate PASSED with
+  # 11/13 profitable folds, median Sharpe 1.27, worst DD 4.28%.
+  # Older model variants:
+  #   - models/production.lgb              (SPY/Alpaca path; tenth-Kelly)
+  #   - models_gspc/production.lgb         (^GSPC; tenth-Kelly; 0.27% annual)
+  #   - models_gspc_full_kelly/production.lgb  (^GSPC; full Kelly; ~1.9% annual) [ACTIVE]
+  path: models_gspc_full_kelly/production.lgb
+  # Sidecar artifacts written by run_training.py's atomic promote. Live loop
+  # reads sizing_stats for Kelly init and (if present) overrides signal_threshold
+  # from the tuned value. Both default to the production_* names alongside
+  # path above.
+  sizing_stats_path: models_gspc_full_kelly/production_sizing_stats.json
+  signal_threshold_path: models_gspc_full_kelly/production_signal_threshold.json
+  # Tuned execution params (trailing/partial/time-stop, ATR mults). Written
+  # by run_training --tune; main.py merges into config.execution at startup.
+  execution_path: models_gspc_full_kelly/production_execution.json
+  signal_threshold: 0.3
+  # Walk-forward stride between consecutive test folds. 1 = every year tested
+  # OOS (recommended). 2 = legacy every-other-year scheme (leaves even years
+  # in-sample only; overstates robustness on promotion).
+  walk_forward_stride: 1
+  # ATR-scaled flat-zone at entry: widens the effective signal threshold in
+  # high-vol regimes so the execution gate mirrors the training label's
+  # adaptive flat zone (labels.py). When current ATR% > ref, required signal
+  # magnitude scales up proportionally. Set the ref to the long-run median
+  # daily ATR/close for SPY (~1%). Null or 0 disables the guard.
+  flat_zone_atr_ref_pct: 0.01
+  # Ceiling on the vol-scaled threshold multiplier. Without a cap, a stressed
+  # regime (ATR% ~3-5x reference) pushes required |signal| above 1.0 and the
+  # bot stops trading entirely. 2.0 keeps the bot responsive in volatility
+  # while still demanding meaningfully stronger conviction.
+  flat_zone_atr_max_scale: 2.0
+  flat_zone_bps: 10
+  # Label horizon (trading days). 4 = swing-trade horizon — matches the macro
+  # cross-asset features (VIX/TLT/HYG/DXY) which carry signal at multi-day
+  # timescales. With force_close_eod=false in live, trades hold up to ~4 days
+  # (time_stop_bars=104 on 15-min cadence), aligning realized PnL with the
+  # model's training horizon. Switching to 1 requires force_close_eod=true AND
+  # tested whether the daily features have edge at that horizon (last test:
+  # zero net trades across 13 walk-forward folds — they don't).
+  lookahead_bars: 4
+  # Label method: "fixed_horizon" (default — forward return at lookahead_bars
+  # vs an ATR-adaptive flat zone) or "triple_barrier" (López de Prado — first
+  # barrier hit among ATR-scaled TP / SL / time). Triple-barrier was tested
+  # on this dataset (symmetric 2/2 ATR barriers, max_hold 8): produced lower
+  # Sharpe (1.06 vs 1.87 fixed-horizon) and fewer trades (165 vs 458) with
+  # wider per-fold variance. Daily OHLC labels are noisier than close-to-close
+  # forward returns — without intraday path data, triple-barrier's path
+  # dependence becomes a labeling-noise source. Keeping fixed_horizon.
+  label_method: fixed_horizon
+  # Triple-barrier parameters — only consulted when label_method=triple_barrier.
+  # Defaults align with the engine's current ATR mults so labels and execution
+  # tell the same story. max_holding_bars is in DAILY bars (training horizon).
+  # Symmetric labeling barriers (2 ATR up / 2 ATR down). Asymmetric (e.g.
+  # 3/1.5 to mirror engine TP/SL) crushes UP-class to ~10% — for any random-
+  # walk price the closer barrier touches more often. Symmetric labels cleanly
+  # answer "did the next 8 bars deliver a meaningful directional move?"
+  # without structural class collapse. Execution still uses asymmetric stops
+  # (separate Optuna search) — labels and execution play different roles.
+  triple_barrier_tp_atr_mult: 2.0
+  triple_barrier_sl_atr_mult: 2.0
+  # Set to 8 daily bars so labels cover the range of time-stops Optuna might
+  # pick (search space is 2-10 daily bars). With max_holding=4 we'd label
+  # outcomes only over 4 days — trades held to 8-day time stop would have no
+  # label-based supervision for bars 5-8. 8 keeps labels aligned with the
+  # widest realistic execution horizon.
+  triple_barrier_max_holding_bars: 8
+  features:
+    - vix_level
+    - vix_term_structure
+    - rv_iv_spread
+    - atr_norm
+    - spy_tlt_corr_20d
+    - hyg_lqd_spread
+    - dxy_momentum_5d
+    - volume_change
+    - gap_pct
+    - sma_20_ratio
+    - rsi_14
+    - macd_signal
+    - regime_score
+    - vol_zscore_60d
+    - mom_3d
+    - range_expansion
+    - vix_change_5d
+    - close_pos_20d
+    - vvix_level
+    - vvix_to_vix_ratio
+    - skew_level
+    - skew_zscore_60d
+
+execution:
+  # Sizing scaled to FULL KELLY for FTMO viability. Tenth-Kelly (0.10) was the
+  # legacy ultra-conservative default; produced ~0.27% annual which is too
+  # small for FTMO economics. Full Kelly is the long-run-growth-optimal
+  # multiplier on the model's edge.
+  # Walk-forward worst single-fold DD at full Kelly + 30% cap: ~3.9% — safely
+  # under FTMO's 5% daily limit but with thinner margin than half-Kelly.
+  # Live degradation expected to push live DD to 5-6%; monitor first 2 weeks.
+  kelly_fraction: 1.00
+  max_position_pct: 0.30
+  atr_stop_loss_mult: 1.5
+  atr_take_profit_mult: 3.0
+  trailing_stop_pct: 0.015
+  partial_profit_pct: 0.50
+  partial_profit_threshold: 0.04
+  cooldown_bars: 8
+  cooldown_minutes: 120
+  # Live uses 15-min bars — 4 trading days × 26 bars/day = 104. Labels were
+  # trained with lookahead_bars=4 (on daily bars), so holding ~4 trading days
+  # matches the horizon the signal was learned on. Training/backtest overrides
+  # this to a daily-bar-appropriate value (see run_training.py).
+  time_stop_bars: 104
+  # Regime filter. When the current classifier (src/features/regime.py) outputs
+  # a regime in this list, entries are suppressed — exits still fire. Empty
+  # list disables the filter. "crisis" (VIX >= 35) is the default block because
+  # stress regimes break the feature correlations the model was trained on and
+  # gap risk swamps Kelly sizing. Add "chop" if backtest shows flat-zone drift
+  # is eating edge in choppy weeks.
+  regime_blocks:
+    - crisis
+
+backtest:
+  # Round-trip transaction cost in bps for SPY at Alpaca paper. Effective
+  # spread on $400 SPY is the 1-cent tick on each side = ~0.5 bps round-trip;
+  # commission is $0. Bumped to 2 to leave a small buffer for odd-lot fills
+  # and post-news widening. The earlier 10-bps figure was retail-broker
+  # pessimism — at that level no plausible model has edge on 4-day SPY moves
+  # (verified empirically: zero profitable folds across 13 walk-forward years).
+  cost_bps: 2.0
+  # Per-side execution slippage in bps. SPY market-order fills typically clear
+  # within a fraction of a cent of the bar close on normal sizes. 1 bps per
+  # side = 2 bps round-trip, on top of cost_bps above (total ~4 bps).
+  slippage_bps: 1.0
+  # Vol-scale slippage linearly with realized vol so high-ATR bars pay more.
+  # Halved from 1.0 to reflect SPY's depth — even in stressed sessions the
+  # spread widens 2-3x at most, not the linear-with-ATR model assumed before.
+  slippage_atr_scale: 0.5
+  slippage_atr_ref_pct: 0.01
+  slippage_max_multiplier: 5.0
+
+risk:
+  circuit_breaker_count: 3
+  circuit_breaker_window_min: 60
+  kill_switch_pct: 0.06
+  daily_loss_limit_pct: 0.03
+  # H4: combined notional exposure cap across all three bots (equity + BTC + forex).
+  # Each bot independently checks before entry; if combined would exceed this,
+  # the entering bot skips. Bumped 0.60 -> 0.75 on 2026-05-03 for the
+  # FX_DBL_BTC15 redeploy:
+  #   30% equity (max_position_pct) + 15% BTC + 30% forex (3 pairs * 10%) = 75%
+  # FTMO Swing 1:30 forex leverage means 75% notional uses just $2.5K/$100K
+  # margin (2.5%), so this is FTMO-safe by a wide margin. The combined-
+  # exposure check sums equity + BTC + every open mt5_forex:position:{symbol}
+  # key. Worst-case all-stops-on-same-day = ~2.1% account loss (well under
+  # FTMO 5% daily floor).
+  combined_exposure_cap_pct: 0.75
+  # Cross-bot consensus sizing — scales NEW entries by direction agreement
+  # across the 3 bots. |c|=3 -> 1.00x, |c|=2 -> 0.85x, |c|=1 -> 0.65x, |c|=0 -> 0.50x.
+  # Existing positions are unaffected. Backtest 2026-05-11: -1.6% income for
+  # -16.4% MaxDD reduction (12.66%->10.58%), +0.06 Sharpe. Strongest defensive
+  # trade in the backlog. ENABLED 2026-05-11 for demo validation.
+  consensus_sizing_enabled: true
+  # When a halt trips on mark-to-market (kill switch or daily-loss), also
+  # submit a market close so gap risk can't push drawdown past the configured
+  # cap before a stop fires. False: leave the position running; stops still fire.
+  flatten_on_halt: true
+
+news:
+  enabled: true
+  block_minutes_before: 30
+  block_minutes_after: 15
+  # Hand-maintained calendar file. Operator repopulates quarterly from
+  # official Fed/BLS/BEA/ECB/BoJ/BoE calendars (see StaticFileProvider
+  # docstring in src/broker/calendar_updater.py for source URLs).
+  calendar_path: config/economic_calendar.json
+  # Alert the operator via Discord when the latest cached event is within
+  # this many days of today. Buys time to manually refresh before the
+  # news gate runs out of forward coverage.
+  runway_alert_threshold_days: 30
+
+live:
+  bar_interval_minutes: 15
+  market_open: "09:30"
+  market_close: "16:00"
+  timezone: "US/Eastern"
+  # Audit H9: these keys were previously read by live_loop.py with hardcoded
+  # defaults but absent from settings.yaml — operator had no way to tune them.
+  # Documenting here so the runtime values match what's visible.
+  # bar_refresh_window_days: how many days of bars to refetch on each tick.
+  # Default 2 handles typical mid-week gaps; raise during recovery from
+  # multi-day outages.
+  bar_refresh_window_days: 2
+  # bar_buffer_size: in-memory ring buffer for the latest bars. 128 covers
+  # ~3 trading days at 15-min cadence — enough for trailing-stop trace.
+  bar_buffer_size: 128
+  # max_notional_pct: ENTRY-time notional cap (separate from
+  # execution.max_position_pct which is the post-Kelly sizing ceiling).
+  # Default in code was 0.10; raised to 0.30 here to match
+  # execution.max_position_pct so the YAML and code agree.
+  max_notional_pct: 0.30
+  # failure_escalate_at: tick failures (signal fetch / order submission)
+  # that escalate to a Discord error after this many consecutive misses.
+  failure_escalate_at: 5
+  # order_fill_timeout_s: max seconds to wait for a market order to fill
+  # before treating it as a non-fill and skipping the commit.
+  order_fill_timeout_s: 5.0
+  order_poll_interval_s: 0.5
+  order_cancel_grace_s: 2.0
+  # Calendar days of daily history to fetch each tick. Must be large enough that
+  # MultiTickerFetcher returns >= 200 trading days so the regime classifier's
+  # SMA-200 (live_loop._compute_regime) can compute. 365 calendar days yields
+  # ~252 trading days, comfortably above the 200-bar floor with buffer for
+  # holidays/outages. live_loop.py also enforces a hard floor at this minimum.
+  feature_lookback_days: 365
+  # HORIZON DECISION: option (B) is in force.
+  # `model.lookahead_bars: 4` and `force_close_eod: false` are coherent — the
+  # model is trained on 4-day forward returns and the live engine holds up
+  # to ~4 trading days (time_stop_bars=104 on 15-min cadence). Accepted
+  # trade-off: overnight gap exposure on positions held past 16:00. Risk
+  # stack still tight: 3% daily loss / 6% peak drawdown, 10% max position;
+  # worst-case overnight gap on a 10% SPY position is ~0.2-0.5% portfolio.
+  # Option (A) [force_close_eod=true + lookahead_bars=1] was tested and
+  # produced 0 trades across 13 folds — daily macro features lack edge at
+  # 1-day horizon over costs.
+  force_close_eod: false
+  # FTMO forbidden-practices rule: no new entries within this many minutes
+  # of a market close that lasts 2+ hours. NYSE closes 16:00 ET → 09:30 ET
+  # next day = ~17.5h gap, so the buffer fires every weekday's last 2 hours.
+  # Existing positions, stops, and TP exits are unaffected — only new entries
+  # are blocked. Set 0 to disable (e.g., for backtests). Default 120 (2h).
+  pre_close_entry_buffer_minutes: 120
+  websocket: true               # push-based bars via Alpaca websocket (falls back to polling if false or stream init fails)
+  websocket_feed: "iex"         # "iex" (free) or "sip" (paid)
+  # Daily ATR older than this is rejected rather than reused — a week-old
+  # ATR would leave stops calibrated to stale volatility. 1 day covers a
+  # single-session outage (Mon falls back to Fri) but forces a refresh after.
+  atr_max_staleness_days: 1
+  # Throttle window (seconds) for repeated fallback alerts on the same
+  # context. 15 min is long enough to dedupe a sustained outage but short
+  # enough that a second failure mode in a separate window still pages.
+  alert_throttle_window_s: 900
+  # Data-outage circuit breaker: pause after N consecutive fetch failures.
+  fetch_circuit_threshold: 3
+  # Same-day re-entry guard. Signal is cached per trading day; cooldown is
+  # only ~2h on 15-min bars. Without this, a stop-out + cooldown could
+  # re-enter off an unchanged cached score. Cap entries/day and optionally
+  # require the cached score to have moved by reentry_signal_delta before
+  # a second entry is allowed.
+  max_entries_per_day: 1
+  # Minimum |Δ signal_score| required for a same-day re-entry. Signal is
+  # cached per trading day so without this gate a stop-out + cooldown can
+  # re-enter off the identical score — doubling exposure to a call the model
+  # only made once. 0.15 = roughly half a "confident" signal step, aligns
+  # with the 0.3 signal_threshold so re-entry needs a noticeably stronger
+  # call than the original entry.
+  reentry_signal_delta: 0.15
+  # Rolling Kelly recalibration — see RollingKelly in live_loop.py. When
+  # set, after every ``kelly_recalibrate_every`` closed trades the sizer
+  # picks up win_rate / avg_win / avg_loss computed from the last
+  # ``kelly_window_trades`` realized exits so sizing tracks live edge
+  # instead of frozen training stats. Null or 0 disables the update.
+  kelly_recalibrate_every: 20
+  kelly_window_trades: 60
+  # Signal-distribution drift auto-pause. Checks hourly; when |live mean z-score|
+  # vs baseline exceeds drift_auto_pause_z for drift_auto_pause_strikes
+  # consecutive checks, the loop pauses automatically. min_samples gates
+  # against noise when the live signal log is still small. Operator must
+  # resume via dashboard once feature pipeline/regime is verified healthy.
+  drift_auto_pause_z: 3.0
+  drift_auto_pause_min_samples: 20
+  drift_auto_pause_strikes: 3
+  # Adaptive threshold calibrator. Widens the signal_threshold gate when
+  # rolling live Sharpe is well below the training baseline. Fires on the
+  # same cadence as kelly_recalibrate_every (every 20 closed exits). Enable
+  # only after a few months of live trades have accumulated — with too few
+  # samples the multiplier flips around on noise.
+  adaptive_threshold:
+    enabled: false
+    baseline_sharpe: 1.0
+    degradation_trigger: 0.5     # widen when live < baseline × 0.5
+    widen_multiplier: 1.5
+    max_multiplier: 2.0
+    min_trades: 30
+
+# Daily live-vs-backtest divergence alerter (chained at end of daily_snapshot.py).
+# Five rules per bot: 30d P&L pace, slippage, swap drift, trade frequency,
+# FTMO floor proximity. Alerts via Discord webhook (DISCORD_WEBHOOK_URL env var).
+divergence_alert:
+  enabled: true
+  snapshot_dir: data/divergence_snapshots
+  initial_equity: 200000.0
+  expected_yearly:
+    equity: 6249.0
+    btc: 6510.0
+    forex: 326.0
+  thresholds:
+    pnl_pace_min_pct: 50.0
+    slippage_max_multiplier: 2.0
+    swap_max_divergence_pct: 25.0
+    trade_freq_min_pct: 50.0
+    trade_freq_max_pct: 200.0
+    floor_proximity_pp: 1.0

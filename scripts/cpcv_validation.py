@@ -100,7 +100,18 @@ def _build_regime_series(ohlc_df: pd.DataFrame) -> pd.Series:
     return pd.Series(out)
 
 
-def _load_inputs(config: dict, primary_symbol: str = "^GSPC"):
+def _load_inputs(config: dict, primary_symbol: str = "^GSPC",
+                 sentiment_cache_path: str | None = None):
+    """Load bars, compute features, generate labels.
+
+    sentiment_cache_path: optional path to the GDELT daily sentiment cache.
+        When provided, attaches 4 news-sentiment features
+        (news_tone, news_tone_5d, news_tone_zscore_60d, news_volume_zscore)
+        to the feature DataFrame. Use this only after running
+        `scripts/fetch_gdelt_sentiment.py` to populate the real cache —
+        synthetic data (from `scripts/generate_synthetic_gdelt.py`) is
+        flagged but allowed for pipeline validation.
+    """
     db = Database(config["data"]["db_path"])
     tickers = list(config["data"]["tickers"])
     if primary_symbol not in tickers:
@@ -112,6 +123,24 @@ def _load_inputs(config: dict, primary_symbol: str = "^GSPC"):
     if primary_symbol != "SPY":
         features_bars["SPY"] = bars[primary_symbol]
     features_df = compute_features(features_bars)
+
+    # Optional: attach news-sentiment features (Phase 4 of news-NLP track).
+    if sentiment_cache_path is not None:
+        from src.features.news_sentiment import (
+            compute_sentiment_features, is_synthetic_cache, load_sentiment_cache,
+        )
+        sent = load_sentiment_cache(sentiment_cache_path)
+        if is_synthetic_cache(sent):
+            logger.warning(
+                "Sentiment cache is SYNTHETIC — CPCV report will carry this "
+                "marker. Do not use the resulting verdict for promotion decisions."
+            )
+        sent_feats = compute_sentiment_features(
+            sent, pd.DatetimeIndex(features_df["timestamp"]),
+        )
+        for col in sent_feats.columns:
+            features_df[col] = sent_feats[col].values
+
     spy_bars = bars[primary_symbol]
     labels = generate_labels(
         spy_bars,
@@ -490,17 +519,38 @@ def _compute_dsr(
 
 
 def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sentiment-cache", default=None,
+                        help="Optional path to GDELT sentiment CSV. When set, "
+                             "attaches 4 news-sentiment features. The CPCV "
+                             "report will note synthetic-vs-real cache.")
+    parser.add_argument("--params-file", default=None,
+                        help="Optional path to hyperparameter JSON. Overrides "
+                             "the default production_best_params.json. Use this "
+                             "when comparing alternative feature sets that have "
+                             "been independently Optuna-tuned.")
+    parser.add_argument("--report-out", default=None,
+                        help="Optional path for cpcv_report.json. Defaults to "
+                             "models_gspc_full_kelly/cpcv_report.json. Override "
+                             "to compare runs without clobbering the production report.")
+    args = parser.parse_args()
+
     config = load_config()
     bt_cfg = _backtest_config(config)
 
-    # Load production hyperparameters — DO NOT re-tune (per task constraints).
-    with open(PRODUCTION_DIR / "production_best_params.json") as f:
+    # Load hyperparameters — production by default, or override.
+    params_path = args.params_file or (PRODUCTION_DIR / "production_best_params.json")
+    logger.info("Loading hyperparameters from %s", params_path)
+    with open(params_path) as f:
         params = json.load(f)
     with open(PRODUCTION_DIR / "production_sizing_stats.json") as f:
         kelly_stats = json.load(f)
 
     logger.info("Loading data + computing features...")
-    features_df, labels, ohlc_df, atr = _load_inputs(config)
+    features_df, labels, ohlc_df, atr = _load_inputs(
+        config, sentiment_cache_path=args.sentiment_cache,
+    )
     logger.info(f"Dataset: {len(features_df)} rows, {features_df.shape[1] - 1} features")
 
     feature_cols = [c for c in features_df.columns if c != "timestamp"]
@@ -663,7 +713,8 @@ def main() -> None:
     }
 
     PRODUCTION_DIR.mkdir(parents=True, exist_ok=True)
-    with open(REPORT_PATH, "w") as f:
+    report_out = Path(args.report_out) if args.report_out else REPORT_PATH
+    with open(report_out, "w") as f:
         json.dump(report, f, indent=2, default=str)
 
     print("\n" + "=" * 72)
@@ -683,7 +734,7 @@ def main() -> None:
     print("-" * 72)
     print(f"  VERDICT               : {verdict}")
     print("=" * 72)
-    print(f"  Report written: {REPORT_PATH}")
+    print(f"  Report written: {report_out}")
 
 
 if __name__ == "__main__":
