@@ -1,0 +1,41 @@
+# Dress-rehearsal settings overlay — aggressive thresholds to flush the
+# divergence-alert / Discord-webhook chain BEFORE the funded transition.
+#
+# How to use:
+#   1. Back up the current settings: `cp config/settings.yaml config/settings.production.yaml`
+#   2. Merge these blocks into settings.yaml (or copy this whole section over
+#      the existing divergence_alert block).
+#   3. Restart the 4 supervisors so they pick up the new thresholds.
+#   4. Run the daily snapshot manually: `python -m scripts.daily_snapshot`
+#   5. Expected: most rules fire at WARN or ALERT given the aggressive bars.
+#   6. Verify Discord receives the alerts.
+#   7. After ~48-72 hours of monitoring, restore production settings:
+#      `cp config/settings.production.yaml config/settings.yaml` (or undo the merge)
+#      and restart supervisors again.
+#
+# What the aggressive thresholds do:
+#   pnl_pace_min_pct: 95     — fires WARN unless realized pace ≥ 95% of expected
+#   slippage_max_multiplier: 1.0   — fires WARN at parity with model assumption
+#   swap_max_divergence_pct: 5.0   — fires WARN at 5% drift (production is 25%)
+#   trade_freq_min_pct: 95   — narrow band of trade-frequency tolerance
+#   trade_freq_max_pct: 105
+#   floor_proximity_pp: 4.0  — fires ALERT at 1% drawdown (production is 1pp)
+#
+# These will produce noise — that's the point. We want to know if the chain
+# even works under stress, not whether the current live state is healthy.
+
+divergence_alert:
+  enabled: true
+  snapshot_dir: data/divergence_snapshots
+  initial_equity: 200000.0
+  expected_yearly:
+    equity: 6249.0
+    btc: 6510.0
+    forex: 326.0
+  thresholds:
+    pnl_pace_min_pct: 95.0
+    slippage_max_multiplier: 1.0
+    swap_max_divergence_pct: 5.0
+    trade_freq_min_pct: 95.0
+    trade_freq_max_pct: 105.0
+    floor_proximity_pp: 4.0

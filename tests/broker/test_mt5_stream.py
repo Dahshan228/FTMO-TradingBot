@@ -399,3 +399,153 @@ def test_order_stream_emits_close_after_threshold_empty_polls(mock_mt5):
         f"Expected exactly one close after threshold empty polls, got: "
         f"{[(e.event_type, e.order_id) for e in events]}"
     )
+
+
+def test_order_stream_priming_suppresses_phantom_fills_on_restart(mock_mt5):
+    """At process startup, _known_positions starts empty. If the broker already
+    has open positions (carried over from a previous supervisor instance), the
+    naive first-poll diff treats them as new and emits phantom fill events.
+
+    Live evidence 2026-05-15: a single BTC position accumulated 17 duplicate
+    fills over 6 days of operation across ~15 supervisor restarts. The priming
+    step (added 2026-05-15) reads the broker's open positions BEFORE the run
+    loop starts so existing positions are NOT seen as new.
+    """
+    existing = SimpleNamespace(
+        ticket=42, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=5.0, magic=12345,
+    )
+    # positions_get called multiple times: once by priming, once by each poll.
+    mock_mt5.positions_get.return_value = (existing,)
+
+    events = []
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._prime_known_positions()  # explicit, no thread needed for this test
+    stream._poll_once()
+    stream._poll_once()
+
+    # No phantom fills for the carried-over position.
+    fills_for_42 = [e for e in events if e.event_type == "fill" and e.order_id == "42"]
+    assert fills_for_42 == [], (
+        f"Phantom fill emitted for carried-over position 42 — priming did not "
+        f"suppress it. Events: {[(e.event_type, e.order_id) for e in events]}"
+    )
+    # And known_positions should be populated.
+    assert 42 in stream._known_positions
+
+
+def test_order_stream_priming_still_detects_new_fills(mock_mt5):
+    """Sanity check: priming must NOT suppress fills for genuinely new
+    positions opened AFTER the stream started (i.e. opened by THIS process)."""
+    existing = SimpleNamespace(
+        ticket=42, symbol="US500", volume=0.10,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+        price_current=5505.0, profit=5.0, magic=12345,
+    )
+    newly_opened = SimpleNamespace(
+        ticket=99, symbol="US500", volume=0.05,
+        type=mock_mt5.POSITION_TYPE_BUY, price_open=5510.0,
+        price_current=5510.0, profit=0.0, magic=12345,
+    )
+    # First call (priming): only the existing position. Subsequent polls: both.
+    mock_mt5.positions_get.side_effect = [
+        (existing,),       # priming
+        (existing, newly_opened),  # first poll after priming sees the new one
+    ]
+
+    events = []
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    stream.subscribe(events.append)
+    stream._prime_known_positions()
+    stream._poll_once()
+
+    fills_99 = [e for e in events if e.event_type == "fill" and e.order_id == "99"]
+    fills_42 = [e for e in events if e.event_type == "fill" and e.order_id == "42"]
+    assert len(fills_99) == 1, f"Expected fill for newly-opened 99, got events: {events}"
+    assert fills_42 == [], "Carried-over 42 should NOT have emitted a fill"
+
+
+def test_order_stream_priming_tolerates_mt5_error(mock_mt5):
+    """If positions_get raises during priming, the stream must NOT crash —
+    it should log and proceed with an empty known set. Subsequent polls then
+    operate as before (will emit phantom fills if the broker has positions,
+    but at least the stream survives MT5 transient failures during startup)."""
+    mock_mt5.positions_get.side_effect = RuntimeError("MT5 not initialized")
+
+    from src.broker.mt5_stream import MT5OrderStream
+    stream = MT5OrderStream(symbol="US500", poll_interval_s=0.01)
+    # Should not raise
+    stream._prime_known_positions()
+    assert stream._known_positions == {}
+
+
+def test_bar_stream_one_bar_response_bootstraps_state(mock_mt5):
+    """At Sunday 17:00 ET CFD session open, copy_rates_from_pos sometimes
+    returns only 1 bar (no prior history in the new session yet). Without
+    bootstrapping from a 1-bar response, the stream would sit idle until a
+    2-bar response arrives — wasting up to a full timeframe of bars at
+    session open.
+
+    Coverage gap surfaced by the 2026-05-15 coverage audit.
+    """
+    received = []
+    bar_dtype = [
+        ("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"),
+        ("close", "f8"), ("tick_volume", "i8"), ("spread", "i4"),
+        ("real_volume", "i8"),
+    ]
+    one_bar = np.array([_bar(1714062600)], dtype=bar_dtype)
+    mock_mt5.copy_rates_from_pos.return_value = one_bar
+
+    from src.broker.mt5_stream import MT5BarStream
+    stream = MT5BarStream(symbol="US500", timeframe="M15", poll_interval_s=0.01)
+    stream.subscribe(received.append)
+    stream._poll_once()
+
+    # No emission yet (need a newer bar to confirm the current one is final),
+    # but state must be bootstrapped so the next 2-bar poll can detect the new bar.
+    assert received == []
+    assert stream._last_seen_bar_time == 1714062600
+    assert stream._last_seen_bar is not None
+    assert stream._last_seen_bar.timestamp.timestamp() == 1714062600
+
+
+def test_bar_stream_one_bar_response_doesnt_overwrite_existing_state(mock_mt5):
+    """Once state is bootstrapped (from any prior poll), a subsequent 1-bar
+    response must NOT overwrite it. Otherwise a transient 1-bar response
+    after a normal startup would reset the seen-bar tracking and re-emit
+    or drop bars."""
+    bar_dtype = [
+        ("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"),
+        ("close", "f8"), ("tick_volume", "i8"), ("spread", "i4"),
+        ("real_volume", "i8"),
+    ]
+    bars_normal = np.array([_bar(1714062600), _bar(1714063500)], dtype=bar_dtype)
+    one_bar = np.array([_bar(1714062600)], dtype=bar_dtype)
+    mock_mt5.copy_rates_from_pos.side_effect = [bars_normal, one_bar]
+
+    from src.broker.mt5_stream import MT5BarStream
+    stream = MT5BarStream(symbol="US500", timeframe="M15", poll_interval_s=0.01)
+    stream._poll_once()  # bootstraps from bars_normal: last_seen_bar_time = 1714063500
+    pre_state = stream._last_seen_bar_time
+    stream._poll_once()  # 1-bar response: must NOT overwrite
+    assert stream._last_seen_bar_time == pre_state
+
+
+def test_close_price_from_history_falls_back_on_mt5_exception(mock_mt5):
+    """history_deals_get can raise (broker disconnect, MT5 internal error).
+    The helper must catch the exception and return the fallback price rather
+    than propagating and crashing the stream's poll loop.
+
+    Coverage gap surfaced by the 2026-05-15 coverage audit. This is the same
+    defensive pattern as the priming error tolerance — broker transient
+    failures must not kill the stream.
+    """
+    mock_mt5.history_deals_get.side_effect = RuntimeError("MT5 disconnected")
+    from src.broker.mt5_stream import _close_price_from_history
+    result = _close_price_from_history(mock_mt5, ticket=999, fallback=5505.0)
+    assert result == 5505.0

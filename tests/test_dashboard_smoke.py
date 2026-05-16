@@ -176,11 +176,26 @@ def test_dashboard_diagnostics_expander_includes_all_sections(tmp_path, monkeypa
     assert "Diagnostics" in text
     # Sections inside the diagnostics expander (markdown subheaders also
     # render even when expander is collapsed under AppTest).
+    assert "Live-vs-Backtest Divergence" in text
     assert "Open Position" in text
     assert "Recent Trades" in text
     assert "Maintenance Jobs" in text
     assert "Per-Bot Controls" in text
     assert "Log Tail" in text
+
+
+def test_dashboard_divergence_panel_renders_without_exception(tmp_path, monkeypatch):
+    """The new divergence panel calls into divergence_monitor.evaluate which
+    queries the DB. Must render without exception on a freshly-seeded DB
+    even when there's not enough data to produce real findings.
+    """
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+    at.run()
+
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+    text = _all_text(at)
+    # The panel renders its header; payload may be the empty-state caption.
+    assert "Live-vs-Backtest Divergence" in text
 
 
 def test_dashboard_creates_db_when_missing(tmp_path, monkeypatch):

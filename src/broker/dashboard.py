@@ -691,6 +691,8 @@ def _render_diagnostics(
 ) -> None:
     with st.expander("Diagnostics — open positions, trades, controls, logs",
                      expanded=False):
+        _render_divergence(db, config, starting_equity)
+        st.divider()
         _render_open_positions(db, config)
         st.divider()
         _render_recent_trades_table(db)
@@ -815,6 +817,77 @@ def _render_command_history(db: Database) -> None:
         st.caption("No commands sent yet.")
         return
     st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def _render_divergence(db: Database, config: dict, starting_equity: float) -> None:
+    """Render the 5 live-vs-backtest divergence rules as a color-coded table.
+
+    Mirrors what `scripts/divergence_alert.py` posts to Discord on breach, but
+    visible at-a-glance in the dashboard. Operator can see all 5 rules' current
+    state without waiting for the daily snapshot cron + Discord ping cycle.
+    """
+    st.markdown("##### Live-vs-Backtest Divergence")
+    from datetime import date
+    from src.risk.divergence_monitor import DivergenceConfig, evaluate
+
+    cfg_block = (config or {}).get("divergence_alert") or {}
+    if not cfg_block.get("enabled", True):
+        st.caption("Divergence monitoring disabled in settings.yaml.")
+        return
+
+    expected_yearly = cfg_block.get("expected_yearly") or {}
+    thresholds = cfg_block.get("thresholds") or {}
+    initial_equity = cfg_block.get("initial_equity") or starting_equity
+    as_of = date.today().isoformat()
+
+    cfg = DivergenceConfig(
+        as_of=as_of,
+        expected_yearly={k: float(v) for k, v in expected_yearly.items()},
+        thresholds={k: float(v) for k, v in thresholds.items()},
+        initial_equity=float(initial_equity),
+    )
+
+    try:
+        findings = evaluate(db.path, cfg, mt5_mod=None)
+    except Exception as exc:
+        st.warning(f"Divergence evaluation failed: {exc}")
+        return
+
+    if not findings:
+        st.caption("No findings yet — daily snapshot has not produced enough data.")
+        return
+
+    rows = []
+    for f in findings:
+        rows.append({
+            "Severity": f.severity.upper(),
+            "Rule": f.rule,
+            "Bot": f.bot,
+            "Observed": f"{f.observed:,.4f}",
+            "Expected": f"{f.expected:,.4f}",
+            "Delta %": f"{f.delta_pct:+.1f}%",
+            "Message": f.message,
+        })
+    df = pd.DataFrame(rows)
+
+    def _color_severity(v: str) -> str:
+        if v == "ALERT":
+            return "background-color: #FF6B6B; color: white;"
+        if v == "WARN":
+            return "background-color: #FFD93D; color: black;"
+        return "background-color: #6BCB77; color: white;"
+
+    styled = df.style.map(_color_severity, subset=["Severity"])
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
+    counts = {"alert": 0, "warn": 0, "ok": 0}
+    for f in findings:
+        counts[f.severity] += 1
+    summary = (
+        f"**{counts['alert']}** alert · **{counts['warn']}** warn · "
+        f"**{counts['ok']}** ok · last evaluated {as_of}"
+    )
+    st.caption(summary)
 
 
 def _render_shadow_strategies(db: Database) -> None:

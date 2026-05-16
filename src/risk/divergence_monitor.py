@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from src.risk.swap_rates import BTC_SWAP_PCT_PER_DAY
+
 EQUITY_SYMBOLS = frozenset({"US500.sim", "US500"})
 BTC_SYMBOLS = frozenset({"BTCUSD.sim", "BTCUSD"})
 FOREX_SYMBOLS = frozenset({
@@ -51,7 +53,7 @@ class DivergenceConfig:
     thresholds: dict[str, float]
     initial_equity: float
     backtest_swap_per_day: dict[str, float] = field(
-        default_factory=lambda: {"btc": 0.00072}
+        default_factory=lambda: {"btc": BTC_SWAP_PCT_PER_DAY}
     )
     backtest_trades_per_year: dict[str, float] = field(
         default_factory=lambda: {"equity": 28.0, "btc": 12.0, "forex": 30.0}

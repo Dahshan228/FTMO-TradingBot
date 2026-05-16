@@ -288,12 +288,40 @@ class MT5OrderStream:
         self._stop_event.wait()
 
     def _run(self) -> None:
+        # Prime known_positions from current broker state at startup so existing
+        # positions are NOT emitted as phantom "fill" events when the supervisor
+        # restarts. Without this, every supervisor restart logs one fake fill
+        # per currently-open position (audit 2026-05-15 finding: 17 duplicate
+        # fills on a single BTC ticket over 6 days = ~15 supervisor restarts).
+        # The 2026-05-10 audit fix (H2) addressed within-process transient
+        # empty polls but not the cross-process restart case.
+        self._prime_known_positions()
         while not self._stop_event.is_set():
             try:
                 self._poll_once()
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"MT5OrderStream poll error: {e}")
             self._stop_event.wait(self._poll_interval)
+
+    def _prime_known_positions(self) -> None:
+        """Populate _known_positions from broker state at stream startup.
+
+        Race: a position opened in the ~ms gap between priming and the first
+        poll would be missed. In practice the gap is small enough to not matter
+        — entries are placed by THIS process via order_send, which can only
+        run after this method returns and the run loop is alive.
+        """
+        try:
+            positions = self._mt5.positions_get(symbol=self._symbol) or ()
+            self._known_positions = {p.ticket: _pos_dict(p) for p in positions}
+            if self._known_positions:
+                logger.info(
+                    "MT5OrderStream primed with %d existing position(s) at startup: %s",
+                    len(self._known_positions),
+                    sorted(self._known_positions.keys()),
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"MT5OrderStream priming failed (will treat all positions as new): {e}")
 
     def _poll_once(self) -> None:
         m = self._mt5

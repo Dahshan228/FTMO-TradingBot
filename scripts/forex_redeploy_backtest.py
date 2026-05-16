@@ -249,14 +249,16 @@ SCENARIOS = [
 def swap_adjustment_pct(btc_size: float, fx_size: float) -> float:
     """Differential annual swap impact vs PROD (BTC=0.12, fx=0.05).
 
-    BTC swap is ~-0.015%/day on position (cost). Forex blended is ~+0.005%/day
-    (USDJPY/GBPJPY positive carry partly offset by GBPUSD small cost).
-    Days/yr in position: BTC ~175, forex per pair ~125. With 3 forex pairs
-    and adjusting for triple-Wed (1.4x effective).
+    BTC swap is -0.072%/day on position (live measured 2026-05-08+; was
+    -0.015%/day in pre-2026-05-09 versions of this script — 5x understated,
+    fixed 2026-05-15). Forex blended is ~+0.005%/day (USDJPY/GBPJPY positive
+    carry partly offset by small costs on the JPY-cross). Days/yr in position:
+    BTC ~175, forex per pair ~125. With 3 forex pairs and adjusting for
+    triple-Wed (1.4x effective).
     """
-    btc_drag = -0.00015 * 175 * btc_size       # -0.015%/day * days * size
+    btc_drag = -0.00072 * 175 * btc_size           # -0.072%/day * days * size
     fx_carry = +0.00005 * 125 * 3 * fx_size * 1.4  # 3 pairs, Wed mult
-    prod_btc = -0.00015 * 175 * 0.12
+    prod_btc = -0.00072 * 175 * 0.12
     prod_fx  = +0.00005 * 125 * 3 * 0.05 * 1.4
     return (btc_drag + fx_carry) - (prod_btc + prod_fx)
 
