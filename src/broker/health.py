@@ -28,10 +28,9 @@ from datetime import datetime, timezone, timedelta
 import json
 import logging
 import math
-import os
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -392,7 +391,6 @@ class HealthChecker:
         gates — 25 bps on price, 0.5% on qty.
         """
         out: list[CheckResult] = []
-        m = self.mt5_module
         # BTC
         btc_db = self._load_btc_position_from_db()
         out += self._reconcile_one(

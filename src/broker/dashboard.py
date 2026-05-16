@@ -563,7 +563,7 @@ def _do_with_status(
     started = time.monotonic()
     with st.status(label, expanded=True) as status:
         try:
-            result = work()
+            work()
         except Exception as exc:
             elapsed = time.monotonic() - started
             status.update(
@@ -588,7 +588,6 @@ def _render_action_row(
 ) -> None:
     paused = status.get("paused", False)
     statuses = jm.all_supervisor_status()
-    any_running = any(s["running"] for s in statuses.values())
     all_running = all(s["running"] for s in statuses.values())
 
     # Confirmation flow lives in session_state. Set on click, render confirm

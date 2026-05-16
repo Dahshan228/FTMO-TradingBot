@@ -7,7 +7,6 @@ terminal. Tests stub the module via tests/conftest.py:mock_mt5.
 """
 
 import logging
-import math
 import os
 import time
 import uuid
@@ -408,7 +407,6 @@ class MT5Adapter(BrokerAdapter):
                     )
                     break  # only one position expected (engine invariant)
 
-        last_exc: BaseException | None = None
         last_retcode: int | None = None
         last_comment: str = ""
         for attempt in range(self._retry_attempts):
@@ -431,7 +429,6 @@ class MT5Adapter(BrokerAdapter):
                                 else "filled"),
                         filled_avg_price=float(existing.price_open),
                     )
-                last_exc = e
                 if attempt < self._retry_attempts - 1:
                     time.sleep(self._retry_backoff * (2 ** attempt))
                     continue

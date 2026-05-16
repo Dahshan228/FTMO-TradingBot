@@ -230,7 +230,7 @@ class AlpacaAdapter(BrokerAdapter):
         time_in_force: str = "day",
         position_ref: str | None = None,
     ) -> Order:
-        from alpaca.trading.requests import MarketOrderRequest, GetOrderByIdRequest
+        from alpaca.trading.requests import MarketOrderRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
         import uuid
 

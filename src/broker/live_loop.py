@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import signal
-import sys
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -4241,7 +4240,7 @@ class LiveTradingLoop:
                 f"{remaining.qty} {self._symbol}",
                 context="kill_switch",
             )
-            return f"order filled but broker position persists; MANUAL INTERVENTION REQUIRED"
+            return "order filled but broker position persists; MANUAL INTERVENTION REQUIRED"
         # Route through engine so realized P&L is booked into trade_log + risk
         # manager. Without this, daily-loss / cumulative drawdown drift from
         # reality after operator action.
@@ -4303,7 +4302,7 @@ class LiveTradingLoop:
                 f"{remaining.qty} {self._symbol}",
                 context="close_position",
             )
-            return f"order filled but broker position persists"
+            return "order filled but broker position persists"
         # Route through engine so realized P&L is booked into trade_log + risk
         # manager. Direct `self._engine.position = None` would drop the loss
         # from daily/cumulative accounting silently.

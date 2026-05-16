@@ -160,7 +160,6 @@ def walk_forward_splits(
             )
 
     ts = pd.to_datetime(features_df["timestamp"])
-    feature_cols = [c for c in features_df.columns if c != "timestamp"]
 
     if fold_defs is None:
         # Use the last year with a full December of data as the upper bound —

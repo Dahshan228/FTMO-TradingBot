@@ -559,7 +559,6 @@ class BTCTrendRunner:
         """Check ATR stop, inner-ring kill switch, and FTMO gates."""
         with self._position_lock:
             position_snapshot = dict(self._position) if self._position else None
-            halted = self._halted
 
         if position_snapshot is None and self._ftmo is None:
             return  # Nothing to do when flat and no compliance check.

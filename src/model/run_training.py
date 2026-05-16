@@ -26,7 +26,6 @@ from src.features.labels import generate_labels, triple_barrier_labels
 from src.model.train import (
     NoWalkForwardTradesError,
     aggregate_sizing_stats,
-    run_walk_forward,
     run_walk_forward_exec_engine,
     save_sizing_stats,
     tune_hyperparameters,

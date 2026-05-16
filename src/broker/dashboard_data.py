@@ -845,7 +845,6 @@ def load_ftmo_progress(
     # Consistency-rule enrichment.
     try:
         history = store.load_daily_pnl_history()
-        from datetime import timezone as _tz_mod
         today_utc = date.today().isoformat()
         history_dict: dict[str, float] = dict(history)
         today_realized_pnl = history_dict.get(today_utc, 0.0)

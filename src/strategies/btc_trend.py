@@ -71,7 +71,6 @@ def backtest_btc_trend(
     """
     bars = bars.reset_index(drop=True)
     close = bars["close"].values
-    high = bars["high"].values
     low = bars["low"].values
     n = len(close)
     atr = _atr_pct(bars["close"], bars["high"], bars["low"]).values

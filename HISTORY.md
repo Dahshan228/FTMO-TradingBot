@@ -143,6 +143,26 @@ Tests 1376 → 1433.
 
 ---
 
+## Phase 14: Pre-funding hardening + news-sentiment R&D (2026-05-15)
+
+**Shipped (production):**
+
+- **Live-vs-backtest divergence alerter** (`src/risk/divergence_monitor.py` + `scripts/divergence_alert.py`) — 5 daily rules check live performance against backtest envelopes (CAGR, MaxDD, Sharpe, swap drag, win rate). Discord alert when a rule trips. Catches degradation early without an operator having to eyeball metrics.
+- **Shadow validation framework** (`src/strategies/shadow*.py` + `src/broker/shadow_main.py` + `scripts/run_forever_shadow.py` + `config/shadow_strategies.yaml`) — fourth supervisor runs candidate strategies paper-side against live MT5 ticks so we can validate variants without spending Challenge capital. Three shadow strategies seeded for the migration window.
+- **Per-symbol swap-rate registry** (`src/risk/swap_rates.py`) — single source of truth for overnight swap rates per symbol, with optional override from live broker telemetry. Used by backtests and the divergence alerter.
+- **Pre-funded migration dry-run** (`scripts/test_funded_migration.py`) — exercises the `.sim` → live symbol swap end-to-end so the actual funding-day cutover is a script invocation, not a checklist of edits.
+
+Tests 1434 → 1469.
+
+**R&D only (NOT promoted):**
+
+- **GDELT news-sentiment pipeline** (`src/features/news_sentiment.py` + `scripts/fetch_gdelt_*.py` + `scripts/generate_synthetic_gdelt.py` + 16 tests). Built end-to-end: GDELT BigQuery fetcher → sentiment feature builder → Phase 3 LightGBM retraining comparison → Phase 4 CPCV integration. Real GDELT data, Optuna-tuned. PBO improved 0.588 → 0.494 (CAUTION → still flagged) but Mean Sharpe **degraded -13.6%**. Did not promote. Code kept as scaffolding for a future approach with a different signal-extraction layer.
+- **Algorithmic BTC swap mitigation, exhaustively closed.** 36 candidate variants (Wednesday-flat, time-decay sizing, weekend-flat re-validation against 12-day live divergence, 1h-bar tactical exit, vol-conditional hold, swap-aware regime gate, etc.) + 2 broker-side checks (D2 broker-rate audit confirming 20% live worse than modeled, D3 FTMO server-setting review). All FAILED. The -$3,940/yr swap drag at $200K is the structural cost of long-only BTC on FTMO CFDs; trend-capture asymmetry trumps swap-payment minimization. 1h cache `data/btc_1h.csv` (62K bars) retained for future research only.
+
+Equity bot's structural ceiling confirmed for a 3rd independent time (CPCV → regularization sweep → XGBoost-Optuna → new-features-Optuna). Material lift requires multi-week alternative-data infrastructure.
+
+---
+
 ## Combined portfolio backtest (year-by-year)
 
 Re-run end-to-end via `python -m scripts.forex_redeploy_backtest` post-FX_DBL_BTC15 redeploy with regime-gated equity refresh (2026-05-07).
@@ -235,3 +255,7 @@ From the original V5.x post-mortem and subsequent research sessions:
 **Crude oil trend (2026-05-05):** best config $201/yr live after CFD roll + swap drag; not worth a slot.
 
 **Mean-reversion (2026-05-05):** best config $373-700/yr live; income too small to justify 4th bot at $100K scale; revisit at $500K+ funded.
+
+**GDELT news sentiment (2026-05-15):** end-to-end pipeline (fetcher + features + retraining + CPCV) on real GDELT data + Optuna tuning. PBO improves (0.588 → 0.494) but Mean Sharpe degrades -13.6% vs production 22-feature LightGBM. Equity model is at a structural ceiling; raw GDELT tone/volume is too noisy at daily cadence to add signal.
+
+**Algorithmic BTC swap mitigation (2026-05-15):** 36 algorithmic variants + 2 broker-side checks confirmed dead. BTC's -$3,940/yr swap drag at $200K is structural to long-only BTC CFDs on FTMO. Right-tail capture trumps swap minimization. Don't re-attempt without a new framework.

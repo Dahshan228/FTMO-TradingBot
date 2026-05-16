@@ -6,7 +6,6 @@ import dataclasses
 import json
 import logging
 from datetime import datetime
-from typing import Any
 
 from src.data.database import Database
 from src.execution.engine import Position

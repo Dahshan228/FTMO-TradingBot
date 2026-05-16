@@ -300,7 +300,7 @@ python -m scripts.preflight
 # Expected: PASSED 56  WARNINGS 0  FAILED 0  -> "GO"
 ```
 
-Runs ~30 environment, config, credential, model-artifact, and MT5-connectivity checks. Optional sanity: `pytest tests/ -q` (1376+ passing) and `grep -oE '^[A-Z_]+' .env | sort` to verify credentials.
+Runs ~30 environment, config, credential, model-artifact, and MT5-connectivity checks. Optional sanity: `pytest tests/ -q` (1494+ passing) and `grep -oE '^[A-Z_]+' .env | sort` to verify credentials.
 
 ### Sunday-night launch (dashboard one-click)
 
@@ -413,19 +413,25 @@ Everything else (kelly_fraction, max_position_pct, news gate, live loop tuning) 
 src/
   config.py                      # YAML + env var loader
   data/                          # backfill + yfinance/MT5 fetchers
-  features/                      # 22 daily features, labels, regime classifier
+  features/                      # 22 daily features, labels, regime classifier,
+                                 # news_sentiment (R&D, not promoted)
   model/                         # LightGBM training, predict, validate, SHAP, backtest
   execution/                     # sizing, stops, engine, scale_on_profit, backtest
-  strategies/                    # btc_trend (primitives), btc_runner, forex_runner
+  strategies/                    # btc_trend (primitives), btc_runner, forex_runner,
+                                 # shadow + shadow_runner (paper-only validation)
   broker/                        # MT5 + Alpaca adapters, streams, dashboard,
                                  # news_gate, calendars, control_bus, job_manager,
-                                 # main.py, btc_main.py, forex_main.py
+                                 # health, intent, main.py, btc_main.py, forex_main.py,
+                                 # shadow_main.py
   risk/                          # risk_manager, ftmo_compliance, combined_exposure,
-                                 # consensus_sizing
-scripts/                         # supervisors, preflight, snapshot, backup,
-                                 # combined_backtest, retrain_scheduler
-config/                          # settings.yaml, economic_calendar.json, signal_baseline.json
-tests/                           # 1376 tests
+                                 # consensus_sizing, divergence_monitor, swap_rates
+scripts/                         # supervisors (incl. run_forever_shadow), preflight,
+                                 # snapshot, backup, combined_backtest, retrain_scheduler,
+                                 # divergence_alert, fetch_gdelt_*, generate_synthetic_gdelt
+config/                          # settings.yaml, settings.production.yaml,
+                                 # settings.dress_rehearsal.yaml, shadow_strategies.yaml,
+                                 # economic_calendar.json, signal_baseline.json
+tests/                           # 1494 tests
 ```
 
 ---
@@ -449,7 +455,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1376 tests
+pytest tests/                       # all 1494 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests

@@ -109,7 +109,6 @@ def compute_sentiment_features(
     # "ffill within N calendar days". The two-step build measures the gap
     # in days, which is what max_gap_days is documented to mean.
     if sent.empty:
-        empty_index = pd.DatetimeIndex([])
         tone = pd.Series(dtype=float, index=target_index)
         volume = pd.Series(dtype=float, index=target_index)
     else:
