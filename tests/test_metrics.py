@@ -207,7 +207,7 @@ class TestSignalDistribution:
     def test_distribution_over_recent_window(self):
         db = _make_db()
         metrics = TradeMetrics(db)
-        base = datetime(2026, 4, 16, 10, 0)
+        base = datetime.now() - timedelta(days=10)
         # 5 signals across 5 days
         for i, s in enumerate([0.1, 0.3, -0.2, 0.5, -0.4]):
             metrics.record_signal(base + timedelta(days=i), score=s)

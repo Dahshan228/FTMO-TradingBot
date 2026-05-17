@@ -116,8 +116,9 @@ class TestSlippageTrend:
     def test_returns_rows_per_event(self):
         db = _make_db()
         m = TradeMetrics(db)
-        m.record_entry(datetime(2026, 4, 16, 10), "SPY", "buy", 500.0, 500.25, 10, 0.3, "signal")
-        m.record_exit(datetime(2026, 4, 16, 14), "SPY", "sell", 510.0, 509.90, 10, "take_profit", 0.02)
+        recent = datetime.now() - timedelta(days=5)
+        m.record_entry(recent, "SPY", "buy", 500.0, 500.25, 10, 0.3, "signal")
+        m.record_exit(recent + timedelta(hours=4), "SPY", "sell", 510.0, 509.90, 10, "take_profit", 0.02)
 
         df = slippage_trend(db, n_days=30)
         assert len(df) == 2
@@ -143,8 +144,9 @@ class TestSignalDistributionDf:
     def test_returns_timestamped_scores(self):
         db = _make_db()
         m = TradeMetrics(db)
-        m.record_signal(datetime(2026, 4, 16, 10), 0.3)
-        m.record_signal(datetime(2026, 4, 16, 11), -0.1)
+        recent = datetime.now() - timedelta(days=5)
+        m.record_signal(recent, 0.3)
+        m.record_signal(recent + timedelta(hours=1), -0.1)
         df = signal_distribution_df(db, n_days=30)
         assert len(df) == 2
         assert "timestamp" in df.columns
