@@ -14,25 +14,60 @@ Backtest 2015-2025: **+12.97% gross CAGR / +7.81% live** (60% live haircut for s
 
 ## Quick start
 
+### Windows (recommended)
+
+```powershell
+git clone <repo>
+cd SPY-TradingBot
+.\setup.ps1
+```
+
+`setup.ps1` creates `.venv`, installs all dependencies (including the Windows-only `MetaTrader5` SDK), scaffolds `.env` from `.env.example`, and runs the preflight check. Idempotent — re-runnable. Flags:
+
+- `-Force` — wipe and rebuild `.venv` from scratch
+- `-SkipPreflight` — skip the final preflight check (e.g. unattended installs)
+
+If PowerShell blocks the script: `Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`, or run as `powershell -ExecutionPolicy Bypass -File .\setup.ps1`.
+
+After the first run: edit `.env` with your FTMO credentials, install + log into the MT5 terminal under that account (Algo Trading enabled), then re-run `.\setup.ps1` to confirm preflight reports GO.
+
+### Manual setup (any platform)
+
 ```bash
 pip install -r requirements.txt
+cp .env.example .env
+```
 
-# Set credentials in .env
+Then edit `.env`:
+
+```bash
 ALPACA_API_KEY=...
 ALPACA_SECRET_KEY=...
 FTMO_MT5_ACCOUNT=...
 FTMO_MT5_PASSWORD=...
 FTMO_MT5_SERVER=OANDA-Demo-1
 DISCORD_WEBHOOK_URL=...     # optional
+```
 
-# Train the equity model (one-time, ~3 min tuned)
+> macOS / Linux: the MetaTrader5 SDK is Windows-only (pip skips it via `sys_platform` marker). Backtests, training, dashboard, and tests run cross-platform; live trading requires Windows.
+
+### One-time model training
+
+Model artifacts are `.gitignore`'d (`models_*/`). On a fresh clone:
+
+```bash
 python -m src.data.backfill --primary GSPC
 python -m src.model.run_training --primary GSPC --tune --save-dir models_gspc_full_kelly
 python -m src.model.compute_baseline --primary GSPC \
     --model models_gspc_full_kelly/production.lgb \
     --out config/signal_baseline.json
+```
 
-# Launch (4 terminals — supervisors auto-restart on crash)
+~3 min tuned. Alternatively, copy `models_gspc_full_kelly/` + `config/signal_baseline.json` from another machine.
+
+### Launch (4 terminals — supervisors auto-restart on crash)
+
+```bash
 python -m scripts.run_forever         # Terminal 1: equity bot
 python -m scripts.run_forever_btc     # Terminal 2: BTC bot
 python -m scripts.run_forever_forex   # Terminal 3: forex bot
