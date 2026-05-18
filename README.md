@@ -17,8 +17,8 @@ Backtest 2015-2025: **+12.97% gross CAGR / +7.81% live** (60% live haircut for s
 ### Windows (recommended)
 
 ```powershell
-git clone <repo>
-cd SPY-TradingBot
+git clone https://github.com/Dahshan228/FTMO-TradingBot.git
+cd FTMO-TradingBot
 .\setup.ps1
 ```
 

@@ -107,7 +107,7 @@ def _send_discord(results, *, status: str) -> None:
             url, data=json.dumps(payload).encode(),
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "SPY-TradingBot/1.0 (FTMO health check)",
+                "User-Agent": "FTMO-TradingBot/1.0 (FTMO health check)",
             },
         )
         urllib.request.urlopen(req, timeout=10).read()
