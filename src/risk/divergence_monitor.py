@@ -66,15 +66,33 @@ def _connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _safe_fetchall(conn: sqlite3.Connection, sql: str, params: tuple) -> list:
+    """Execute a SELECT, returning [] if the underlying table is missing.
+
+    The divergence_monitor's tables (closed_trades, execution_events,
+    daily_snapshots) are populated lazily — closed_trades and
+    daily_snapshots by the daily snapshot job, execution_events by the
+    live bots' TradeMetrics. A fresh DB that hasn't seen those callers
+    yet will raise OperationalError on the first query. The dashboard's
+    divergence panel should render the empty-state caption in that case,
+    not surface "Divergence evaluation failed".
+    """
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
 def _r1_pnl_pace(conn: sqlite3.Connection, cfg: DivergenceConfig
                  ) -> list[DivergenceFinding]:
     end_dt = datetime.fromisoformat(cfg.as_of)
     start_dt = end_dt - timedelta(days=30)
-    rows = conn.execute(
+    rows = _safe_fetchall(
+        conn,
         "SELECT symbol, net_pnl FROM closed_trades "
         "WHERE close_time >= ? AND close_time <= ?",
         (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
-    ).fetchall()
+    )
     by_bot: dict[str, float] = defaultdict(float)
     for r in rows:
         by_bot[_bot_for(r["symbol"])] += r["net_pnl"]
@@ -100,11 +118,13 @@ def _r1_pnl_pace(conn: sqlite3.Connection, cfg: DivergenceConfig
 
 def _r2_slippage(conn: sqlite3.Connection, cfg: DivergenceConfig
                  ) -> list[DivergenceFinding]:
-    rows = conn.execute(
+    rows = _safe_fetchall(
+        conn,
         "SELECT symbol, slippage_bps FROM execution_events "
         "WHERE slippage_bps IS NOT NULL "
-        "ORDER BY timestamp DESC LIMIT 200"
-    ).fetchall()
+        "ORDER BY timestamp DESC LIMIT 200",
+        (),
+    )
     by_bot: dict[str, list[float]] = defaultdict(list)
     for r in rows:
         by_bot[_bot_for(r["symbol"])].append(float(r["slippage_bps"]))
@@ -134,11 +154,13 @@ def _r3_swap_drift(conn: sqlite3.Connection, cfg: DivergenceConfig,
     expected_pct = cfg.backtest_swap_per_day.get("btc", 0.00072)
     if expected_pct <= 0:
         return out
-    rows = conn.execute(
+    rows = _safe_fetchall(
+        conn,
         "SELECT symbol, open_time, close_time, open_price, volume, swap "
         "FROM closed_trades WHERE symbol IN ('BTCUSD', 'BTCUSD.sim') "
-        "ORDER BY close_time DESC LIMIT 10"
-    ).fetchall()
+        "ORDER BY close_time DESC LIMIT 10",
+        (),
+    )
     if not rows:
         return out
     pcts = []
@@ -174,11 +196,12 @@ def _r4_trade_freq(conn: sqlite3.Connection, cfg: DivergenceConfig
                    ) -> list[DivergenceFinding]:
     end_dt = datetime.fromisoformat(cfg.as_of)
     start_dt = end_dt - timedelta(days=30)
-    rows = conn.execute(
+    rows = _safe_fetchall(
+        conn,
         "SELECT symbol, COUNT(*) AS n FROM closed_trades "
         "WHERE close_time >= ? AND close_time <= ? GROUP BY symbol",
         (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
-    ).fetchall()
+    )
     by_bot: dict[str, int] = defaultdict(int)
     for r in rows:
         by_bot[_bot_for(r["symbol"])] += int(r["n"])
@@ -207,11 +230,14 @@ def _r5_floor_proximity(conn: sqlite3.Connection, cfg: DivergenceConfig
                         ) -> list[DivergenceFinding]:
     end_dt = datetime.fromisoformat(cfg.as_of)
     start_dt = end_dt - timedelta(days=30)
-    rows = conn.execute(
-        "SELECT MIN(equity) AS min_eq FROM daily_snapshots "
-        "WHERE snapshot_date >= ? AND snapshot_date <= ?",
-        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
-    ).fetchone()
+    try:
+        rows = conn.execute(
+            "SELECT MIN(equity) AS min_eq FROM daily_snapshots "
+            "WHERE snapshot_date >= ? AND snapshot_date <= ?",
+            (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return []
     if not rows or rows["min_eq"] is None:
         return []
     initial = cfg.initial_equity

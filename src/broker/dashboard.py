@@ -17,6 +17,7 @@ import streamlit as st
 from src.broker.control_bus import ControlBus
 from src.broker.dashboard_data import (
     account_info,
+    build_open_positions_rows,
     closed_trades_recent,
     load_bot_intent,
     load_btc_state,
@@ -709,40 +710,7 @@ def _render_diagnostics(
 
 def _render_open_positions(db: Database, config: dict) -> None:
     st.markdown("##### Open Position(s)")
-    rows: list[dict] = []
-    eq = open_position_summary(db, provider="alpaca") or open_position_summary(db, provider="mt5")
-    if eq:
-        rows.append({
-            "Bot": "Equity",
-            "Symbol": eq.get("symbol", ""),
-            "Side": eq.get("side", ""),
-            "Size": eq.get("size", 0),
-            "Entry": eq.get("entry_price"),
-            "Stop": eq.get("stop_loss_price"),
-            "Take Profit": eq.get("take_profit_price"),
-        })
-    btc = load_btc_state(db).get("position")
-    if btc:
-        rows.append({
-            "Bot": "BTC",
-            "Symbol": "BTCUSD",
-            "Side": "long",
-            "Size": btc.get("size", 0),
-            "Entry": btc.get("entry_price"),
-            "Stop": btc.get("stop_price"),
-            "Take Profit": None,
-        })
-    fx_state = load_forex_state(db)
-    for sym, p in (fx_state.get("positions") or {}).items():
-        rows.append({
-            "Bot": "Forex",
-            "Symbol": sym.replace(".sim", ""),
-            "Side": "long",
-            "Size": p.get("size", 0),
-            "Entry": p.get("entry_price"),
-            "Stop": p.get("stop_price"),
-            "Take Profit": None,
-        })
+    rows = build_open_positions_rows(db)
     if not rows:
         st.caption("No open positions.")
         return
@@ -847,7 +815,7 @@ def _render_divergence(db: Database, config: dict, starting_equity: float) -> No
     )
 
     try:
-        findings = evaluate(db.path, cfg, mt5_mod=None)
+        findings = evaluate(db.db_path, cfg, mt5_mod=None)
     except Exception as exc:
         st.warning(f"Divergence evaluation failed: {exc}")
         return

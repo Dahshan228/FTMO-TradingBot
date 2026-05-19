@@ -522,17 +522,25 @@ def recent_orders(db: Database, limit: int = 25) -> pd.DataFrame:
 
 
 def recent_commands(db: Database, limit: int = 25) -> pd.DataFrame:
-    """Recent control commands (status, result, who submitted)."""
+    """Recent control commands (status, result, who submitted, target bot).
+
+    The ``target`` column is included so a broadcast that fans out to all 3
+    bots (Kill Switch, Pause, Close Position) produces visibly distinct
+    rows — without it the operator sees 3 indistinguishable entries and
+    can't tell which bot's command failed.
+    """
     try:
         df = pd.read_sql_query(
-            "SELECT id, command, status, created_at, executed_at, created_by, result "
+            "SELECT id, command, target, status, created_at, executed_at, "
+            "created_by, result "
             "FROM control_commands ORDER BY id DESC LIMIT ?",
             db.conn,
             params=(limit,),
         )
     except Exception:
-        return pd.DataFrame(columns=["id", "command", "status", "created_at",
-                                     "executed_at", "created_by", "result"])
+        return pd.DataFrame(columns=["id", "command", "target", "status",
+                                     "created_at", "executed_at",
+                                     "created_by", "result"])
     if not df.empty:
         df["created_at"] = pd.to_datetime(df["created_at"])
         df["executed_at"] = pd.to_datetime(df["executed_at"])
@@ -1251,6 +1259,73 @@ def load_open_position_marker(db: Database, state_key: str) -> dict | None:
         }
     except Exception:
         return None
+
+
+def build_open_positions_rows(db: Database) -> list[dict]:
+    """Construct the row dicts the dashboard renders in the Open Positions
+    diagnostic table.
+
+    Pure data function — testable without Streamlit. The dashboard's
+    ``_render_open_positions`` just wraps these rows in ``pd.DataFrame``
+    and hands them to ``st.dataframe``.
+
+    Field-name contract (mirrors what each bot actually persists):
+
+    * Equity bot: reads ``open_position_summary`` whose dict carries the
+      keys ``stop_loss`` and ``take_profit`` (mapped from SQL columns
+      ``sl_price`` / ``tp_price``). The renderer used to read
+      ``stop_loss_price`` / ``take_profit_price`` and silently displayed
+      blanks — that's the regression this helper closes.
+    * BTC bot: ``BTCTrendRunner._persist_position`` writes
+      ``{entry_price, lots, sl_price, ...}``. The renderer used to read
+      ``size`` / ``stop_price`` and displayed 0 / blank.
+    * Forex bot: ``ForexTrendRunner._persist_position`` writes the same
+      shape per pair. Same key-name bug applied.
+
+    Empty list on no open positions; caller renders the "No open
+    positions." caption.
+    """
+    rows: list[dict] = []
+    # Equity — try alpaca first then mt5 to support both providers. The
+    # one with an actual row wins; both providers returning None means
+    # equity bot is flat. Equity bot is single-symbol per provider so we
+    # surface the symbol from config in the caller layer if needed.
+    eq = open_position_summary(db, provider="alpaca") or open_position_summary(db, provider="mt5")
+    if eq:
+        rows.append({
+            "Bot": "Equity",
+            "Symbol": eq.get("symbol", ""),
+            "Side": eq.get("side", ""),
+            "Size": eq.get("size", 0),
+            "Entry": eq.get("entry_price"),
+            "Stop": eq.get("stop_loss"),
+            "Take Profit": eq.get("take_profit"),
+        })
+
+    btc_pos = load_btc_state(db).get("position")
+    if btc_pos:
+        rows.append({
+            "Bot": "BTC",
+            "Symbol": "BTCUSD",
+            "Side": "long",
+            "Size": btc_pos.get("lots", 0),
+            "Entry": btc_pos.get("entry_price"),
+            "Stop": btc_pos.get("sl_price"),
+            "Take Profit": None,
+        })
+
+    fx_state = load_forex_state(db)
+    for sym, p in (fx_state.get("positions") or {}).items():
+        rows.append({
+            "Bot": "Forex",
+            "Symbol": sym.replace(".sim", ""),
+            "Side": "long",
+            "Size": p.get("lots", 0),
+            "Entry": p.get("entry_price"),
+            "Stop": p.get("sl_price"),
+            "Take Profit": None,
+        })
+    return rows
 
 
 def load_shadow_summary(db: Database) -> list[dict]:
