@@ -105,8 +105,15 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # spy_tlt_corr_20d as a near-zero-importance feature for this reason. With
     # returns the rolling correlation captures the actual co-movement signal we
     # care about — risk-on (corr ↓) vs risk-off (corr ↑) regimes.
+    # Compute TLT returns FIRST on its own calendar, THEN reindex the
+    # returns series to SPY's index with a tight 1-day max_gap. The
+    # earlier order (reindex+ffill the raw close, then pct_change)
+    # produced 0% returns on TLT-only holidays (a ffilled close has zero
+    # day-over-day change), biasing the rolling correlation toward zero.
+    # Mirrors the dxy_momentum_5d pattern a few lines down.
     spy_returns = spy["close"].pct_change(fill_method=None)
-    tlt_returns = _reindex_ffill(tlt["close"], spy.index).pct_change(fill_method=None)
+    tlt_returns_raw = tlt["close"].pct_change(fill_method=None)
+    tlt_returns = _reindex_ffill(tlt_returns_raw, spy.index, max_gap=1)
     features["spy_tlt_corr_20d"] = _rolling_corr(spy_returns, tlt_returns, window=20)
     features["hyg_lqd_spread"] = (
         _reindex_ffill(hyg["close"], spy.index) - _reindex_ffill(lqd["close"], spy.index)
@@ -223,14 +230,20 @@ def compute_features(bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # signal: raw level + a vol-relative or rolling-z transform per source.
     if vvix is not None:
         vvix_close = _reindex_ffill(vvix["close"], spy.index)
-        vix_close_aligned = vix_aligned  # reuse from regime block above
         # 19. VVIX level — absolute uncertainty-of-uncertainty.
         features["vvix_level"] = vvix_close
         # 20. VVIX/VIX ratio — high without elevated VIX often precedes
         # vol regime shifts (uncertainty about future vol without current
         # stress). Normalizing by VIX strips out level effects already in
         # vix_level so the feature carries genuinely new info.
-        features["vvix_to_vix_ratio"] = vvix_close / vix_close_aligned.replace(0, np.nan)
+        # Compute ratio THEN ffill so an outage on one leg doesn't divide
+        # a stale value into a fresh one (same pattern as
+        # vix_term_structure). Earlier code ffilled both legs first then
+        # divided, producing structurally wrong ratios during one-sided
+        # outages.
+        features["vvix_to_vix_ratio"] = _ratio_then_ffill(
+            vvix["close"], vix["close"], spy.index
+        )
     else:
         features["vvix_level"] = np.nan
         features["vvix_to_vix_ratio"] = np.nan

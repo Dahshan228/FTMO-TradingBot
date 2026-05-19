@@ -131,8 +131,12 @@ def _r2_slippage(conn: sqlite3.Connection, cfg: DivergenceConfig
 
     out: list[DivergenceFinding] = []
     cap = 5.0 * cfg.thresholds["slippage_max_multiplier"]
+    # Rows arrive newest-first (DESC by timestamp); take the FIRST 20 to
+    # average the freshest observations. Earlier code used [-20:] which
+    # silently averaged the OLDEST 20 of the 200 newest — live slippage
+    # spikes would stay hidden behind stale data from weeks ago.
     for bot in BOTS:
-        vals = by_bot.get(bot, [])[-20:]
+        vals = by_bot.get(bot, [])[:20]
         if not vals:
             continue
         avg = sum(vals) / len(vals)

@@ -1498,8 +1498,14 @@ class BTCTrendRunner:
                 "Bot halted. Operator must clear halt to resume.",
                 context="btc_ftmo_overall",
             )
-            if self._position is not None:
-                price = self._get_current_price() or self._position["entry_price"]
+            # Snapshot position under the lock so a concurrent
+            # close_position / kill_switch can't nil self._position
+            # between the `is not None` check and the entry_price read.
+            # Matches the H5 lock-discipline pattern used elsewhere.
+            with self._position_lock:
+                pos_snapshot = dict(self._position) if self._position else None
+            if pos_snapshot is not None:
+                price = self._get_current_price() or pos_snapshot["entry_price"]
                 self._close_position(price, reason="ftmo_overall_limit")
             self._set_halted()
             return False
@@ -1513,8 +1519,10 @@ class BTCTrendRunner:
                 "Bot halted. Operator must clear halt to resume.",
                 context="btc_ftmo_daily",
             )
-            if self._position is not None:
-                price = self._get_current_price() or self._position["entry_price"]
+            with self._position_lock:
+                pos_snapshot = dict(self._position) if self._position else None
+            if pos_snapshot is not None:
+                price = self._get_current_price() or pos_snapshot["entry_price"]
                 self._close_position(price, reason="ftmo_daily_limit")
             self._set_halted()
             return False

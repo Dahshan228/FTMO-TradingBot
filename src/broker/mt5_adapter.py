@@ -921,16 +921,27 @@ class MT5Adapter(BrokerAdapter):
             m.TRADE_RETCODE_INVALID_VOLUME,
             m.TRADE_RETCODE_NO_MONEY,
             m.TRADE_RETCODE_MARKET_CLOSED,
+            # Defaults verified against the MetaTrader5 Python SDK
+            # constants (see tests/test_codebase_audit_2026_05_19.py).
+            # The earlier defaults silently collided with other codes if
+            # the SDK ever stopped exposing one of these constants.
+            # SERVER/CLIENT_DISABLES_AT replaced the legacy non-existent
+            # name "TRADE_RETCODE_TRADE_NOT_ALLOWED" — the original
+            # default of 10026 happened to match SERVER_DISABLES_AT, but
+            # the name didn't exist in the SDK so a getattr indirection
+            # was dead.
             getattr(m, "TRADE_RETCODE_INVALID_PRICE", 10015),
             getattr(m, "TRADE_RETCODE_INVALID_STOPS", 10016),
             getattr(m, "TRADE_RETCODE_TRADE_DISABLED", 10017),
-            getattr(m, "TRADE_RETCODE_PRICE_OFF", 10018),
             getattr(m, "TRADE_RETCODE_PRICE_CHANGED", 10020),
+            getattr(m, "TRADE_RETCODE_PRICE_OFF", 10021),
             getattr(m, "TRADE_RETCODE_TOO_MANY_REQUESTS", 10024),
-            getattr(m, "TRADE_RETCODE_FROZEN", 10025),
-            getattr(m, "TRADE_RETCODE_TRADE_NOT_ALLOWED", 10026),
-            getattr(m, "TRADE_RETCODE_LIMIT_ORDERS", 10027),
-            getattr(m, "TRADE_RETCODE_LIMIT_VOLUME", 10028),
+            getattr(m, "TRADE_RETCODE_SERVER_DISABLES_AT", 10026),
+            getattr(m, "TRADE_RETCODE_CLIENT_DISABLES_AT", 10027),
+            getattr(m, "TRADE_RETCODE_LOCKED", 10028),
+            getattr(m, "TRADE_RETCODE_FROZEN", 10029),
+            getattr(m, "TRADE_RETCODE_LIMIT_ORDERS", 10033),
+            getattr(m, "TRADE_RETCODE_LIMIT_VOLUME", 10034),
             getattr(m, "TRADE_RETCODE_REJECT", 10006),
         }
 
