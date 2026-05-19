@@ -165,11 +165,14 @@ def _render_status_hero(
     c1, c2, c3, c4 = st.columns(4)
 
     with c1:
+        # No delta_color override: Streamlit's "normal" default colors
+        # positive deltas green and negative deltas red — the right semantics
+        # for an account-equity change. The earlier ``"inverse" when negative``
+        # flipped a losing day to GREEN.
         st.metric(
             label="Account Equity",
             value=_fmt_money(equity),
             delta=_fmt_pct(pct_from_start),
-            delta_color="normal" if pct_from_start >= 0 else "inverse",
             help=f"vs initial ${initial_balance:,.0f} (source: {info.get('source')})",
         )
 
@@ -200,28 +203,46 @@ def _render_status_hero(
             )
 
     with c3:
-        # Distance to FTMO 5% daily loss floor
+        # Single-number headline: headroom to the FTMO 5% daily floor. The
+        # earlier display showed both "X% used" and "Y% headroom" — the two
+        # added to the 5% limit, so it was the same information twice.
+        # Now: value = headroom (actionable), delta = signed drawdown from
+        # baseline (negative→red automatically under default coloring).
         if daily_loss_dist_pct is not None:
-            consumed = max(0.0, 5.0 - daily_loss_dist_pct * 100)
+            headroom_pct = daily_loss_dist_pct * 100
+            drawdown_pct = max(0.0, 5.0 - headroom_pct)
+            delta_str = (
+                f"-{drawdown_pct:.2f}% drawdown" if drawdown_pct > 0.005
+                else None
+            )
             st.metric(
                 label="Daily Floor",
-                value=f"{consumed:.2f}% used",
-                delta=f"{daily_loss_dist_pct * 100:.2f}% headroom",
-                delta_color="normal" if daily_loss_dist_pct > 0.02 else "inverse",
-                help="FTMO 5% daily loss limit",
+                value=f"{headroom_pct:.2f}% headroom",
+                delta=delta_str,
+                help=(
+                    "Distance to FTMO 5% daily loss limit. "
+                    "Delta shows drawdown from today's baseline."
+                ),
             )
         else:
             st.metric(label="Daily Floor", value="—", help="FTMO 5% daily loss limit")
 
     with c4:
         if overall_loss_dist_pct is not None:
-            consumed = max(0.0, 10.0 - overall_loss_dist_pct * 100)
+            headroom_pct = overall_loss_dist_pct * 100
+            drawdown_pct = max(0.0, 10.0 - headroom_pct)
+            delta_str = (
+                f"-{drawdown_pct:.2f}% drawdown" if drawdown_pct > 0.005
+                else None
+            )
             st.metric(
                 label="Overall Floor",
-                value=f"{consumed:.2f}% used",
-                delta=f"{overall_loss_dist_pct * 100:.2f}% headroom",
-                delta_color="normal" if overall_loss_dist_pct > 0.02 else "inverse",
-                help="FTMO 10% overall loss limit",
+                value=f"{headroom_pct:.2f}% headroom",
+                delta=delta_str,
+                help=(
+                    "Distance to FTMO 10% overall loss limit. "
+                    "Delta shows drawdown from initial balance."
+                ),
             )
         else:
             st.metric(label="Overall Floor", value="—", help="FTMO 10% overall loss limit")

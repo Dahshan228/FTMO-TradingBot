@@ -74,6 +74,20 @@ class FTMOCompliance:
         return today_pnl <= 0.5 * total_profit
 
     def progress(self, equity: float) -> dict:
+        """Risk-distance + target-progress metrics for the dashboard panel.
+
+        The loss-distance percentages use BASELINE as the denominator
+        (``daily_loss_baseline`` for daily, ``initial_balance`` for overall)
+        because that is the frame of reference for FTMO's 5%/10% rules:
+        the limits are defined as 5% / 10% **of baseline**, not of current
+        equity. With baseline-denominated distances, the identity
+        ``drawdown_pct + headroom_pct == FTMO_limit_pct`` holds exactly.
+
+        The earlier denominator was ``equity``, which gave numbers that
+        were close but never quite summed to the FTMO limit and silently
+        OVERSTATED headroom as the account approached the floor (the
+        denominator shrank with equity).
+        """
         daily_floor = self.daily_loss_baseline * (1.0 - self.daily_loss_pct)
         overall_floor = self.initial_balance * (1.0 - self.overall_loss_pct)
         target_dollars = self.initial_balance * self.profit_target_pct
@@ -82,8 +96,14 @@ class FTMOCompliance:
             "daily_loss_baseline": self.daily_loss_baseline,
             "daily_loss_floor": daily_floor,
             "overall_loss_floor": overall_floor,
-            "distance_to_daily_loss_pct": (equity - daily_floor) / equity if equity else 0.0,
-            "distance_to_overall_loss_pct": (equity - overall_floor) / equity if equity else 0.0,
+            "distance_to_daily_loss_pct": (
+                (equity - daily_floor) / self.daily_loss_baseline
+                if self.daily_loss_baseline else 0.0
+            ),
+            "distance_to_overall_loss_pct": (
+                (equity - overall_floor) / self.initial_balance
+                if self.initial_balance else 0.0
+            ),
             "profit_to_target_pct": (
                 (equity - self.initial_balance) / target_dollars if target_dollars else 0.0
             ),

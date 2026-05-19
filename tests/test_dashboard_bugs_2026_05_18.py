@@ -202,6 +202,182 @@ def test_open_positions_empty_when_no_positions(db):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Bug 4: Account Equity delta color is wrong when account is down
+# ---------------------------------------------------------------------------
+
+
+def _smoke_app(tmp_path, monkeypatch, *, account_equity: float | None = None):
+    """Build an AppTest for the dashboard with an optional seeded equity."""
+    import yaml
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+
+    db_path = tmp_path / "smoke.db"
+    db = Database(str(db_path))
+    db.create_tables()
+    if account_equity is not None:
+        from datetime import datetime, timezone
+        db.set_state("account_equity", str(float(account_equity)))
+        db.set_state("account_equity_iso",
+                     datetime.now(timezone.utc).isoformat())
+    db.close()
+
+    config = {
+        "broker": {
+            "provider": "mt5",
+            "mt5": {
+                "mode": "demo",
+                "challenge_initial_balance": 200_000,
+                "profit_target_pct": 0.10,
+            },
+        },
+        "data": {"db_path": str(db_path)},
+        "risk": {"combined_exposure_cap_pct": 0.75},
+        "divergence_alert": {"enabled": False},
+    }
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+
+    monkeypatch.setattr("sys.argv", ["dashboard.py", "--config", str(config_path),
+                                     "--starting-equity", "200000"])
+    monkeypatch.setenv("SPY_BOT_DASHBOARD_NO_REFRESH", "1")
+    import src.broker.job_manager as _jm_module
+    monkeypatch.setattr(_jm_module, "_find_bot_processes", lambda module: [])
+
+    return AppTest.from_file(str(Path("src/broker/dashboard.py").resolve()),
+                             default_timeout=30)
+
+
+def test_account_equity_delta_is_red_when_account_is_down(tmp_path, monkeypatch):
+    """When equity < initial, the Account Equity metric's delta must render
+    in RED. Earlier code did ``delta_color='inverse'`` on a negative pct,
+    which flipped negative-→-green and made a losing day look like a win.
+    """
+    at = _smoke_app(tmp_path, monkeypatch, account_equity=198_178.83)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    eq_metric = next(m for m in at.metric if m.label == "Account Equity")
+    # Streamlit MetricColor enum: 0=RED, 1=GREEN, 2=GRAY.
+    assert eq_metric.color == 0, (
+        f"Account Equity delta should be RED (color=0) when account is down; "
+        f"got color={eq_metric.color} (1=GREEN, 2=GRAY)"
+    )
+    # Sanity: the displayed delta must be negative so the test isn't checking
+    # color on a different number than the user sees.
+    assert "-" in eq_metric.delta, (
+        f"Expected negative delta on losing equity; got {eq_metric.delta!r}"
+    )
+
+
+def test_account_equity_delta_is_green_when_account_is_up(tmp_path, monkeypatch):
+    """Positive equity change must show GREEN (no regression on the up side)."""
+    at = _smoke_app(tmp_path, monkeypatch, account_equity=205_000.0)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    eq_metric = next(m for m in at.metric if m.label == "Account Equity")
+    assert eq_metric.color == 1, (
+        f"Account Equity delta should be GREEN (color=1) when account is up; "
+        f"got color={eq_metric.color}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bug 5: Daily/Overall floor labels are confusing ("X used" / "Y headroom"
+# show the SAME info twice — they add to the FTMO limit)
+# ---------------------------------------------------------------------------
+
+
+def test_daily_floor_value_shows_headroom_not_used(tmp_path, monkeypatch):
+    """Daily Floor metric must headline the HEADROOM (actionable distance to
+    floor), not the "used" capacity. The earlier "0.87% used" + "4.13%
+    headroom" double-display was redundant — both numbers add to the FTMO
+    5% limit and the user couldn't tell which is the priority.
+    """
+    at = _smoke_app(tmp_path, monkeypatch, account_equity=198_178.83)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    daily = next(m for m in at.metric if m.label == "Daily Floor")
+    # Value should now describe headroom, not used capacity.
+    assert "headroom" in daily.value.lower(), (
+        f"Daily Floor value should describe headroom to floor, got {daily.value!r}"
+    )
+    assert "used" not in daily.value.lower(), (
+        f"'used' framing dropped; got {daily.value!r}"
+    )
+
+
+def test_overall_floor_value_shows_headroom_not_used(tmp_path, monkeypatch):
+    """Overall Floor mirrors Daily Floor — show headroom, drop 'used'."""
+    at = _smoke_app(tmp_path, monkeypatch, account_equity=198_178.83)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    overall = next(m for m in at.metric if m.label == "Overall Floor")
+    assert "headroom" in overall.value.lower(), (
+        f"Overall Floor value should describe headroom, got {overall.value!r}"
+    )
+    assert "used" not in overall.value.lower(), (
+        f"'used' framing dropped; got {overall.value!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bug 6: FTMO headroom math uses equity-denominator (Method A) but the
+# FTMO 5%/10% limits are defined RELATIVE TO BASELINE / INITIAL. The two
+# don't agree when equity drifts from baseline — drawdown + headroom
+# fails to sum to the FTMO limit.
+# ---------------------------------------------------------------------------
+
+
+def test_ftmo_daily_loss_headroom_uses_baseline_denominator():
+    """`distance_to_daily_loss_pct` must use `daily_loss_baseline` as the
+    denominator so that:
+        drawdown_from_baseline + headroom = 5%   (FTMO limit, exactly)
+
+    Before the fix, both numbers used `equity` as denominator and summed to
+    slightly more than 5% — operator saw "4.13% headroom" but had actually
+    drawn down 0.91%, not the 0.87% the dashboard implied.
+    """
+    from src.risk.ftmo_compliance import FTMOCompliance
+
+    fc = FTMOCompliance(initial_balance=200_000.0, profit_target_pct=0.10)
+    # Fresh phase: baseline == initial. Account down 0.911% from baseline.
+    progress = fc.progress(equity=198_178.83)
+    headroom_pct = progress["distance_to_daily_loss_pct"] * 100.0
+    # Headroom from $190k floor relative to $200k baseline:
+    # ($198,178.83 - $190,000) / $200,000 = 4.089%
+    assert headroom_pct == pytest.approx(4.089, abs=0.01), (
+        f"Expected ~4.089% headroom (FTMO-baseline denominator), got "
+        f"{headroom_pct:.3f}%"
+    )
+    # And drawdown + headroom must add to 5.0% (the FTMO daily limit).
+    drawdown_pct = (200_000.0 - 198_178.83) / 200_000.0 * 100.0
+    assert drawdown_pct + headroom_pct == pytest.approx(5.0, abs=0.001), (
+        f"drawdown ({drawdown_pct:.4f}) + headroom ({headroom_pct:.4f}) "
+        f"should sum to FTMO 5% limit"
+    )
+
+
+def test_ftmo_overall_loss_headroom_uses_initial_denominator():
+    """`distance_to_overall_loss_pct` uses `initial_balance` as denominator
+    so drawdown + headroom = 10% (the FTMO overall limit)."""
+    from src.risk.ftmo_compliance import FTMOCompliance
+
+    fc = FTMOCompliance(initial_balance=200_000.0, profit_target_pct=0.10)
+    progress = fc.progress(equity=198_178.83)
+    headroom_pct = progress["distance_to_overall_loss_pct"] * 100.0
+    # ($198,178.83 - $180,000) / $200,000 = 9.089%
+    assert headroom_pct == pytest.approx(9.089, abs=0.01), (
+        f"Expected ~9.089% overall headroom, got {headroom_pct:.3f}%"
+    )
+    drawdown_pct = (200_000.0 - 198_178.83) / 200_000.0 * 100.0
+    assert drawdown_pct + headroom_pct == pytest.approx(10.0, abs=0.001)
+
+
 def test_recent_commands_includes_target_column(db):
     """`recent_commands` must select the `target` column so the operator
     can tell which bot a broadcast command landed on. Without this, a

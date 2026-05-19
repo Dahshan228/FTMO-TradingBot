@@ -66,11 +66,15 @@ def test_progress_reports_distance_to_targets():
     fc.update_daily_baseline(close_equity=103_000.0)
 
     progress = fc.progress(equity=102_500.0)
+    # Denominators are FTMO baselines, not current equity:
+    #   daily   -> daily_loss_baseline (max(prev_close, initial) == 103_000)
+    #   overall -> initial_balance (100_000)
+    # This makes the identity drawdown + headroom == FTMO limit hold exactly.
     assert progress["distance_to_daily_loss_pct"] == pytest.approx(
-        (102_500.0 - 103_000.0 * 0.95) / 102_500.0, rel=1e-6
+        (102_500.0 - 103_000.0 * 0.95) / 103_000.0, rel=1e-6
     )
     assert progress["distance_to_overall_loss_pct"] == pytest.approx(
-        (102_500.0 - 100_000.0 * 0.90) / 102_500.0, rel=1e-6
+        (102_500.0 - 100_000.0 * 0.90) / 100_000.0, rel=1e-6
     )
     assert progress["profit_to_target_pct"] == pytest.approx(
         (102_500.0 - 100_000.0) / (100_000.0 * 0.10), rel=1e-6
