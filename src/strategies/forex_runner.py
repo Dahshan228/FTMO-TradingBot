@@ -42,6 +42,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _HALTED_KEY = "mt5_forex:halted"
+# Manual-pause flag — distinct from halt. Pause blocks new entries but lets
+# existing-position monitoring (ATR stop, FTMO compliance) continue.
+_PAUSED_KEY = "mt5_forex:paused"
 _POSITION_KEY_PREFIX = "mt5_forex:position:"
 _MIN_BARS_FOR_SIGNAL = 200
 
@@ -185,6 +188,10 @@ class ForexTrendRunner:
         self._positions: dict[str, dict | None] = {sym: None for sym in self._symbols}
         self._position_lock = threading.Lock()
         self._halted: bool = False
+        # Manual-pause flag — set via dashboard "Pause" command. Blocks new
+        # entries on all pairs but keeps stop-monitoring active. Persisted
+        # to ``mt5_forex:paused``; restored by ``_restore_state``.
+        self._paused: bool = False
         # Counts consecutive equity-fetch failures inside _enforce_ftmo.
         # See btc_runner._ftmo_consecutive_fetch_failures for the rationale.
         self._ftmo_consecutive_fetch_failures: int = 0
@@ -643,7 +650,14 @@ class ForexTrendRunner:
     ) -> None:
         now = self._now_utc()
 
-        # News gate FIRST — blocks new entries near high-impact events.
+        # Manual-pause gate — operator paused the bot via the dashboard.
+        # Existing per-pair stops keep firing; new entries are blocked
+        # until a Resume command clears ``mt5_forex:paused``.
+        if self._paused:
+            logger.info("ForexTrendRunner: paused — %s entry skipped", symbol)
+            return
+
+        # News gate — blocks new entries near high-impact events.
         # JPY pairs are sensitive to BoJ; GBP pairs to BoE; both to FOMC.
         # Existing positions are unaffected — exits remain armed.
         if self._news_gate is not None:
@@ -1713,6 +1727,15 @@ class ForexTrendRunner:
                 "Operator must clear '%s' to resume.", _HALTED_KEY,
             )
 
+        # Rehydrate manual-pause flag — survives restart so an operator-
+        # paused bot stays paused if the supervisor restarts.
+        if self._state.get_state(_PAUSED_KEY) == "1":
+            self._paused = True
+            logger.warning(
+                "ForexTrendRunner: manual-pause flag detected — new entries "
+                "blocked. Dashboard Resume button clears '%s'.", _PAUSED_KEY,
+            )
+
         for sym in self._symbols:
             raw = self._state.get_state(f"{_POSITION_KEY_PREFIX}{sym}")
             if not raw:
@@ -1763,6 +1786,8 @@ class ForexTrendRunner:
         handlers = {
             "kill_switch": self._cmd_kill_switch,
             "close_position": self._cmd_close_position,
+            "pause": self._cmd_pause,
+            "resume": self._cmd_resume,
             "shutdown": self._cmd_shutdown,
         }
         handler = handlers.get(cmd.command)
@@ -1794,6 +1819,32 @@ class ForexTrendRunner:
             return "no open positions"
         self._close_all_open("control_close")
         return f"{open_count} position(s) closed"
+
+    def _cmd_pause(self, cmd) -> str:
+        """Block new forex entries until a Resume command. Per-pair stop
+        monitoring (ATR stop, B6 add-on, FTMO compliance) continues."""
+        try:
+            self._state.set_state(_PAUSED_KEY, "1")
+        except Exception as exc:
+            logger.error("ForexTrendRunner: could not persist paused flag: %s", exc)
+        self._paused = True
+        return "paused"
+
+    def _cmd_resume(self, cmd) -> str:
+        """Clear the manual-pause flag. Refuses if the bot is in a hard
+        halt (FTMO trip / kill switch) — operator must clear that
+        separately."""
+        if self._halted:
+            raise RuntimeError(
+                "bot is halted (FTMO or kill switch); clear mt5_forex:halted "
+                "before resume"
+            )
+        try:
+            self._state.set_state(_PAUSED_KEY, "")
+        except Exception as exc:
+            logger.error("ForexTrendRunner: could not clear paused flag: %s", exc)
+        self._paused = False
+        return "resumed"
 
     def _cmd_shutdown(self, cmd) -> str:
         logger.info("ForexTrendRunner: shutdown command received — stopping scheduler")

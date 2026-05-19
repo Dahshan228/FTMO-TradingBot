@@ -378,6 +378,103 @@ def test_ftmo_overall_loss_headroom_uses_initial_denominator():
     assert drawdown_pct + headroom_pct == pytest.approx(10.0, abs=0.001)
 
 
+# ---------------------------------------------------------------------------
+# Bug 7: Maintenance Jobs panel always shows empty caption
+# system_status() never returns a "jobs" key, so _render_maintenance_jobs's
+# `sys.get("jobs") or {}` is always {}. The panel must read from
+# JobManager.list_recent() instead.
+# ---------------------------------------------------------------------------
+
+
+def test_maintenance_jobs_panel_uses_job_manager(tmp_path, monkeypatch):
+    """`_render_maintenance_jobs` must surface rows from JobManager.list_recent,
+    not the non-existent ``system_status(db).get('jobs')`` key.
+    """
+    import yaml
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+
+    db_path = tmp_path / "smoke.db"
+    db = Database(str(db_path))
+    db.create_tables()
+    # JobManager creates the `jobs` table lazily on __post_init__.
+    from src.broker.job_manager import JobManager
+    JobManager(db=db)
+    # Seed a completed job row directly so JobManager.list_recent has data
+    # without spawning an actual subprocess.
+    db.conn.execute(
+        "INSERT INTO jobs (name, pid, status, started_at, ended_at, exit_code, "
+        "log_path, sentinel_path, args_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("retrain_model", 1234, "completed",
+         "2026-05-18T12:00:00+00:00", "2026-05-18T12:05:00+00:00",
+         0, "logs/jobs/retrain_1.log", "logs/sentinels/retrain_1.exit", "{}"),
+    )
+    db.conn.commit()
+    db.close()
+
+    config = {
+        "broker": {"provider": "mt5", "mt5": {"mode": "demo",
+                   "challenge_initial_balance": 200_000}},
+        "data": {"db_path": str(db_path)},
+        "risk": {"combined_exposure_cap_pct": 0.75},
+        "divergence_alert": {"enabled": False},
+    }
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+
+    monkeypatch.setattr("sys.argv", ["dashboard.py", "--config", str(config_path)])
+    monkeypatch.setenv("SPY_BOT_DASHBOARD_NO_REFRESH", "1")
+    import src.broker.job_manager as _jm_module
+    monkeypatch.setattr(_jm_module, "_find_bot_processes", lambda module: [])
+
+    at = AppTest.from_file(str(Path("src/broker/dashboard.py").resolve()),
+                           default_timeout=30)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    # AppTest's dataframe inspection: at.dataframe[*].value is a DataFrame
+    rendered_tables = [df.value for df in getattr(at, "dataframe", [])
+                       if hasattr(df, "value")]
+    # Find a table that has the retrain_model job in it
+    found = any(
+        "retrain_model" in str(t.to_string()) if hasattr(t, "to_string") else False
+        for t in rendered_tables
+    )
+    assert found, (
+        "Maintenance Jobs panel did not surface the seeded retrain_model row; "
+        "panel is probably still wired to the non-existent system_status['jobs'] key."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bug 8: BTC and Forex bots reject pause/resume commands as "unknown command"
+# ---------------------------------------------------------------------------
+
+
+def test_btc_runner_handles_pause_command(tmp_path):
+    """BTC bot must accept pause/resume commands so the dashboard's broadcast
+    doesn't fail on 2 of 3 bots."""
+    from src.strategies.btc_runner import BTCTrendRunner
+
+    handlers = BTCTrendRunner._handle_control_command.__doc__  # smoke
+    # Inspect the handler dict by introspecting source — simplest cross-check.
+    import inspect
+    src = inspect.getsource(BTCTrendRunner._handle_control_command)
+    assert '"pause"' in src, "BTC runner missing 'pause' command handler"
+    assert '"resume"' in src, "BTC runner missing 'resume' command handler"
+
+
+def test_forex_runner_handles_pause_command():
+    """Forex bot must accept pause/resume commands."""
+    from src.strategies.forex_runner import ForexTrendRunner
+
+    import inspect
+    src = inspect.getsource(ForexTrendRunner._handle_control_command)
+    assert '"pause"' in src, "Forex runner missing 'pause' command handler"
+    assert '"resume"' in src, "Forex runner missing 'resume' command handler"
+
+
 def test_recent_commands_includes_target_column(db):
     """`recent_commands` must select the `target` column so the operator
     can tell which bot a broadcast command landed on. Without this, a

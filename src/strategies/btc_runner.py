@@ -62,6 +62,11 @@ _MIN_BARS_FOR_SIGNAL = 200  # need at least slow_ma_window bars
 
 # Key used to persist FTMO halt across process restarts.
 _HALTED_KEY = "mt5_btc:halted"
+# Key used to persist manual pause across process restarts. Distinct from
+# halt: pause blocks NEW entries but lets existing-position monitoring
+# (ATR stop, FTMO compliance) continue. Operator-cleared via the dashboard
+# Resume button.
+_PAUSED_KEY = "mt5_btc:paused"
 
 
 class BTCTrendRunner:
@@ -156,6 +161,12 @@ class BTCTrendRunner:
         # auto-cleared.  Operator must restart the process or manually clear the
         # ``mt5_btc:halted`` KV row to resume.
         self._halted: bool = False
+
+        # Manual-pause flag — set via dashboard "Pause" command. Blocks new
+        # entries but keeps stop-monitoring active. Persisted to
+        # ``mt5_btc:paused`` so it survives a process restart; restored by
+        # ``_restore_state``.
+        self._paused: bool = False
 
         # Counts consecutive equity-fetch failures inside _enforce_ftmo. A
         # one-shot transient blip (e.g. websocket reconnect) is acceptable to
@@ -644,10 +655,19 @@ class BTCTrendRunner:
         Lock is acquired only to write the new _position after the fill.
         News gate: blocks entries within ±block_minutes of high-impact
         events. Existing positions are not affected — exits stay armed.
+        Manual pause: blocks new entries until the dashboard Resume button
+        clears ``mt5_btc:paused``.
         """
-        # News gate FIRST — cheaper than fetching equity, and an entry
-        # blocked by the gate doesn't need any further work. Fail-closed
-        # behavior is inside should_block (returns blocked=True with
+        # Manual-pause gate — operator paused the bot via the dashboard.
+        # Existing positions keep monitoring stops; new entries are blocked
+        # until a Resume command clears the flag.
+        if self._paused:
+            logger.info("BTCTrendRunner: paused — entry skipped")
+            return
+
+        # News gate — cheaper than fetching equity, and an entry blocked by
+        # the gate doesn't need any further work. Fail-closed behavior is
+        # inside should_block (returns blocked=True with
         # event_name="calendar_unavailable" on missing/corrupt calendar).
         if self._news_gate is not None:
             now = datetime.now(timezone.utc)
@@ -1766,7 +1786,7 @@ class BTCTrendRunner:
         )
 
     def _restore_state(self) -> None:
-        """Restore in-memory position and halt flag from the KV store on startup."""
+        """Restore in-memory position, halt, and pause flags from the KV store on startup."""
         import json
 
         # BLOCKING-1: rehydrate halt flag.
@@ -1777,6 +1797,18 @@ class BTCTrendRunner:
                 "BTCTrendRunner: FTMO halt flag detected in KV store — "
                 "bot is halted. Operator must clear '%s' to resume.",
                 _HALTED_KEY,
+            )
+
+        # Rehydrate manual-pause flag. Survives restart so a paused bot
+        # stays paused if the supervisor restarts mid-pause; operator's
+        # Resume command is the only way out.
+        paused_raw = self._state.get_state(_PAUSED_KEY)
+        if paused_raw == "1":
+            self._paused = True
+            logger.warning(
+                "BTCTrendRunner: manual-pause flag detected in KV store — "
+                "new entries blocked. Dashboard Resume button clears '%s'.",
+                _PAUSED_KEY,
             )
 
         raw = self._state.get_state(f"{self._state._provider}:btc_position")
@@ -1826,6 +1858,8 @@ class BTCTrendRunner:
         handlers = {
             "kill_switch": self._cmd_kill_switch,
             "close_position": self._cmd_close_position,
+            "pause": self._cmd_pause,
+            "resume": self._cmd_resume,
             "shutdown": self._cmd_shutdown,
         }
         handler = handlers.get(cmd.command)
@@ -1857,6 +1891,31 @@ class BTCTrendRunner:
         price = self._get_current_price() or self._position["entry_price"]
         self._close_position(price, reason="control_close")
         return "position closed"
+
+    def _cmd_pause(self, cmd) -> str:
+        """Block new BTC entries until a Resume command. Existing position
+        monitoring (ATR stop, B6 add-on, FTMO compliance) continues."""
+        try:
+            self._state.set_state(_PAUSED_KEY, "1")
+        except Exception as exc:
+            logger.error("BTCTrendRunner: could not persist paused flag: %s", exc)
+        self._paused = True
+        return "paused"
+
+    def _cmd_resume(self, cmd) -> str:
+        """Clear the manual-pause flag. Refuses if the bot is in a hard halt
+        (FTMO trip / kill switch) — operator must clear that separately."""
+        if self._halted:
+            raise RuntimeError(
+                "bot is halted (FTMO or kill switch); clear mt5_btc:halted "
+                "before resume"
+            )
+        try:
+            self._state.set_state(_PAUSED_KEY, "")
+        except Exception as exc:
+            logger.error("BTCTrendRunner: could not clear paused flag: %s", exc)
+        self._paused = False
+        return "resumed"
 
     def _cmd_shutdown(self, cmd) -> str:
         logger.info("BTCTrendRunner: shutdown command received — stopping scheduler")

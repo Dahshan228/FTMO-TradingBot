@@ -720,7 +720,7 @@ def _render_diagnostics(
         st.divider()
         _render_per_bot_controls(jm, is_live_mode=is_live_mode)
         st.divider()
-        _render_maintenance_jobs(db)
+        _render_maintenance_jobs(jm)
         st.divider()
         _render_command_history(db)
         st.divider()
@@ -781,21 +781,30 @@ def _render_per_bot_controls(jm: JobManager, *, is_live_mode: bool) -> None:
             st.caption(f"started {sup.get('started_at') or '—'}")
 
 
-def _render_maintenance_jobs(db: Database) -> None:
+def _render_maintenance_jobs(jm: JobManager) -> None:
+    """Render recent one-shot maintenance jobs (retrain, baseline, calendar, etc.).
+
+    Previously read ``system_status(db).get('jobs')`` which never existed —
+    that dict only carries trade counters. The authoritative source is
+    ``JobManager.list_recent()`` which returns ``JobRow`` records persisted
+    in the ``jobs`` SQL table.
+    """
     st.markdown("##### Maintenance Jobs")
-    sys = system_status(db)
-    rows = []
-    for job_name, info in (sys.get("jobs") or {}).items():
-        rows.append({
-            "Job": job_name,
-            "Last Run": info.get("last_run") or "—",
-            "Status": info.get("status") or "—",
-            "Detail": (info.get("detail") or "")[:80],
-        })
-    if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    else:
+    job_rows = jm.list_recent(limit=20)
+    if not job_rows:
         st.caption("No maintenance jobs recorded yet.")
+        return
+    rows = []
+    for row in job_rows:
+        rows.append({
+            "Job": row.name,
+            "Status": row.status,
+            "Started": row.started_at or "—",
+            "Ended": row.ended_at or "—",
+            "Exit Code": row.exit_code if row.exit_code is not None else "—",
+            "PID": row.pid or "—",
+        })
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def _render_command_history(db: Database) -> None:
