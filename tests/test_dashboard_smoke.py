@@ -377,6 +377,24 @@ def test_ftmo_floor_metrics_render_real_values(tmp_path, monkeypatch):
     assert "%" in floors["Overall Floor"]
 
 
+def test_profit_target_metric_renders_real_value(tmp_path, monkeypatch):
+    """Progress to Target tile must render a real percentage from
+    FTMOCompliance.progress()['profit_to_target_pct'], not the em-dash
+    fallback. Mirrors the FTMO floor tile contract.
+    """
+    at = _make_app(tmp_path, monkeypatch, seed=False)
+    at.run()
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+
+    tile = {m.label: m.value for m in at.metric
+            if m.label == "Profit Target"}
+    assert "Profit Target" in tile, "Profit Target metric not rendered"
+    assert tile["Profit Target"] != "—", (
+        f"Profit Target stuck on em-dash fallback. Got {tile['Profit Target']!r}"
+    )
+    assert "%" in tile["Profit Target"]
+
+
 def test_forex_pair_lines_show_ma_values_and_gap(tmp_path, monkeypatch):
     """FLAT pairs render fast/slow MA values and percent gap to crossover.
 

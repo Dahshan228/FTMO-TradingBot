@@ -122,7 +122,7 @@ def _render_header(config: dict, status: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Status hero — 4 KPIs in a row
+# Status hero — 5 KPIs in a row
 # ---------------------------------------------------------------------------
 
 
@@ -132,6 +132,9 @@ def _render_status_hero(
     broker = config.get("broker", {})
     initial_balance = float(
         broker.get("mt5", {}).get("challenge_initial_balance") or starting_equity
+    )
+    profit_target_pct_cfg = float(
+        broker.get("mt5", {}).get("profit_target_pct", 0.10)
     )
     info = account_info(db, fallback_equity=initial_balance)
     equity = info["equity"]
@@ -144,13 +147,15 @@ def _render_status_hero(
             provider="mt5",
             current_equity=equity,
             initial_balance=initial_balance,
-            profit_target_pct=float(broker.get("mt5", {}).get("profit_target_pct", 0.10)),
+            profit_target_pct=profit_target_pct_cfg,
         )
         daily_loss_dist_pct = progress.get("distance_to_daily_loss_pct")
         overall_loss_dist_pct = progress.get("distance_to_overall_loss_pct")
+        profit_to_target_pct = progress.get("profit_to_target_pct")
     except Exception:
         daily_loss_dist_pct = None
         overall_loss_dist_pct = None
+        profit_to_target_pct = None
 
     # Open exposure across all bots (replaces Today's P&L — for a trend-
     # following stack, today's realized P&L is $0 the vast majority of days
@@ -161,8 +166,8 @@ def _render_status_hero(
         config.get("risk", {}).get("combined_exposure_cap_pct", 0.75)
     )
 
-    # 4 KPI metrics
-    c1, c2, c3, c4 = st.columns(4)
+    # 5 KPI metrics
+    c1, c2, c3, c4, c5 = st.columns(5)
 
     with c1:
         # No delta_color override: Streamlit's "normal" default colors
@@ -246,6 +251,40 @@ def _render_status_hero(
             )
         else:
             st.metric(label="Overall Floor", value="—", help="FTMO 10% overall loss limit")
+
+    with c5:
+        # Progress toward FTMO profit target. value = "% of target" so 100%
+        # means challenge passed; negative when equity is below initial balance.
+        # delta = dollar gap so the operator sees the absolute number they
+        # still need (or "Target reached" when at/above).
+        if profit_to_target_pct is not None:
+            target_dollars = initial_balance * profit_target_pct_cfg
+            target_equity = initial_balance + target_dollars
+            gap = target_equity - equity
+            pct_of_target = profit_to_target_pct * 100
+            delta_str = (
+                f"${gap:,.0f} to ${target_equity:,.0f}" if gap > 0
+                else "Target reached"
+            )
+            st.metric(
+                label="Profit Target",
+                value=f"{pct_of_target:.1f}% of target",
+                delta=delta_str,
+                # Below-start is the default state for most of a challenge;
+                # keep coloring neutral so a small drawdown doesn't paint
+                # the whole hero row red. Streamlit's default colors the
+                # delta green on positive gap and red on "Target reached"
+                # otherwise — inverse keeps green=good (target reached).
+                delta_color="inverse" if gap > 0 else "normal",
+                help=(
+                    f"Progress to FTMO {profit_target_pct_cfg*100:.0f}% profit "
+                    f"target. Target equity = ${target_equity:,.0f}. "
+                    "100% = phase passed."
+                ),
+            )
+        else:
+            st.metric(label="Profit Target", value="—",
+                      help="FTMO profit target progress")
 
 
 # ---------------------------------------------------------------------------
