@@ -858,11 +858,12 @@ class JobManager:
     # -- internals --------------------------------------------------------
 
     def _insert_pending(self, name: str, args: dict) -> JobRow:
-        cur = self.db.conn.execute(
-            "INSERT INTO jobs (name, status, args_json) VALUES (?, 'pending', ?)",
-            (name, json.dumps(args)),
-        )
-        self.db.conn.commit()
+        with self.db.write_lock:
+            cur = self.db.conn.execute(
+                "INSERT INTO jobs (name, status, args_json) VALUES (?, 'pending', ?)",
+                (name, json.dumps(args)),
+            )
+            self.db.conn.commit()
         return self.get_job(int(cur.lastrowid))  # type: ignore[return-value]
 
     def _update_row(self, job_id: int, **fields) -> None:
@@ -870,8 +871,9 @@ class JobManager:
             return
         cols = ", ".join(f"{k} = ?" for k in fields.keys())
         vals = list(fields.values()) + [job_id]
-        self.db.conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
-        self.db.conn.commit()
+        with self.db.write_lock:
+            self.db.conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+            self.db.conn.commit()
 
     @staticmethod
     def _check_job_done(

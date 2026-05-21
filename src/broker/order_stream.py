@@ -57,17 +57,18 @@ class OrderEventStore:
 
     def record(self, ev: OrderEvent) -> None:
         try:
-            self.db.conn.execute(
-                "INSERT INTO order_events (order_id, event_type, symbol, side, qty, "
-                "filled_qty, filled_avg_price, status, timestamp) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    ev.order_id, ev.event_type, ev.symbol, ev.side, ev.qty,
-                    ev.filled_qty, ev.filled_avg_price, ev.status,
-                    ev.timestamp.isoformat(),
-                ),
-            )
-            self.db.conn.commit()
+            with self.db.write_lock:
+                self.db.conn.execute(
+                    "INSERT INTO order_events (order_id, event_type, symbol, side, qty, "
+                    "filled_qty, filled_avg_price, status, timestamp) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ev.order_id, ev.event_type, ev.symbol, ev.side, ev.qty,
+                        ev.filled_qty, ev.filled_avg_price, ev.status,
+                        ev.timestamp.isoformat(),
+                    ),
+                )
+                self.db.conn.commit()
         except Exception:
             logger.exception("Failed to record order event")
 

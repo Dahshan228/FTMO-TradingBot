@@ -198,7 +198,7 @@ class StateManager:
         the real broker still has a position open. This mirrors the pattern
         used in ``Database.set_state_many`` and ``Database.insert_bars``.
         """
-        with self._db.get_connection() as conn:
+        with self._db.write_lock, self._db.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
             try:

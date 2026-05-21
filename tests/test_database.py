@@ -186,6 +186,83 @@ def test_set_state_many_atomic_under_autocommit(tmp_db):
     db.close()
 
 
+def test_database_exposes_write_lock(tmp_db):
+    """Database must expose a re-entrant write lock so callers can
+    serialize multi-statement transaction blocks against autocommit
+    writes from sibling threads.
+    """
+    import threading
+    from src.data.database import Database
+    db = Database(tmp_db)
+    assert hasattr(db, "write_lock"), "Database must expose a write_lock"
+    # threading.RLock is a factory; isinstance check uses the underlying class
+    lock_cls = type(threading.RLock())
+    assert isinstance(db.write_lock, lock_cls), (
+        f"write_lock must be a threading.RLock, got {type(db.write_lock)}"
+    )
+    db.close()
+
+
+def test_concurrent_explicit_tx_and_autocommit_writers_no_race(tmp_db):
+    """Reproduce the production 'cannot commit - no transaction is active'
+    race deterministically.
+
+    Without the write lock:
+      1. Thread A executes BEGIN IMMEDIATE
+      2. Thread B calls set_state, which runs INSERT + conn.commit() —
+         the commit() prematurely closes A's transaction
+      3. Thread A's COMMIT raises OperationalError
+    With the lock, B blocks on write_lock until A's COMMIT completes,
+    so A's COMMIT always succeeds.
+    """
+    import threading
+    from src.data.database import Database
+    db = Database(tmp_db)
+    db.create_tables()
+
+    a_inside_tx = threading.Event()
+    b_done = threading.Event()
+    errors: list[tuple[str, str]] = []
+
+    def thread_a_explicit_tx():
+        try:
+            with db.write_lock:
+                db.conn.execute("BEGIN IMMEDIATE")
+                db.conn.execute(
+                    "INSERT INTO state (key, value) VALUES (?, ?)",
+                    ("a_key", "a_val"),
+                )
+                a_inside_tx.set()
+                # Give thread B a chance to attempt its write. With the
+                # lock in place B is blocked here; without it, B would
+                # commit A's tx and A's COMMIT below would raise.
+                b_done.wait(timeout=1.0)
+                db.conn.execute("COMMIT")
+        except Exception as e:
+            errors.append(("A", repr(e)))
+
+    def thread_b_autocommit_writer():
+        try:
+            a_inside_tx.wait(timeout=2.0)
+            db.set_state("b_key", "b_val")
+        except Exception as e:
+            errors.append(("B", repr(e)))
+        finally:
+            b_done.set()
+
+    ta = threading.Thread(target=thread_a_explicit_tx)
+    tb = threading.Thread(target=thread_b_autocommit_writer)
+    ta.start()
+    tb.start()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+
+    assert errors == [], f"Concurrent writers raised: {errors}"
+    assert db.get_state("a_key") == "a_val"
+    assert db.get_state("b_key") == "b_val"
+    db.close()
+
+
 def test_shadow_trades_schema(tmp_db):
     from src.data.database import Database
     db = Database(tmp_db)

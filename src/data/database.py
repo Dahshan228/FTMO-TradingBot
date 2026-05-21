@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from pathlib import Path
 
 import pandas as pd
@@ -23,12 +24,33 @@ class Database:
         # write is its own atomic statement. Multi-statement atomic
         # batches must use explicit ``BEGIN IMMEDIATE`` / ``COMMIT``
         # (see ``set_state_many`` and ``ControlBus.claim_pending``).
+        #
+        # ``write_lock`` serializes all writes through the shared connection
+        # so a sibling thread's autocommit conn.commit() cannot prematurely
+        # close another thread's BEGIN IMMEDIATE transaction. Without the
+        # lock, save_position / set_state_many / insert_bars can collide
+        # with autocommit writers (set_state, insert_trade, metrics.record_*)
+        # and the inner ``COMMIT`` raises "cannot commit - no transaction
+        # is active". RLock is re-entrant so a method holding the lock can
+        # call another locked method without deadlocking itself.
+        self._write_lock = threading.RLock()
         self.conn = sqlite3.connect(
             db_path, check_same_thread=False, isolation_level=None,
         )
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
+
+    @property
+    def write_lock(self):
+        """Re-entrant lock that serializes writes through ``self.conn``.
+
+        Callers wrapping their own ``BEGIN IMMEDIATE`` / ``COMMIT`` (e.g.
+        ``StateManager.save_position``) MUST acquire this lock for the full
+        block. Single-statement writers in this class already acquire it
+        internally.
+        """
+        return self._write_lock
 
     def create_tables(self):
         self.conn.executescript("""
@@ -186,20 +208,21 @@ class Database:
         # Wrap the bulk insert in an explicit transaction so we don't
         # commit per-row under autocommit. Backfill of 252 daily bars
         # × 11 tickers used to be ~2700 individual commits otherwise.
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            self.conn.executemany(
-                "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                [(_norm_ts(r.timestamp), r.ticker, float(r.open), float(r.high),
-                  float(r.low), float(r.close), _norm_volume(r.volume),
-                  float(r.vwap) if pd.notna(r.vwap) else None)
-                 for r in records],
-            )
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-        self.conn.execute("COMMIT")
+        with self._write_lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO bars (timestamp, ticker, open, high, low, close, volume, vwap) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(_norm_ts(r.timestamp), r.ticker, float(r.open), float(r.high),
+                      float(r.low), float(r.close), _norm_volume(r.volume),
+                      float(r.vwap) if pd.notna(r.vwap) else None)
+                     for r in records],
+                )
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
 
     def get_bars(self, ticker: str, limit: int | None = None) -> pd.DataFrame:
         if limit:
@@ -225,24 +248,26 @@ class Database:
         return pd.Timestamp(row[0])
 
     def insert_trade(self, trade: dict):
-        self.conn.execute(
-            "INSERT INTO trades (entry_time, exit_time, side, entry_price, exit_price, size, pnl, fees, signal_class) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (trade["entry_time"], trade.get("exit_time"), trade["side"],
-             trade["entry_price"], trade.get("exit_price"), trade["size"],
-             trade.get("pnl"), trade.get("fees"), trade.get("signal_class")),
-        )
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute(
+                "INSERT INTO trades (entry_time, exit_time, side, entry_price, exit_price, size, pnl, fees, signal_class) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (trade["entry_time"], trade.get("exit_time"), trade["side"],
+                 trade["entry_price"], trade.get("exit_price"), trade["size"],
+                 trade.get("pnl"), trade.get("fees"), trade.get("signal_class")),
+            )
+            self.conn.commit()
 
     def get_trades(self) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM trades ORDER BY entry_time ASC", self.conn)
 
     def set_state(self, key: str, value: str):
-        self.conn.execute(
-            "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-            (key, value, value),
-        )
-        self.conn.commit()
+        with self._write_lock:
+            self.conn.execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+                (key, value, value),
+            )
+            self.conn.commit()
 
     def set_state_many(self, items: dict[str, str]) -> None:
         """Atomically write a batch of key/value pairs in a single transaction.
@@ -258,17 +283,18 @@ class Database:
         """
         if not items:
             return
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            self.conn.executemany(
-                "INSERT INTO state (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                list(items.items()),
-            )
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-        self.conn.execute("COMMIT")
+        with self._write_lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.conn.executemany(
+                    "INSERT INTO state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    list(items.items()),
+                )
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
 
     def get_state(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()

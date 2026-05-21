@@ -174,7 +174,7 @@ class FTMOStateStore:
     # ------------------------------------------------------------------
 
     def _set(self, key: str, value: str) -> None:
-        with self._db.get_connection() as conn:
+        with self._db.write_lock, self._db.get_connection() as conn:
             conn.execute(
                 "INSERT INTO ftmo_state (provider, key, value, updated_at) "
                 "VALUES (?, ?, ?, ?) "

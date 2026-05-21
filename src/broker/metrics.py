@@ -114,15 +114,16 @@ class TradeMetrics:
     ) -> None:
         try:
             slip = self._slippage_bps(side, expected_price, fill_price)
-            self.db.conn.execute(
-                "INSERT INTO execution_events "
-                "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
-                " signal_score, slippage_bps, pnl_pct, reason) "
-                "VALUES (?, ?, ?, 'entry', ?, ?, ?, ?, ?, NULL, ?)",
-                (timestamp.isoformat(), symbol, side, float(expected_price),
-                 float(fill_price), int(qty), float(signal_score), float(slip), reason),
-            )
-            self.db.conn.commit()
+            with self.db.write_lock:
+                self.db.conn.execute(
+                    "INSERT INTO execution_events "
+                    "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
+                    " signal_score, slippage_bps, pnl_pct, reason) "
+                    "VALUES (?, ?, ?, 'entry', ?, ?, ?, ?, ?, NULL, ?)",
+                    (timestamp.isoformat(), symbol, side, float(expected_price),
+                     float(fill_price), int(qty), float(signal_score), float(slip), reason),
+                )
+                self.db.conn.commit()
         except Exception as e:
             self._record_failure("record_entry", e)
 
@@ -140,26 +141,28 @@ class TradeMetrics:
     ) -> None:
         try:
             slip = self._slippage_bps(side, expected_price, fill_price)
-            self.db.conn.execute(
-                "INSERT INTO execution_events "
-                "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
-                " signal_score, slippage_bps, pnl_pct, reason, vix_close) "
-                "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?, ?)",
-                (timestamp.isoformat(), symbol, side, float(expected_price),
-                 float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason,
-                 float(vix_close) if vix_close is not None else None),
-            )
-            self.db.conn.commit()
+            with self.db.write_lock:
+                self.db.conn.execute(
+                    "INSERT INTO execution_events "
+                    "(timestamp, symbol, side, event_type, expected_price, fill_price, qty, "
+                    " signal_score, slippage_bps, pnl_pct, reason, vix_close) "
+                    "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?, ?)",
+                    (timestamp.isoformat(), symbol, side, float(expected_price),
+                     float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason,
+                     float(vix_close) if vix_close is not None else None),
+                )
+                self.db.conn.commit()
         except Exception as e:
             self._record_failure("record_exit", e)
 
     def record_signal(self, timestamp: datetime, score: float) -> None:
         try:
-            self.db.conn.execute(
-                "INSERT INTO signal_log (timestamp, score) VALUES (?, ?)",
-                (timestamp.isoformat(), float(score)),
-            )
-            self.db.conn.commit()
+            with self.db.write_lock:
+                self.db.conn.execute(
+                    "INSERT INTO signal_log (timestamp, score) VALUES (?, ?)",
+                    (timestamp.isoformat(), float(score)),
+                )
+                self.db.conn.commit()
         except Exception as e:
             self._record_failure("record_signal", e)
 
