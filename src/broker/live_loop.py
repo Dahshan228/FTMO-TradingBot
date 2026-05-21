@@ -1004,6 +1004,13 @@ class LiveTradingLoop:
         # Push updated trailing SL to broker when it has moved enough.
         self._maybe_push_sl_to_broker()
 
+        # Persist risk state so the SQLite mirror of unrealized P&L stays
+        # current 23/5. Without this, the off-NYSE path updates rm._unrealized_pnl
+        # in memory (for live MTM kill-switch checks) but never writes it to
+        # disk — a crash and restart during the 18hr/day outside NYSE rehydrates
+        # a stale kill-switch reference until the next polled bar overwrites it.
+        self._persist_risk_state()
+
     def _maybe_push_sl_to_broker(self) -> None:
         """Sync the current trailing SL to the broker if it has moved enough.
 

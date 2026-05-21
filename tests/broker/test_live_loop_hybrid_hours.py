@@ -289,6 +289,32 @@ def test_update_mtm_and_stops_calls_ftmo_gates_first():
     assert call_order.index("ftmo_gates") < call_order.index("mtm_kill")
 
 
+def test_update_mtm_and_stops_persists_risk_state():
+    """_update_mtm_and_stops must persist the updated unrealized P&L so a
+    crash during off-NYSE hours rehydrates an accurate kill-switch reference.
+
+    Without persistence, the in-memory ``rm._unrealized_pnl`` is recomputed
+    23/5 by ``_update_unrealized_pnl`` for live MTM gating, but SQLite stays
+    frozen at the value from the last NYSE-session bar — leaving an 18hr/day
+    window where a restart reloads stale state until the next polled bar.
+    """
+    from src.broker.live_loop import LiveTradingLoop
+
+    loop = MagicMock(spec=LiveTradingLoop)
+    bar = MagicMock()
+    bar.close = 5500.0
+    loop._update_unrealized_pnl = MagicMock()
+    loop._enforce_ftmo_gates = MagicMock()
+    loop._check_mtm_kill_switch = MagicMock(return_value=(False, None))
+    loop._maybe_push_sl_to_broker = MagicMock()
+    loop._persist_risk_state = MagicMock()
+    loop._now = MagicMock()
+
+    LiveTradingLoop._update_mtm_and_stops(loop, bar)
+
+    loop._persist_risk_state.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # M1 — Bar-handler exception circuit breaker
 # ---------------------------------------------------------------------------
