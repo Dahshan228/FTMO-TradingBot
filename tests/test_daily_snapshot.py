@@ -13,6 +13,7 @@ import pytest
 from scripts.daily_snapshot import (
     pull_account_state,
     pull_closed_trades,
+    reconcile_execution_events,
     run,
     write_closed_trades,
     write_snapshot,
@@ -22,6 +23,7 @@ from scripts.daily_snapshot import (
     _DEAL_TYPE_SELL,
     _DEAL_TYPE_BALANCE,
 )
+from src.broker.metrics import TradeMetrics
 from src.data.database import Database
 
 
@@ -287,3 +289,190 @@ def test_run_returns_error_on_account_failure(db):
     # No snapshot row written
     count = db.conn.execute("SELECT COUNT(*) FROM daily_snapshots").fetchone()[0]
     assert count == 0
+
+
+class TestReconcileExecutionEvents:
+    """Backfill live-logged execution_events with broker-authoritative prices.
+
+    The MT5 adapter sometimes returns the bot's pre-submit reference as the
+    fill price (when ``positions_get`` hasn't reflected the new position by
+    the time we query, falling back to ``result.price``). The broker's
+    ``history_deals_get`` always knows the true fill — this reconciliation
+    overwrites the live log with that truth and recomputes slippage_bps.
+    """
+
+    def _seed_execution_event(self, db, *, timestamp, symbol, side, event_type,
+                              expected_price, fill_price, qty, pnl_pct=None):
+        # Bypass TradeMetrics so we can simulate the stale fill_price exactly.
+        TradeMetrics(db)  # ensures schema exists
+        if event_type == "entry":
+            db.conn.execute(
+                "INSERT INTO execution_events "
+                "(timestamp, symbol, side, event_type, expected_price, fill_price, "
+                " qty, signal_score, slippage_bps, pnl_pct, reason) "
+                "VALUES (?, ?, ?, 'entry', ?, ?, ?, 0.0, 0.0, NULL, 'signal')",
+                (timestamp.isoformat(), symbol, side, expected_price, fill_price, qty),
+            )
+        else:
+            db.conn.execute(
+                "INSERT INTO execution_events "
+                "(timestamp, symbol, side, event_type, expected_price, fill_price, "
+                " qty, signal_score, slippage_bps, pnl_pct, reason) "
+                "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, 0.0, ?, 'signal_reversal')",
+                (timestamp.isoformat(), symbol, side, expected_price, fill_price,
+                 qty, pnl_pct),
+            )
+        db.conn.commit()
+
+    def test_updates_entry_fill_price_from_open_price(self, db):
+        """Bot logged fill=7400.4 but broker open_price=7398.3 — overwrite."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="buy",
+            event_type="entry", expected_price=7400.4, fill_price=7400.4, qty=6.3,
+        )
+        trades = [{
+            "position_id": 1, "symbol": "US500.sim", "side": "long",
+            "open_time": "2026-05-12T13:30:04+00:00",
+            "close_time": "2026-05-21T13:30:08+00:00",
+            "open_price": 7398.3, "close_price": 7406.3, "volume": 6.3,
+            "profit": 50.4, "commission": -32.7, "swap": 0.0, "net_pnl": 17.7,
+        }]
+        n = reconcile_execution_events(db, trades)
+        assert n == 1
+        row = db.conn.execute(
+            "SELECT expected_price, fill_price, slippage_bps FROM execution_events "
+            "WHERE event_type='entry'"
+        ).fetchone()
+        assert row[0] == pytest.approx(7400.4)
+        assert row[1] == pytest.approx(7398.3)
+        # buy at 7398.3 vs expected 7400.4 → favorable (price went down) = NEGATIVE bps
+        expected_slip = (7398.3 - 7400.4) / 7400.4 * 10_000
+        assert row[2] == pytest.approx(expected_slip)
+
+    def test_updates_exit_fill_price_from_close_price(self, db):
+        """Bot logged exit fill=7407.7 but broker close_price=7406.3."""
+        ts = datetime(2026, 5, 21, 13, 30, 8, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="sell",
+            event_type="exit", expected_price=7407.7, fill_price=7407.7,
+            qty=6.3, pnl_pct=0.001,
+        )
+        trades = [{
+            "position_id": 1, "symbol": "US500.sim", "side": "long",
+            "open_time": "2026-05-12T13:30:04+00:00",
+            "close_time": "2026-05-21T13:30:08+00:00",
+            "open_price": 7398.3, "close_price": 7406.3, "volume": 6.3,
+            "profit": 50.4, "commission": -32.7, "swap": 0.0, "net_pnl": 17.7,
+        }]
+        n = reconcile_execution_events(db, trades)
+        assert n == 1
+        row = db.conn.execute(
+            "SELECT fill_price, slippage_bps FROM execution_events "
+            "WHERE event_type='exit'"
+        ).fetchone()
+        assert row[0] == pytest.approx(7406.3)
+        # sell at 7406.3 vs expected 7407.7 → adverse (got less) = POSITIVE bps
+        expected_slip = (7407.7 - 7406.3) / 7407.7 * 10_000
+        assert row[1] == pytest.approx(expected_slip)
+
+    def test_skips_rows_without_matching_trade(self, db):
+        """An execution_event with no broker counterpart (still-open position)
+        must be left untouched."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="buy",
+            event_type="entry", expected_price=7400.0, fill_price=7400.0, qty=6.3,
+        )
+        n = reconcile_execution_events(db, [])
+        assert n == 0
+        row = db.conn.execute(
+            "SELECT fill_price, slippage_bps FROM execution_events"
+        ).fetchone()
+        assert row[0] == 7400.0
+        assert row[1] == 0.0
+
+    def test_idempotent_when_broker_truth_unchanged(self, db):
+        """Running twice with the same trades should not double-update."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="buy",
+            event_type="entry", expected_price=7400.4, fill_price=7400.4, qty=6.3,
+        )
+        trades = [{
+            "position_id": 1, "symbol": "US500.sim", "side": "long",
+            "open_time": "2026-05-12T13:30:04+00:00",
+            "close_time": "2026-05-21T13:30:08+00:00",
+            "open_price": 7398.3, "close_price": 7406.3, "volume": 6.3,
+            "profit": 50.4, "commission": 0.0, "swap": 0.0, "net_pnl": 50.4,
+        }]
+        n1 = reconcile_execution_events(db, trades)
+        n2 = reconcile_execution_events(db, trades)
+        assert n1 == 1
+        # Second run: fill_price is already 7398.3, no update needed.
+        assert n2 == 0
+        row = db.conn.execute(
+            "SELECT fill_price FROM execution_events"
+        ).fetchone()
+        assert row[0] == pytest.approx(7398.3)
+
+    def test_respects_timestamp_tolerance(self, db):
+        """Event whose timestamp is far from any broker trade must not match."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="buy",
+            event_type="entry", expected_price=7400.4, fill_price=7400.4, qty=6.3,
+        )
+        # Broker trade is 1 hour off — should NOT match.
+        trades = [{
+            "position_id": 1, "symbol": "US500.sim", "side": "long",
+            "open_time": "2026-05-12T14:30:04+00:00",
+            "close_time": "2026-05-21T13:30:08+00:00",
+            "open_price": 7398.3, "close_price": 7406.3, "volume": 6.3,
+            "profit": 50.4, "commission": 0.0, "swap": 0.0, "net_pnl": 50.4,
+        }]
+        n = reconcile_execution_events(db, trades, tolerance_seconds=300)
+        assert n == 0
+
+    def test_backfills_qty_from_broker_volume(self, db):
+        """Historical rows truncated by old int(qty) cast must be backfilled
+        from closed_trades.volume."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="US500.sim", side="buy",
+            event_type="entry", expected_price=7400.4, fill_price=7400.4,
+            qty=6,  # truncated by old bot code
+        )
+        trades = [{
+            "position_id": 1, "symbol": "US500.sim", "side": "long",
+            "open_time": "2026-05-12T13:30:04+00:00",
+            "close_time": "2026-05-21T13:30:08+00:00",
+            "open_price": 7398.3, "close_price": 7406.3, "volume": 6.3,
+            "profit": 50.4, "commission": -32.7, "swap": 0.0, "net_pnl": 17.7,
+        }]
+        reconcile_execution_events(db, trades)
+        row = db.conn.execute(
+            "SELECT qty FROM execution_events WHERE event_type='entry'"
+        ).fetchone()
+        assert row[0] == pytest.approx(6.3)
+
+    def test_short_side_matches_sell_entry(self, db):
+        """closed_trades.side='short' + event_type='entry' → execution side='sell'."""
+        ts = datetime(2026, 5, 12, 13, 30, 5, tzinfo=timezone.utc)
+        self._seed_execution_event(
+            db, timestamp=ts, symbol="USDJPY.sim", side="sell",
+            event_type="entry", expected_price=158.00, fill_price=158.00, qty=0.2,
+        )
+        trades = [{
+            "position_id": 2, "symbol": "USDJPY.sim", "side": "short",
+            "open_time": "2026-05-12T13:30:04+00:00",
+            "close_time": "2026-05-13T13:30:08+00:00",
+            "open_price": 158.05, "close_price": 157.50, "volume": 0.2,
+            "profit": 10.0, "commission": -2.0, "swap": 0.5, "net_pnl": 8.5,
+        }]
+        n = reconcile_execution_events(db, trades)
+        assert n == 1
+        row = db.conn.execute(
+            "SELECT fill_price FROM execution_events"
+        ).fetchone()
+        assert row[0] == pytest.approx(158.05)

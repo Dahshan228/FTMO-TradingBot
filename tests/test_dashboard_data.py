@@ -961,8 +961,10 @@ class TestDailyEquityCurve:
 
     def test_returns_rows_in_date_order(self):
         db = _make_db()
-        _insert_snapshot(db, date(2026, 4, 20), 100000.0, 100100.0)
-        _insert_snapshot(db, date(2026, 4, 21), 100100.0, 100050.0)
+        d1 = date.today() - timedelta(days=2)
+        d2 = date.today() - timedelta(days=1)
+        _insert_snapshot(db, d1, 100000.0, 100100.0)
+        _insert_snapshot(db, d2, 100100.0, 100050.0)
         df = daily_equity_curve(db, n_days=30)
         assert len(df) == 2
         assert df.iloc[0]["equity"] == 100100.0

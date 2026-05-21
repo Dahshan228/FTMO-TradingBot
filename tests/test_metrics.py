@@ -37,6 +37,48 @@ class TestSchema:
         assert row is not None
 
 
+class TestFractionalQty:
+    """qty must preserve fractional lots — MT5 sizes in 0.01-lot increments."""
+
+    def test_record_entry_preserves_fractional_qty(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        metrics.record_entry(
+            timestamp=datetime(2026, 5, 12, 9, 30),
+            symbol="US500.sim", side="buy",
+            expected_price=7400.0, fill_price=7400.0,
+            qty=6.3, signal_score=0.09, reason="signal_long",
+        )
+        row = db.conn.execute("SELECT qty FROM execution_events").fetchone()
+        assert row[0] == pytest.approx(6.3), (
+            f"qty truncated: expected 6.3, got {row[0]}"
+        )
+
+    def test_record_exit_preserves_fractional_qty(self):
+        db = _make_db()
+        metrics = TradeMetrics(db)
+        metrics.record_exit(
+            timestamp=datetime(2026, 5, 21, 9, 30),
+            symbol="US500.sim", side="sell",
+            expected_price=7407.7, fill_price=7406.3,
+            qty=6.3, exit_reason="signal_reversal", pnl_pct=0.0013,
+        )
+        row = db.conn.execute("SELECT qty FROM execution_events").fetchone()
+        assert row[0] == pytest.approx(6.3)
+
+    def test_schema_declares_qty_as_real(self):
+        """A fresh DB should declare qty REAL, not INTEGER. Old DBs are still
+        readable via SQLite's loose typing, but new ones should be clean."""
+        db = _make_db()
+        TradeMetrics(db)
+        rows = db.conn.execute(
+            "PRAGMA table_info(execution_events)"
+        ).fetchall()
+        qty_col = next(r for r in rows if r[1] == "qty")
+        # PRAGMA columns: (cid, name, type, notnull, dflt_value, pk)
+        assert qty_col[2].upper() == "REAL"
+
+
 class TestRecordEntry:
     def test_persists_entry_with_slippage(self):
         db = _make_db()

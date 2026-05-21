@@ -182,6 +182,107 @@ def write_closed_trades(db: Database, trades: Iterable[dict]) -> int:
     return inserted
 
 
+def _slippage_bps(execution_side: str, expected: float, fill: float) -> float:
+    """Adverse slippage in bps (positive = worse than expected, negative = favorable).
+
+    Mirrors ``TradeMetrics._slippage_bps`` so reconciled rows use the same
+    convention as live-logged rows.
+    """
+    if expected <= 0:
+        return 0.0
+    if execution_side == "buy":
+        return (fill - expected) / expected * 10_000.0
+    return (expected - fill) / expected * 10_000.0
+
+
+def reconcile_execution_events(
+    db: Database,
+    trades: Iterable[dict],
+    tolerance_seconds: int = 300,
+) -> int:
+    """Backfill ``execution_events.fill_price`` / ``slippage_bps`` from broker truth.
+
+    The live MT5 adapter sometimes records ``result.price`` (the bot's
+    pre-submit reference) as the fill price when ``positions_get`` hasn't
+    reflected the new position by the time we query. ``history_deals_get``
+    always knows the actual deal price — this matches each closed-trade pair
+    to its live-logged entry and exit rows by symbol+side+timestamp and
+    overwrites the stale fill with the broker's authoritative price, then
+    recomputes ``slippage_bps`` against the original ``expected_price``.
+
+    Returns the number of execution_events rows updated. Idempotent: a second
+    run with the same trades finds nothing to update.
+    """
+    side_for_event = {
+        ("long", "entry"): "buy",
+        ("long", "exit"): "sell",
+        ("short", "entry"): "sell",
+        ("short", "exit"): "buy",
+    }
+    # execution_events is created lazily by TradeMetrics on first bot startup;
+    # a fresh DB that has never run the equity bot won't have the table yet.
+    has_table = db.conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='execution_events'"
+    ).fetchone()
+    if has_table is None:
+        return 0
+    updated = 0
+    for t in trades:
+        symbol = t["symbol"]
+        broker_side = t["side"]
+        for event_type, broker_price_key, broker_time_key in (
+            ("entry", "open_price", "open_time"),
+            ("exit", "close_price", "close_time"),
+        ):
+            exec_side = side_for_event.get((broker_side, event_type))
+            if exec_side is None:
+                continue
+            broker_price = float(t[broker_price_key])
+            broker_ts = datetime.fromisoformat(t[broker_time_key])
+            if broker_ts.tzinfo is None:
+                broker_ts = broker_ts.replace(tzinfo=timezone.utc)
+
+            rows = db.conn.execute(
+                "SELECT id, timestamp FROM execution_events "
+                "WHERE symbol = ? AND side = ? AND event_type = ?",
+                (symbol, exec_side, event_type),
+            ).fetchall()
+            best_id, best_delta = None, None
+            for row_id, ts_str in rows:
+                ev_ts = datetime.fromisoformat(ts_str)
+                if ev_ts.tzinfo is None:
+                    ev_ts = ev_ts.replace(tzinfo=timezone.utc)
+                delta = abs((ev_ts - broker_ts).total_seconds())
+                if delta > tolerance_seconds:
+                    continue
+                if best_delta is None or delta < best_delta:
+                    best_delta = delta
+                    best_id = row_id
+            if best_id is None:
+                continue
+            current = db.conn.execute(
+                "SELECT expected_price, fill_price, qty FROM execution_events WHERE id = ?",
+                (best_id,),
+            ).fetchone()
+            expected_price = float(current[0])
+            current_fill = float(current[1])
+            current_qty = float(current[2])
+            broker_qty = float(t["volume"])
+            new_slip = _slippage_bps(exec_side, expected_price, broker_price)
+            fill_changed = abs(current_fill - broker_price) > 1e-9
+            qty_changed = abs(current_qty - broker_qty) > 1e-9
+            if not fill_changed and not qty_changed:
+                continue
+            db.conn.execute(
+                "UPDATE execution_events SET fill_price = ?, slippage_bps = ?, qty = ? "
+                "WHERE id = ?",
+                (broker_price, new_slip, broker_qty, best_id),
+            )
+            updated += 1
+    db.conn.commit()
+    return updated
+
+
 def run(db: Database, mt5_mod, lookback_days: int = 30, provider: str = "mt5") -> dict:
     """Main entry. Returns a summary dict. Caller owns mt5 init/shutdown."""
     state = pull_account_state(mt5_mod)
@@ -192,14 +293,17 @@ def run(db: Database, mt5_mod, lookback_days: int = 30, provider: str = "mt5") -
     since = datetime.now(timezone.utc) - timedelta(days=lookback_days)
     trades = pull_closed_trades(mt5_mod, since)
     inserted = write_closed_trades(db, trades)
+    reconciled = reconcile_execution_events(db, trades)
     logger.info(
-        "Snapshot %s | balance=%.2f equity=%.2f openPnL=%.2f | %d closed trades inserted",
-        today.isoformat(), state["balance"], state["equity"], state["open_pnl"], inserted,
+        "Snapshot %s | balance=%.2f equity=%.2f openPnL=%.2f | %d closed trades inserted | %d execution rows reconciled",
+        today.isoformat(), state["balance"], state["equity"], state["open_pnl"],
+        inserted, reconciled,
     )
     return {
         "snapshot_written": True,
         "trades_inserted": inserted,
         "trades_seen": len(trades),
+        "execution_events_reconciled": reconciled,
         "state": state,
     }
 

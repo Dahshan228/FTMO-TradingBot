@@ -59,7 +59,7 @@ class TradeMetrics:
                 event_type TEXT NOT NULL,
                 expected_price REAL NOT NULL,
                 fill_price REAL NOT NULL,
-                qty INTEGER NOT NULL,
+                qty REAL NOT NULL,
                 signal_score REAL,
                 slippage_bps REAL NOT NULL,
                 pnl_pct REAL,
@@ -108,7 +108,7 @@ class TradeMetrics:
         side: str,
         expected_price: float,
         fill_price: float,
-        qty: int,
+        qty: float,
         signal_score: float,
         reason: str = "signal",
     ) -> None:
@@ -121,7 +121,7 @@ class TradeMetrics:
                     " signal_score, slippage_bps, pnl_pct, reason) "
                     "VALUES (?, ?, ?, 'entry', ?, ?, ?, ?, ?, NULL, ?)",
                     (timestamp.isoformat(), symbol, side, float(expected_price),
-                     float(fill_price), int(qty), float(signal_score), float(slip), reason),
+                     float(fill_price), float(qty), float(signal_score), float(slip), reason),
                 )
                 self.db.conn.commit()
         except Exception as e:
@@ -134,7 +134,7 @@ class TradeMetrics:
         side: str,
         expected_price: float,
         fill_price: float,
-        qty: int,
+        qty: float,
         exit_reason: str,
         pnl_pct: float,
         vix_close: float | None = None,
@@ -148,7 +148,7 @@ class TradeMetrics:
                     " signal_score, slippage_bps, pnl_pct, reason, vix_close) "
                     "VALUES (?, ?, ?, 'exit', ?, ?, ?, NULL, ?, ?, ?, ?)",
                     (timestamp.isoformat(), symbol, side, float(expected_price),
-                     float(fill_price), int(qty), float(slip), float(pnl_pct), exit_reason,
+                     float(fill_price), float(qty), float(slip), float(pnl_pct), exit_reason,
                      float(vix_close) if vix_close is not None else None),
                 )
                 self.db.conn.commit()
