@@ -1102,16 +1102,11 @@ class ForexTrendRunner:
         if _within_pre_close_buffer(now, self._pre_close_buffer_minutes):
             return
 
-        # News gate: same as base entries.
-        if self._news_gate is not None:
-            blocked, event = self._news_gate.should_block(now)
-            if blocked:
-                logger.info(
-                    "ForexTrendRunner: %s news gate active (%s) — addon skipped",
-                    symbol, event,
-                )
-                return
-
+        # Price-trigger check runs BEFORE the news gate so the "addon skipped"
+        # log only fires when an add-on was actually eligible. Order matches
+        # BTC runner. Previously the news-gate check came first and the log
+        # spammed every monitor tick for any open position with no addon yet,
+        # regardless of whether the price had moved enough.
         try:
             current_price = self._get_current_price(symbol)
         except Exception as exc:
@@ -1138,6 +1133,16 @@ class ForexTrendRunner:
             threshold_atr=self._sop_threshold_atr,
         ):
             return
+
+        # News gate: same as base entries.
+        if self._news_gate is not None:
+            blocked, event = self._news_gate.should_block(now)
+            if blocked:
+                logger.info(
+                    "ForexTrendRunner: %s news gate active (%s) — addon skipped",
+                    symbol, event,
+                )
+                return
 
         params = self._pair_params[symbol]
         base_size_pct = float(params.get("position_size_pct", 0.05))

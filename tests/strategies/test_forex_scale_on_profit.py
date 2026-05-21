@@ -240,6 +240,76 @@ def test_addon_market_closed_no_fire(tmp_db_path):
     assert runner._positions["GBPJPY.sim"].get("addon") is None
 
 
+def test_news_gate_only_logs_skip_when_price_trigger_met(tmp_db_path, caplog):
+    """The 'news gate active — addon skipped' log must only fire when an
+    add-on was actually eligible (price >= entry + N*ATR). Previously the
+    news-gate check ran BEFORE the price-trigger check, so the log spammed
+    every monitoring tick for any open position with no addon yet, regardless
+    of whether the price had moved enough to justify scaling up.
+    """
+    import logging
+    runner = _make_runner(tmp_db_path, sop_enabled=True)
+    _seed_open_position(runner, "GBPJPY.sim", entry_price=150.0,
+                        entry_atr_price=1.0)
+    # +0.16 above entry — nowhere near the +1.0 ATR threshold (151.0).
+    # Matches the live USDJPY scenario that surfaced this bug.
+    runner._get_current_price = lambda sym: 150.16
+
+    # Inject a news gate that blocks everything.
+    blocking_gate = MagicMock()
+    blocking_gate.should_block.return_value = (True, "Test High-Impact Event")
+    runner._news_gate = blocking_gate
+
+    caplog.set_level(logging.INFO, logger="src.strategies.forex_runner")
+    with patch("src.strategies.forex_runner._is_forex_market_open",
+               return_value=True):
+        runner._check_scale_on_profit_for("GBPJPY.sim")
+
+    skip_logs = [
+        r for r in caplog.records
+        if "addon skipped" in r.getMessage() and "news gate" in r.getMessage()
+    ]
+    assert not skip_logs, (
+        f"News-gate skip log fired for an addon that wasn't even eligible "
+        f"by the price trigger. Logs: {[r.getMessage() for r in skip_logs]}"
+    )
+    assert runner._positions["GBPJPY.sim"].get("addon") is None
+
+
+def test_news_gate_logs_skip_when_price_trigger_met_and_gate_blocks(
+    tmp_db_path, caplog,
+):
+    """Complement of the above: when the price IS above the trigger AND the
+    news gate blocks, the log SHOULD fire — that's a legitimate 'we would
+    have added but news stopped us' event the operator wants to see.
+    """
+    import logging
+    runner = _make_runner(tmp_db_path, sop_enabled=True)
+    _seed_open_position(runner, "GBPJPY.sim", entry_price=150.0,
+                        entry_atr_price=1.0)
+    # +1.5 ATR profit — well above the +1.0 trigger.
+    runner._get_current_price = lambda sym: 151.5
+
+    blocking_gate = MagicMock()
+    blocking_gate.should_block.return_value = (True, "FOMC Rate Decision")
+    runner._news_gate = blocking_gate
+
+    caplog.set_level(logging.INFO, logger="src.strategies.forex_runner")
+    with patch("src.strategies.forex_runner._is_forex_market_open",
+               return_value=True):
+        runner._check_scale_on_profit_for("GBPJPY.sim")
+
+    skip_logs = [
+        r for r in caplog.records
+        if "addon skipped" in r.getMessage() and "news gate" in r.getMessage()
+    ]
+    assert len(skip_logs) == 1, (
+        f"Expected exactly one 'news gate ... addon skipped' log, got "
+        f"{len(skip_logs)}: {[r.getMessage() for r in skip_logs]}"
+    )
+    assert runner._positions["GBPJPY.sim"].get("addon") is None
+
+
 def test_addon_disabled_pair_no_fire(tmp_db_path):
     """A pair flagged via disable_pair must not get addons either."""
     runner = _make_runner(tmp_db_path, sop_enabled=True)
