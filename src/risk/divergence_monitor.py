@@ -87,11 +87,14 @@ def _r1_pnl_pace(conn: sqlite3.Connection, cfg: DivergenceConfig
                  ) -> list[DivergenceFinding]:
     end_dt = datetime.fromisoformat(cfg.as_of)
     start_dt = end_dt - timedelta(days=30)
+    # close_time is ISO ('2026-05-21T16:30:08+00:00'); as_of is bare date.
+    # Compare against next-day boundary to capture all of as_of's closes.
+    end_cutoff = (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     rows = _safe_fetchall(
         conn,
         "SELECT symbol, net_pnl FROM closed_trades "
-        "WHERE close_time >= ? AND close_time <= ?",
-        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+        "WHERE close_time >= ? AND close_time < ?",
+        (start_dt.strftime("%Y-%m-%d"), end_cutoff),
     )
     by_bot: dict[str, float] = defaultdict(float)
     for r in rows:
@@ -200,11 +203,12 @@ def _r4_trade_freq(conn: sqlite3.Connection, cfg: DivergenceConfig
                    ) -> list[DivergenceFinding]:
     end_dt = datetime.fromisoformat(cfg.as_of)
     start_dt = end_dt - timedelta(days=30)
+    end_cutoff = (end_dt + timedelta(days=1)).strftime("%Y-%m-%d")
     rows = _safe_fetchall(
         conn,
         "SELECT symbol, COUNT(*) AS n FROM closed_trades "
-        "WHERE close_time >= ? AND close_time <= ? GROUP BY symbol",
-        (start_dt.strftime("%Y-%m-%d"), cfg.as_of),
+        "WHERE close_time >= ? AND close_time < ? GROUP BY symbol",
+        (start_dt.strftime("%Y-%m-%d"), end_cutoff),
     )
     by_bot: dict[str, int] = defaultdict(int)
     for r in rows:

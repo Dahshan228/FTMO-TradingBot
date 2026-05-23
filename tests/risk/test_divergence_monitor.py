@@ -115,6 +115,32 @@ def test_evaluate_floor_proximity_fires_when_close(tmp_path):
     assert r5[0].severity in ("warn", "alert")
 
 
+def test_evaluate_includes_same_day_close_with_iso_timestamp(tmp_path):
+    """close_time is full ISO ('2026-05-15T16:30:08+00:00'); as_of is the
+    bare date '2026-05-15'. R1 and R4 must still count that trade."""
+    from src.risk.divergence_monitor import evaluate
+    db_path = tmp_path / "t.db"
+    _seed_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO closed_trades VALUES (?, 'US500.sim', 'long', "
+        "'2026-05-12T09:30:00+00:00', '2026-05-15T16:30:08+00:00', "
+        "7400, 7410, 6.3, 63.0, 0.0, 0.0, 63.0, '2026-05-15')",
+        (7777,),
+    )
+    conn.commit()
+    conn.close()
+    findings = evaluate(str(db_path), _cfg(), mt5_mod=None)
+    eq_r1 = [f for f in findings if f.rule == "R1" and f.bot == "equity"]
+    eq_r4 = [f for f in findings if f.rule == "R4" and f.bot == "equity"]
+    assert eq_r1, "expected R1 for equity"
+    assert eq_r1[0].observed == pytest.approx(63.0), (
+        f"same-day equity close should be counted; got {eq_r1[0].observed}"
+    )
+    assert eq_r4, "expected R4 for equity"
+    assert eq_r4[0].observed == pytest.approx(1.0)
+
+
 def test_evaluate_swap_drift_when_btc_trade_seeded(tmp_path):
     from src.risk.divergence_monitor import evaluate
     db_path = tmp_path / "t.db"
