@@ -64,8 +64,23 @@ def backtest_btc_trend(
     atr_stop_mult: float = 3.0,
     cost_round_trip_bps: float = 10.0,
     slippage_bps_per_side: float = 5.0,
+    swap_pct_per_day: float = 0.0,
 ) -> dict:
     """Backtest the BTC trend strategy on daily bars.
+
+    Used by both BTC and forex bots — golden-cross primitive shared via
+    ``scripts.combined_backtest``.
+
+    Args:
+        swap_pct_per_day: Daily overnight financing rate as a SIGNED decimal
+            fraction applied to the position notional on every held day
+            (including the exit day, excluding the entry day — matches FTMO
+            rollover behaviour). POSITIVE = cost (drag on PnL, e.g. BTC long
+            at ``+0.00072`` = -0.072%/day). NEGATIVE = income (carry credit
+            to PnL, e.g. JPY-cross long at ``-0.00005`` = +0.005%/day from
+            positive interest differential). Default 0 disables swap
+            modeling for back-compat with callers that absorb swap in their
+            live-degradation multiplier.
 
     Returns aggregated metrics + per-trade list + equity curve.
     """
@@ -104,6 +119,9 @@ def backtest_btc_trend(
             # exit double-counts every prior day's MTM, biasing CAGR/Sharpe
             # up on winning trades and down on losing ones.
             stop_price = entry_price * (1 - atr_stop_mult * atr[entry_idx])
+            # Daily overnight swap on the bar where the position was open.
+            # Positive rate = drag, negative = income (see docstring).
+            swap_drag = swap_pct_per_day * position_size_pct
             if low[i] < stop_price:
                 # Close at stop. Marginal return = stop_price vs yesterday's
                 # close (last MTM reference point).
@@ -111,6 +129,7 @@ def backtest_btc_trend(
                 equity_change = (
                     marginal_ret * position_size_pct
                     - cost_one_way * position_size_pct
+                    - swap_drag
                 )
                 equity.append(equity[-1] * (1 + equity_change))
                 trades.append({
@@ -127,6 +146,7 @@ def backtest_btc_trend(
                 equity_change = (
                     marginal_ret * position_size_pct
                     - cost_one_way * position_size_pct
+                    - swap_drag
                 )
                 equity.append(equity[-1] * (1 + equity_change))
                 trades.append({
@@ -137,9 +157,10 @@ def backtest_btc_trend(
                 })
                 pos = 0
             else:
-                # Hold — apply daily MTM
+                # Hold — apply daily MTM and overnight swap.
                 daily_ret = (cur_close - prev_close) / prev_close
-                equity.append(equity[-1] * (1 + daily_ret * position_size_pct))
+                equity_change = daily_ret * position_size_pct - swap_drag
+                equity.append(equity[-1] * (1 + equity_change))
 
     equity_arr = np.array(equity)
     n_days = len(equity_arr)

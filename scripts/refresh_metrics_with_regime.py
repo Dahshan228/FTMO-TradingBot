@@ -45,6 +45,7 @@ from src.model.train import (
 )
 from src.model.run_training import _clone_config_for_backtest, _simple_atr
 from src.model.validate import run_promotion_gate
+from src.risk.swap_rates import EQUITY_SWAP_PCT_PER_DAY
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -210,6 +211,7 @@ def main() -> None:
             slippage_atr_ref_pct=float(bt_section.get("slippage_atr_ref_pct", 0.01)),
             slippage_max_multiplier=float(bt_section.get("slippage_max_multiplier", 5.0)),
             regimes=test_regimes.iloc[:n_rows].reset_index(drop=True),
+            swap_pct_per_day=EQUITY_SWAP_PCT_PER_DAY,
         )
         m = _exec_backtest_to_fold_metrics(result)
         m["test_year"] = int(fold["test_year"])

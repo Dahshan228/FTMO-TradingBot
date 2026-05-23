@@ -1,0 +1,31 @@
+====================================================================================
+CAP-vs-ADDON BINDING SIMULATION
+====================================================================================
+Window: 2013-01-01 -> 2026-05-23  (12.9 years)
+Initial equity: $200,000   Cap variants tested: 75.0%, 82.5%, 90.0%, 100.0%
+Equity bot exposure model: constant 30% (conservative upper bound)
+
+--- Addon-attempt event counts (total addons triggered, before cap test) ---
+  btc                     :    99
+  forex.CHFJPY            :    70
+  forex.GBPJPY            :    84
+  forex.USDJPY            :    86
+  TOTAL                   :   339
+
+--- Block frequency by cap value ---
+     Cap |  Allowed |  Blocked |   Block %
+   75.0% |       61 |      278 |    82.01%
+   82.5% |       66 |      273 |    80.53%
+   90.0% |       71 |      268 |    79.06%
+  100.0% |       72 |      267 |    78.76%
+
+--- Annual income captured at each cap ($200K equity, 60% live mult, 80% split) ---
+     Cap |    Total addon PnL |    Annual income |    Delta vs 0.75
+   75.0% |          +23.0623% | $         1,716/yr | $            +0/yr
+   82.5% |          +23.6254% | $         1,758/yr | $           +42/yr
+   90.0% |          +23.8239% | $         1,772/yr | $           +57/yr
+  100.0% |          +23.5494% | $         1,752/yr | $           +36/yr
+
+--- Unblocked simulation max exposure (no cap enforced) ---
+  Max concurrent exposure observed: 105.00%
+  Days above 75% / 82.5% / 90% / 100%: 1274 / 895 / 379 / 173  (of 4713 bars)

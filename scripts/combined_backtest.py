@@ -52,6 +52,10 @@ import pandas as pd
 import yfinance as yf
 
 from src.config import load_config
+from src.risk.swap_rates import (
+    BTC_SWAP_PCT_PER_DAY,
+    FOREX_JPY_CARRY_PCT_PER_DAY_ESTIMATE,
+)
 from src.strategies.btc_trend import backtest_btc_trend
 
 logging.basicConfig(
@@ -237,6 +241,7 @@ def run_btc_backtest(start: str = "2013-01-01") -> tuple[pd.Series, pd.Series]:
         atr_stop_mult=BTC_CONFIG["atr_mult"],
         cost_round_trip_bps=BTC_CONFIG["cost_round_trip_bps"],
         slippage_bps_per_side=BTC_CONFIG["slippage_bps_per_side"],
+        swap_pct_per_day=BTC_SWAP_PCT_PER_DAY,
     )
     rets = daily_returns_from_equity_curve(
         result["equity_curve"], pd.DatetimeIndex(bars["timestamp"]),
@@ -263,6 +268,10 @@ def run_forex_backtest(start: str = "2013-01-01") -> tuple[pd.Series, dict, pd.S
     pair_summary = {}
     for cfg in FOREX_PAIRS:
         bars = fetch_yfinance(cfg["yf_symbol"], start=start)
+        # JPY-cross long = positive carry (long high-rate currency / short JPY).
+        # Negate the magnitude constant: the function's convention is positive=cost,
+        # so negative encodes income. Blended estimate used for all 3 pairs;
+        # per-pair refinement requires per-symbol live-swap measurement.
         result = backtest_btc_trend(
             bars,
             position_size_pct=cfg["size_pct"],
@@ -271,6 +280,7 @@ def run_forex_backtest(start: str = "2013-01-01") -> tuple[pd.Series, dict, pd.S
             atr_stop_mult=cfg["atr_mult"],
             cost_round_trip_bps=FOREX_COSTS["cost_round_trip_bps"],
             slippage_bps_per_side=FOREX_COSTS["slippage_bps_per_side"],
+            swap_pct_per_day=-FOREX_JPY_CARRY_PCT_PER_DAY_ESTIMATE,
         )
         rets = daily_returns_from_equity_curve(
             result["equity_curve"], pd.DatetimeIndex(bars["timestamp"]),

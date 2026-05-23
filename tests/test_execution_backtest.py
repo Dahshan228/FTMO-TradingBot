@@ -610,3 +610,87 @@ def test_partial_trade_total_cost_equals_full_close_cost():
         f"Partial-path total cost ({total_cost_a:.6f}) != full-close cost "
         f"({total_cost_b:.6f}). Entry slippage may be double-charged."
     )
+
+
+# ---------------------------------------------------------------------------
+# Swap modeling (equity bot US500 long; per-day rate × calendar days held)
+# ---------------------------------------------------------------------------
+
+
+def test_swap_zero_is_backward_compatible():
+    """Default swap_pct_per_day=0 produces no swap_cost field bias on PnL."""
+    prices, signals, atr = _trending_up_data()
+    cfg = _make_config()
+    result = run_backtest(prices, signals, atr, cfg)
+    assert len(result.trades) > 0
+    for t in result.trades:
+        # Either field absent (legacy) or zero — both indicate no swap charged.
+        assert t.get("swap_cost", 0.0) == 0.0
+
+
+def test_swap_applied_to_long_holds():
+    """Non-zero swap rate subtracts (days_held × rate) from PnL per trade."""
+    prices, signals, atr = _trending_up_data()
+    cfg = _make_config()
+    no_swap = run_backtest(prices, signals, atr, cfg, swap_pct_per_day=0.0)
+    with_swap = run_backtest(prices, signals, atr, cfg, swap_pct_per_day=0.001)
+
+    # Match trades by entry_bar so we compare apples to apples.
+    by_bar_no = {t["entry_bar"]: t for t in no_swap.trades}
+    by_bar_with = {t["entry_bar"]: t for t in with_swap.trades}
+    common_bars = set(by_bar_no) & set(by_bar_with)
+    assert common_bars, "trade sets must overlap for comparison"
+
+    for bar in common_bars:
+        a = by_bar_no[bar]
+        b = by_bar_with[bar]
+        days = max(0, (b["exit_time"].date() - b["entry_time"].date()).days)
+        expected_swap = 0.001 * days
+        assert b["swap_cost"] == pytest.approx(expected_swap, abs=1e-9)
+        # PnL with swap must be exactly swap_cost lower than without.
+        assert b["pnl"] == pytest.approx(a["pnl"] - expected_swap, abs=1e-9)
+
+
+def test_swap_cost_field_separate_from_transaction_cost():
+    """trade['cost'] retains spread+slippage semantics; swap is in swap_cost."""
+    prices, signals, atr = _trending_up_data()
+    cfg = _make_config()
+    res = run_backtest(prices, signals, atr, cfg, swap_pct_per_day=0.001,
+                       cost_bps=10.0, slippage_bps=2.0, slippage_atr_scale=0.0)
+    assert len(res.trades) > 0
+    # cost = round-trip transaction cost (10 + 2*2 = 14 bps = 0.0014)
+    expected_cost = (10.0 + 2.0 * 2.0) / 10_000.0
+    for t in res.trades:
+        assert t["cost"] == pytest.approx(expected_cost, abs=1e-9)
+        assert "swap_cost" in t
+
+
+def test_swap_calendar_days_held_calculation():
+    """Calendar days held = (exit_date - entry_date).days, not bar count."""
+    # 5 business days with explicit dates; force entry day 1, exit day 5.
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    close = pd.Series([100.0, 100.5, 101.0, 101.5, 102.0, 102.5, 103.0,
+                       103.5, 104.0, 104.5])
+    prices = pd.DataFrame({
+        "timestamp": dates, "open": close, "high": close + 0.2,
+        "low": close - 0.2, "close": close,
+        "volume": np.full(10, 1_000_000),
+    })
+    signals = pd.Series([0.9] * 10, index=dates)
+    atr = pd.Series(np.full(10, 1.0), index=dates)
+
+    cfg = _make_config()
+    cfg["execution"]["time_stop_bars"] = 4  # force exit after 4 bars
+    cfg["execution"]["cooldown_bars"] = 0
+    cfg["execution"]["atr_stop_loss_mult"] = 100.0
+    cfg["execution"]["atr_take_profit_mult"] = 100.0
+    cfg["execution"]["trailing_stop_pct"] = 1.0
+
+    res = run_backtest(prices, signals, atr, cfg, swap_pct_per_day=0.001,
+                       cost_bps=0.0, slippage_bps=0.0)
+    assert len(res.trades) >= 1
+    first = res.trades[0]
+    # First trade should hold 4 bdays — verify calendar-day-delta matches.
+    days = (first["exit_time"].date() - first["entry_time"].date()).days
+    assert first["swap_cost"] == pytest.approx(0.001 * days, abs=1e-9)
+    assert days >= 4  # spans at least the 4 business days held

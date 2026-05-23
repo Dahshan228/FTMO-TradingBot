@@ -17,6 +17,35 @@ class BacktestResult:
     summary: dict                  # total_return, sharpe, max_drawdown, win_rate, profit_factor, num_trades
 
 
+def _swap_cost_for_trade(trade: dict, swap_pct_per_day: float) -> float:
+    """Calendar-days-held × daily swap rate for a closed trade.
+
+    Sign convention: POSITIVE rate = cost (subtracted from PnL); NEGATIVE
+    rate = income (added back to PnL via negative subtraction). Zero
+    disables swap modeling.
+
+    Applied symmetrically to long and short. The live-measured equity rate
+    (0.0098%/day per ``src/risk/swap_rates.py``) is on long positions; shorts
+    typically receive a small positive carry net of broker spread, so this
+    is mildly pessimistic on the short side. Equity bot's historical
+    direction skew is small enough (3-class signal with bull-market label
+    bias) that the asymmetry is in the noise.
+
+    Returns 0.0 when rate is exactly zero or trade timestamps are missing.
+    """
+    if swap_pct_per_day == 0:
+        return 0.0
+    entry_time = trade.get("entry_time")
+    exit_time = trade.get("exit_time")
+    if entry_time is None or exit_time is None:
+        return 0.0
+    try:
+        days_held = max(0, (exit_time.date() - entry_time.date()).days)
+    except AttributeError:
+        return 0.0
+    return swap_pct_per_day * days_held
+
+
 def _cost_fraction_for_bar(
     *,
     base_cost_fraction: float,
@@ -64,6 +93,7 @@ def run_backtest(
     slippage_max_multiplier: float = 5.0,
     regimes: pd.Series | None = None,
     force_close_eod: bool = True,
+    swap_pct_per_day: float = 0.0,
 ) -> BacktestResult:
     """Run a backtest by feeding bars through ExecutionEngine.
 
@@ -110,6 +140,14 @@ def run_backtest(
         share the same date. The backtest auto-detects which case applies by
         inspecting whether all bar dates are unique — if so, EOD closes are
         suppressed as redundant.
+    swap_pct_per_day: float
+        Daily overnight financing rate as a decimal fraction (e.g.
+        ``0.000098`` = 0.0098%/day for US500 long; ``0.00072`` for BTC long).
+        Multiplied by calendar days held to compute the swap drag on each
+        closed trade, then subtracted from PnL alongside transaction costs.
+        Default 0 disables swap modeling (back-compat with callers that
+        already absorb swap in their live-degradation multiplier). Use
+        constants in ``src.risk.swap_rates`` to feed this.
     """
     engine = ExecutionEngine(
         config, win_rate=win_rate, avg_win=avg_win, avg_loss=avg_loss,
@@ -213,9 +251,12 @@ def run_backtest(
                     # all legs of a partial sequence, this equals exactly one
                     # full round-trip on the original notional.
                     applied = eod_cost_fraction
-                    trade["pnl"] -= applied
-                    trade["gross_pnl"] = trade["pnl"] + applied
+                    swap_cost = _swap_cost_for_trade(trade, swap_pct_per_day)
+                    total = applied + swap_cost
+                    trade["pnl"] -= total
+                    trade["gross_pnl"] = trade["pnl"] + total
                     trade["cost"] = applied
+                    trade["swap_cost"] = swap_cost
                     pnl_dollars = trade["pnl"] * trade["size"] * equity
                     equity += pnl_dollars
                 _pos_entry_key = None
@@ -284,9 +325,12 @@ def run_backtest(
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
             cost_fraction = full_rt_cost
-            trade["pnl"] -= cost_fraction
-            trade["gross_pnl"] = trade["pnl"] + cost_fraction
+            swap_cost = _swap_cost_for_trade(trade, swap_pct_per_day)
+            total = cost_fraction + swap_cost
+            trade["pnl"] -= total
+            trade["gross_pnl"] = trade["pnl"] + total
             trade["cost"] = cost_fraction
+            trade["swap_cost"] = swap_cost
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
 
@@ -349,9 +393,12 @@ def run_backtest(
         new_log_len = len(engine.trade_log)
         for trade in engine.trade_log[prev_log_len:new_log_len]:
             applied = eod_full_rt_cost
-            trade["pnl"] -= applied
-            trade["gross_pnl"] = trade["pnl"] + applied
+            swap_cost = _swap_cost_for_trade(trade, swap_pct_per_day)
+            total = applied + swap_cost
+            trade["pnl"] -= total
+            trade["gross_pnl"] = trade["pnl"] + total
             trade["cost"] = applied
+            trade["swap_cost"] = swap_cost
             pnl_dollars = trade["pnl"] * trade["size"] * equity
             equity += pnl_dollars
         # Update last bar equity
