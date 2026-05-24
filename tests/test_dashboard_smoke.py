@@ -184,6 +184,45 @@ def test_dashboard_diagnostics_expander_includes_all_sections(tmp_path, monkeypa
     assert "Log Tail" in text
 
 
+def test_dashboard_maintenance_panel_renders(tmp_path, monkeypatch):
+    """The Maintenance Status panel must surface inactivity / model-age /
+    runway cards so the operator sees the same state the Discord alerts
+    are reacting to."""
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+    at.run()
+
+    assert not at.exception, f"Dashboard raised: {at.exception}"
+    text = _all_text(at)
+    assert "Maintenance Status" in text
+    assert "FTMO Inactivity" in text
+    assert "Production model age" in text
+    assert "Calendar runway" in text
+
+
+def test_dashboard_inactivity_card_shows_urgent_at_29_days(tmp_path, monkeypatch):
+    """A 29-day-old last trade with no open positions surfaces URGENT badge."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    at = _make_app(tmp_path, monkeypatch, seed=True)
+    # Seed an old close_time directly into closed_trades
+    db = Database(str(tmp_path / "smoke.db"))
+    old = (_dt.now(_tz.utc) - _td(days=29)).isoformat()
+    db.conn.execute(
+        "INSERT INTO closed_trades (position_id, symbol, side, open_time, "
+        "close_time, open_price, close_price, volume, profit, commission, "
+        "swap, net_pnl, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (5555, "BTCUSD.sim", "long", old, old, 70000, 70100, 0.1, 10.0, -1.0, 0.0, 9.0, old),
+    )
+    # Also remove the seeded fresh trade so the MAX query finds the old one
+    db.conn.execute("DELETE FROM closed_trades WHERE position_id != 5555")
+    db.close()
+
+    at.run()
+    assert not at.exception
+    text = _all_text(at)
+    assert "URGENT" in text
+    assert "29 days idle" in text or "29 day" in text
+
+
 def test_dashboard_divergence_panel_renders_without_exception(tmp_path, monkeypatch):
     """The new divergence panel calls into divergence_monitor.evaluate which
     queries the DB. Must render without exception on a freshly-seeded DB

@@ -3738,3 +3738,122 @@ class TestStartupCalendarCatchUp:
         ):
             # Must not raise.
             loop._maybe_refresh_calendar_on_startup()
+
+
+class TestInactivityCheck:
+    """Daily inactivity check fires Discord alert at FTMO 30-day timer thresholds."""
+
+    def _make_loop(self, tmp_path):
+        config = _make_config()
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        return LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+        )
+
+    def test_fires_alert_when_last_trade_is_22_days_old(self, tmp_path):
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        loop = self._make_loop(tmp_path)
+        # Seed closed_trades with a 22-day-old close
+        now = _dt.now(_tz.utc)
+        old = (now - _td(days=22)).isoformat()
+        loop._state._db.conn.execute(
+            "INSERT INTO closed_trades (position_id, symbol, side, open_time, "
+            "close_time, open_price, close_price, volume, profit, commission, "
+            "swap, net_pnl, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "BTCUSD.sim", "long", old, old, 70000, 70100, 0.1, 10.0, -1.0, 0.0, 9.0, old),
+        )
+        with patch.object(loop._notifier, "send_error") as send:
+            with patch.object(loop._broker, "get_position", return_value=None):
+                with patch("MetaTrader5.positions_get", side_effect=Exception("no mt5")):
+                    loop._inactivity_check()
+            assert send.call_count == 1
+            args, kwargs = send.call_args
+            assert "22" in args[0]
+            assert kwargs.get("context") == "ftmo_inactivity_warn"
+
+    def test_no_alert_when_position_open(self, tmp_path):
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        loop = self._make_loop(tmp_path)
+        now = _dt.now(_tz.utc)
+        old = (now - _td(days=27)).isoformat()
+        loop._state._db.conn.execute(
+            "INSERT INTO closed_trades (position_id, symbol, side, open_time, "
+            "close_time, open_price, close_price, volume, profit, commission, "
+            "swap, net_pnl, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (2, "BTCUSD.sim", "long", old, old, 70000, 70100, 0.1, 10.0, -1.0, 0.0, 9.0, old),
+        )
+        # Has open position via broker fallback
+        fake_pos = MagicMock(symbol="US500.sim", qty=1.0)
+        with patch.object(loop._broker, "get_position", return_value=fake_pos):
+            with patch("MetaTrader5.positions_get", side_effect=Exception("no mt5")):
+                with patch.object(loop._notifier, "send_error") as send:
+                    loop._inactivity_check()
+                    assert send.call_count == 0
+
+    def test_snapshot_failure_tracks_repeated_failure(self, tmp_path):
+        """Daily snapshot exceptions must promote to Discord via _track_repeated_failure."""
+        loop = self._make_loop(tmp_path)
+        # Force _daily_snapshot to throw inside the inner try (after imports)
+        with patch("scripts.daily_snapshot.run", side_effect=RuntimeError("disk error")):
+            with patch.object(loop, "_track_repeated_failure") as tracker:
+                loop._daily_snapshot()
+                assert tracker.call_count == 1
+                assert tracker.call_args[0][0] == "daily_snapshot"
+                assert "disk error" in tracker.call_args[0][1]
+
+    def test_backup_failure_tracks_repeated_failure(self, tmp_path):
+        loop = self._make_loop(tmp_path)
+        with patch("scripts.backup_state_db.run", side_effect=OSError("no space")):
+            with patch.object(loop, "_track_repeated_failure") as tracker:
+                loop._daily_db_backup()
+                assert tracker.call_count == 1
+                assert tracker.call_args[0][0] == "daily_db_backup"
+
+    def test_model_age_alert_fires_when_stale(self, tmp_path):
+        import os as _os
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        loop = self._make_loop(tmp_path)
+        # Create a stale model file
+        mpath = tmp_path / "model.lgb"
+        mpath.write_bytes(b"x")
+        old = (_dt.now(_tz.utc) - _td(days=120)).timestamp()
+        _os.utime(mpath, (old, old))
+        loop._config["model"]["path"] = str(mpath)
+        with patch.object(loop._notifier, "send_error") as send:
+            loop._maybe_alert_model_age()
+            assert send.call_count == 1
+            assert send.call_args[1]["context"] == "model_age_warning"
+            assert "120" in send.call_args[0][0]
+
+    def test_model_age_no_alert_when_fresh(self, tmp_path):
+        loop = self._make_loop(tmp_path)
+        mpath = tmp_path / "model.lgb"
+        mpath.write_bytes(b"x")  # fresh mtime
+        loop._config["model"]["path"] = str(mpath)
+        with patch.object(loop._notifier, "send_error") as send:
+            loop._maybe_alert_model_age()
+            assert send.call_count == 0
+
+    def test_urgent_severity_at_29_days(self, tmp_path):
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        loop = self._make_loop(tmp_path)
+        now = _dt.now(_tz.utc)
+        old = (now - _td(days=29)).isoformat()
+        loop._state._db.conn.execute(
+            "INSERT INTO closed_trades (position_id, symbol, side, open_time, "
+            "close_time, open_price, close_price, volume, profit, commission, "
+            "swap, net_pnl, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (3, "BTCUSD.sim", "long", old, old, 70000, 70100, 0.1, 10.0, -1.0, 0.0, 9.0, old),
+        )
+        with patch.object(loop._broker, "get_position", return_value=None):
+            with patch("MetaTrader5.positions_get", side_effect=Exception("no mt5")):
+                with patch.object(loop._notifier, "send_error") as send:
+                    loop._inactivity_check()
+                    assert send.call_count == 1
+                    assert send.call_args[1]["context"] == "ftmo_inactivity_urgent"

@@ -479,6 +479,15 @@ class LiveTradingLoop:
             ),
             id="calendar_watchdog",
         )
+        # Daily FTMO inactivity check. Fires shortly after the daily
+        # snapshot so closed_trades is fresh. FTMO terminates accounts
+        # at 30 days idle; this alerts at 20 / 25 / 29 days.
+        scheduler.add_job(
+            self._inactivity_check,
+            CronTrigger(hour=17, minute=15, timezone=self._tz),
+            id="ftmo_inactivity_check",
+            misfire_grace_time=3600,
+        )
         # Heartbeat publishes loop liveness regardless of whether a control bus
         # is configured. Dashboard reads heartbeat_iso freshness to decide
         # is_alive — if heartbeat were gated on control_bus, a deployment
@@ -615,6 +624,10 @@ class LiveTradingLoop:
         # restarts, so the only safe catch-up is here. Idempotent: a no-op
         # when the file's mtime is fresher than last scheduled refresh.
         self._maybe_refresh_calendar_on_startup()
+        # Model-age reminder: operator runs retrain_scheduler.py manually
+        # (per feedback_no_autostart). One-shot startup ping when the
+        # production model is older than the configured threshold.
+        self._maybe_alert_model_age()
 
         if self._order_stream is not None:
             import threading
@@ -3440,6 +3453,75 @@ class LiveTradingLoop:
                     "(equity above both FTMO floors)"
                 )
 
+    def _maybe_alert_model_age(self) -> None:
+        """Send a one-shot Discord nudge if the production model is stale."""
+        from src.model.age_check import model_age_warning
+        try:
+            model_path = self._config.get("model", {}).get("path")
+            if not model_path:
+                return
+            threshold = int(
+                self._config.get("model", {}).get("age_warning_days", 90)
+            )
+            msg = model_age_warning(model_path, now=self._now(), threshold_days=threshold)
+            if msg is None:
+                return
+            self._notifier.send_error(msg, context="model_age_warning")
+        except Exception:
+            logger.exception("model_age_warning check failed")
+
+    def _inactivity_check(self) -> None:
+        """Alert when FTMO 30-day inactivity termination is approaching.
+
+        Aggregates activity across all bots: takes the most recent
+        open_time OR close_time from closed_trades, plus checks for any
+        currently-open positions on the account. Opening a position counts
+        as activity, so a long hold is not flagged.
+        """
+        from src.risk.inactivity import check_inactivity
+        try:
+            row = self._state._db.conn.execute(
+                "SELECT MAX(t) FROM ("
+                "  SELECT MAX(open_time) AS t FROM closed_trades "
+                "  UNION ALL "
+                "  SELECT MAX(close_time) AS t FROM closed_trades"
+                ")"
+            ).fetchone()
+            last_iso = row[0] if row else None
+        except Exception:
+            logger.exception("inactivity_check: closed_trades query failed")
+            return
+        last_dt = None
+        if last_iso:
+            try:
+                last_dt = datetime.fromisoformat(last_iso.replace("Z", "+00:00"))
+            except Exception:
+                logger.warning("inactivity_check: cannot parse %r", last_iso)
+        has_open = False
+        # Prefer MT5's account-wide positions_get (sees BTC/forex/equity
+        # in one call). Fall back to the equity-symbol get_position so
+        # test/mock paths still produce a signal even without MT5.
+        try:
+            import MetaTrader5 as _mt5  # noqa: N813
+            positions = _mt5.positions_get()
+            has_open = bool(positions)
+        except Exception:
+            try:
+                has_open = self._broker.get_position(self._symbol) is not None
+            except Exception:
+                logger.exception("inactivity_check: get_position failed")
+                return
+        alert = check_inactivity(
+            last_activity=last_dt, has_open_positions=has_open, now=self._now()
+        )
+        if alert is None:
+            return
+        context = f"ftmo_inactivity_{alert.severity}"
+        try:
+            self._notifier.send_error(alert.message, context=context)
+        except Exception:
+            logger.exception("notifier failed on inactivity alert")
+
     def _maybe_refresh_calendar_on_startup(self) -> None:
         """Catch up the weekly refresh if it was missed while the bot was off.
 
@@ -3722,6 +3804,7 @@ class LiveTradingLoop:
             import MetaTrader5 as mt5
         except ImportError as e:
             logger.warning("Daily snapshot skipped — import failed: %s", e)
+            self._track_repeated_failure("daily_snapshot", f"ImportError: {e}")
             return
         try:
             # LiveTradingLoop holds the DB via self._state (StateManager);
@@ -3738,6 +3821,10 @@ class LiveTradingLoop:
                 )
             else:
                 logger.warning("Daily snapshot run returned no state: %s", result)
+                self._track_repeated_failure(
+                    "daily_snapshot",
+                    f"run_snapshot returned no state: {result}",
+                )
                 return
 
             mt5_cfg = self._config.get("broker", {}).get("mt5", {})
@@ -3746,12 +3833,17 @@ class LiveTradingLoop:
                     "settings.yaml missing broker.mt5.challenge_initial_balance — "
                     "skipping FTMO stagnation check (would compute against wrong floor)"
                 )
+                self._clear_repeated_failure("daily_snapshot")
                 return
             initial_balance = float(mt5_cfg["challenge_initial_balance"])
             dd_state = ftmo_drawdown_state(db, initial_balance=initial_balance)
             self._maybe_alert_ftmo_stagnation(dd_state)
-        except Exception:
+            self._clear_repeated_failure("daily_snapshot")
+        except Exception as e:
             logger.exception("Daily snapshot failed")
+            self._track_repeated_failure(
+                "daily_snapshot", f"{type(e).__name__}: {e}"
+            )
 
     def _daily_db_backup(self) -> None:
         """Copy trading.db to data/backups/trading_YYYY-MM-DD.db. Best-effort.
@@ -3766,6 +3858,9 @@ class LiveTradingLoop:
             from scripts.backup_state_db import run as run_backup
         except ImportError as exc:
             logger.warning("DB backup skipped — import failed: %s", exc)
+            self._track_repeated_failure(
+                "daily_db_backup", f"ImportError: {exc}"
+            )
             return
         try:
             db_path = _Path(self._config["data"]["db_path"])
@@ -3776,8 +3871,12 @@ class LiveTradingLoop:
                     "State DB backed up to %s (%d bytes); pruned %d old backups",
                     result["dest"], result["size_bytes"], len(result.get("pruned", [])),
                 )
-        except Exception:
+            self._clear_repeated_failure("daily_db_backup")
+        except Exception as e:
             logger.exception("Daily DB backup failed")
+            self._track_repeated_failure(
+                "daily_db_backup", f"{type(e).__name__}: {e}"
+            )
 
     def _maybe_alert_ftmo_stagnation(self, dd_state: dict) -> None:
         """Send a Discord alert if drawdown is in the 8-10% danger band.

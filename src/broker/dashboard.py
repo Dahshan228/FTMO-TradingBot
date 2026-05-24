@@ -751,6 +751,8 @@ def _render_diagnostics(
 ) -> None:
     with st.expander("Diagnostics — open positions, trades, controls, logs",
                      expanded=False):
+        _render_maintenance_status(db, config)
+        st.divider()
         _render_divergence(db, config, starting_equity)
         st.divider()
         _render_open_positions(db, config)
@@ -853,6 +855,164 @@ def _render_command_history(db: Database) -> None:
         st.caption("No commands sent yet.")
         return
     st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+def _render_maintenance_status(db: Database, config: dict) -> None:
+    """Operator-facing maintenance reminders mirroring the Discord alerts.
+
+    Three cards in one row:
+      * FTMO inactivity countdown (30-day rule)
+      * Production model age vs configured threshold
+      * Economic calendar runway in days
+    Severities mirror the alert thresholds in `src/risk/inactivity.py`,
+    `src/model/age_check.py`, and `_refresh_calendar`'s runway alert.
+    """
+    from datetime import date as _date, datetime as _dt, timezone as _tz
+    from pathlib import Path as _Path
+    from src.broker.calendar_updater import calendar_runway_days
+    from src.model.age_check import model_age_warning
+    from src.risk.inactivity import check_inactivity
+
+    st.markdown("##### Maintenance Status")
+
+    color_map = {
+        "ok": "#1f8b4c",
+        "warn": "#d9a700",
+        "critical": "#d97700",
+        "urgent": "#c62828",
+        "unknown": "#777777",
+    }
+
+    def _badge(label: str, severity: str) -> str:
+        color = color_map.get(severity, "#777777")
+        return (
+            f"<span style='display:inline-block;padding:2px 8px;"
+            f"border-radius:4px;background:{color};color:#fff;"
+            f"font-size:0.8em;font-weight:600'>{label}</span>"
+        )
+
+    now = _dt.now(_tz.utc)
+
+    # --- Card 1: FTMO inactivity ---
+    last_iso = None
+    try:
+        row = db.conn.execute(
+            "SELECT MAX(t) FROM ("
+            "  SELECT MAX(open_time) AS t FROM closed_trades "
+            "  UNION ALL "
+            "  SELECT MAX(close_time) AS t FROM closed_trades"
+            ")"
+        ).fetchone()
+        if row and row[0]:
+            last_iso = row[0]
+    except Exception:
+        last_iso = None
+    last_dt = None
+    if last_iso:
+        try:
+            last_dt = _dt.fromisoformat(last_iso.replace("Z", "+00:00"))
+        except Exception:
+            last_dt = None
+    # Open positions across all bots
+    has_open_pos = False
+    try:
+        rows = db.conn.execute(
+            "SELECT value FROM state WHERE "
+            "key LIKE 'mt5_btc:%position%' OR key LIKE 'mt5_forex:position:%'"
+        ).fetchall()
+        for (val,) in rows:
+            if val and val.strip() and val.strip() != "{}":
+                has_open_pos = True
+                break
+    except Exception:
+        pass
+
+    inactivity = check_inactivity(
+        last_activity=last_dt, has_open_positions=has_open_pos, now=now
+    )
+
+    # --- Card 2: Model age ---
+    model_path = (config or {}).get("model", {}).get("path", "")
+    age_threshold = int((config or {}).get("model", {}).get("age_warning_days", 90))
+    model_msg = model_age_warning(model_path, now=now, threshold_days=age_threshold) \
+        if model_path else None
+    model_age_days = None
+    if model_path and _Path(model_path).exists():
+        mtime = _dt.fromtimestamp(_Path(model_path).stat().st_mtime, tz=_tz.utc)
+        model_age_days = (now - mtime).days
+
+    # --- Card 3: Calendar runway ---
+    cal_path = (config or {}).get("news", {}).get("calendar_path", "")
+    runway = calendar_runway_days(cal_path, _date.today()) if cal_path else -1
+    runway_threshold = int(
+        (config or {}).get("news", {}).get("runway_alert_threshold_days", 30)
+    )
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**FTMO Inactivity (30d rule)**")
+        if inactivity is None:
+            badge = _badge("ACTIVE", "ok")
+            if has_open_pos:
+                detail = "Open position counts as activity."
+            elif last_dt:
+                days = (now - last_dt).days
+                detail = f"Last trade {days} day(s) ago."
+            else:
+                detail = "No trades on record yet."
+            st.markdown(f"{badge}<br/>{detail}", unsafe_allow_html=True)
+        else:
+            sev_label = {"warn": "WARN", "critical": "CRITICAL",
+                         "urgent": "URGENT"}[inactivity.severity]
+            badge = _badge(sev_label, inactivity.severity)
+            d = inactivity.days_idle
+            if d is None:
+                detail = "No trades recorded — verify bot activity."
+            else:
+                days_left = max(30 - d, 0)
+                detail = f"{d} days idle. {days_left} day(s) until FTMO terminates account."
+            st.markdown(f"{badge}<br/>{detail}", unsafe_allow_html=True)
+
+    with c2:
+        st.markdown("**Production model age**")
+        if not model_path:
+            st.markdown(f"{_badge('UNKNOWN', 'unknown')}<br/>model.path not set",
+                        unsafe_allow_html=True)
+        elif model_age_days is None:
+            st.markdown(f"{_badge('MISSING', 'urgent')}<br/>{model_path} not found",
+                        unsafe_allow_html=True)
+        else:
+            sev = "urgent" if model_msg else "ok"
+            label = "STALE" if model_msg else "FRESH"
+            detail = (
+                f"{model_age_days}d old (threshold {age_threshold}d)."
+            )
+            if model_msg:
+                detail += " Run scripts.retrain_scheduler."
+            st.markdown(f"{_badge(label, sev)}<br/>{detail}",
+                        unsafe_allow_html=True)
+
+    with c3:
+        st.markdown("**Calendar runway**")
+        if runway < 0:
+            st.markdown(
+                f"{_badge('MISSING', 'urgent')}<br/>"
+                f"Calendar file missing or empty.",
+                unsafe_allow_html=True,
+            )
+        elif runway < runway_threshold:
+            st.markdown(
+                f"{_badge('LOW', 'warn')}<br/>"
+                f"{runway} day(s) of forward coverage "
+                f"(refresh below {runway_threshold}d).",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f"{_badge('OK', 'ok')}<br/>"
+                f"{runway} day(s) of forward coverage.",
+                unsafe_allow_html=True,
+            )
 
 
 def _render_divergence(db: Database, config: dict, starting_equity: float) -> None:
