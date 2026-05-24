@@ -3653,3 +3653,88 @@ class TestEquityIntentWrite:
         intent = json.loads(loop._state.get_state("last_intent"))
         assert intent["direction"] == "flat"
         assert "insufficient" in intent["reason"].lower()
+
+
+class TestStartupCalendarCatchUp:
+    """LiveTradingLoop catches up a missed Sunday calendar refresh on startup.
+
+    APScheduler does not replay missed cron fires when the scheduler is
+    started, so a bot that was off Sunday 18:00 ET would silently load a
+    stale calendar. `_maybe_refresh_calendar_on_startup` closes that hole.
+    """
+
+    def _make_loop_with_cal(self, tmp_path, calendar_path: str, updater):
+        config = _make_config()
+        config["news"]["calendar_path"] = calendar_path
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate(calendar_path, 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            calendar_updater=updater,
+        )
+        return loop
+
+    def test_calls_refresh_when_mtime_is_stale(self, tmp_path):
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo
+        import os as _os
+        cal_path = tmp_path / "cal.json"
+        cal_path.write_text("[]")
+        # Set mtime far in the past so missed_scheduled_refresh returns True.
+        old_ts = _dt(2020, 1, 1, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        _os.utime(cal_path, (old_ts, old_ts))
+
+        updater = MagicMock()
+        updater.update.return_value = 1  # nonzero so notifier.send_error path skipped
+        loop = self._make_loop_with_cal(tmp_path, str(cal_path), updater)
+
+        with patch.object(loop, "_refresh_calendar") as refresh:
+            loop._maybe_refresh_calendar_on_startup()
+            assert refresh.call_count == 1
+
+    def test_skips_refresh_when_mtime_is_fresh(self, tmp_path):
+        """If the file was just rewritten (e.g., Sunday cron fired), don't repeat."""
+        cal_path = tmp_path / "cal.json"
+        cal_path.write_text("[]")
+        # Fresh mtime (now) — refresh should be skipped.
+        updater = MagicMock()
+        loop = self._make_loop_with_cal(tmp_path, str(cal_path), updater)
+
+        with patch.object(loop, "_refresh_calendar") as refresh:
+            loop._maybe_refresh_calendar_on_startup()
+            assert refresh.call_count == 0
+
+    def test_no_op_when_calendar_updater_is_none(self, tmp_path):
+        config = _make_config()
+        db = Database(str(tmp_path / "t.db"))
+        db.create_tables()
+        loop = LiveTradingLoop(
+            config=config,
+            broker=MockAdapter(equity=100_000),
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            # no calendar_updater
+        )
+        # Should not raise even with no updater configured.
+        loop._maybe_refresh_calendar_on_startup()
+
+    def test_swallows_exceptions_so_startup_completes(self, tmp_path):
+        """A broken calendar must not abort bot startup."""
+        cal_path = tmp_path / "cal.json"
+        cal_path.write_text("[]")
+        updater = MagicMock()
+        loop = self._make_loop_with_cal(tmp_path, str(cal_path), updater)
+
+        with patch(
+            "src.broker.live_loop.missed_scheduled_refresh",
+            side_effect=RuntimeError("disk error"),
+        ):
+            # Must not raise.
+            loop._maybe_refresh_calendar_on_startup()

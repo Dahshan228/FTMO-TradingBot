@@ -19,8 +19,9 @@ import json
 import logging
 import os
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,42 @@ class StaticFileProvider(CalendarProvider):
                 normalized["event"] = normalize_event_name(normalized["event"])
             events.append(normalized)
         return events
+
+
+def missed_scheduled_refresh(
+    path: str,
+    now: datetime | None = None,
+    refresh_dow: int = 6,
+    refresh_hour: int = 18,
+    tz: ZoneInfo | None = None,
+) -> bool:
+    """Return True if the calendar's mtime is older than the most recent scheduled refresh.
+
+    Proxies "did the Sunday 18:00 cron job actually fire?" via file mtime.
+    Successful refreshes write the file (`update()` -> tmp + os.replace),
+    so a missed weekly run leaves an older mtime than the most recent
+    scheduled fire time. Callers use this on bot startup to detect a
+    missed refresh and run it now -- APScheduler does not replay missed
+    cron triggers across restarts.
+
+    `refresh_dow` follows `datetime.weekday()` (Mon=0..Sun=6); defaults
+    match the `live_loop` cron (`day_of_week='sun', hour=18`).
+    """
+    p = Path(path)
+    if not p.exists():
+        return True
+    z = tz or ZoneInfo("America/New_York")
+    ref = now if now is not None else datetime.now(z)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=z)
+    days_back = (ref.weekday() - refresh_dow) % 7
+    last_refresh_dt = (ref - timedelta(days=days_back)).replace(
+        hour=refresh_hour, minute=0, second=0, microsecond=0
+    )
+    if last_refresh_dt > ref:
+        last_refresh_dt -= timedelta(days=7)
+    mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=z)
+    return mtime < last_refresh_dt
 
 
 def calendar_runway_days(path: str, now_date: date) -> int:

@@ -3,16 +3,19 @@ from __future__ import annotations
 """Tests for src/broker/calendar_updater.py — gov-direct economic calendar refresh."""
 
 import json
+import os
 import tempfile
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from src.broker.calendar_updater import (
     CalendarUpdater,
     merge_events,
+    missed_scheduled_refresh,
     normalize_event_name,
 )
 
@@ -161,3 +164,65 @@ class TestCalendarUpdater:
         assert path.exists()
         saved = json.loads(path.read_text())
         assert saved[0]["event"] == "CPI"
+
+
+class TestMissedScheduledRefresh:
+    """`missed_scheduled_refresh` proxies "did Sunday 18:00 cron fire?" via file mtime.
+
+    The weekly cron writes the file via update() -> tmp + os.replace, so a
+    refresh that ran on schedule leaves a fresh mtime; a refresh that the
+    bot missed (because it was off Sunday 18:00) leaves an older mtime.
+    """
+    TZ = ZoneInfo("America/New_York")
+
+    def _set_mtime(self, path: Path, dt: datetime) -> None:
+        ts = dt.timestamp()
+        os.utime(path, (ts, ts))
+
+    def test_returns_true_when_file_missing(self, tmp_path):
+        path = tmp_path / "missing.json"
+        now = datetime(2026, 5, 25, 9, 0, tzinfo=self.TZ)  # Mon 9am ET
+        assert missed_scheduled_refresh(str(path), now=now) is True
+
+    def test_returns_true_when_mtime_before_last_sunday_1800(self, tmp_path):
+        path = tmp_path / "calendar.json"
+        path.write_text("[]")
+        # Mon 2026-05-25 9am ET: last Sun 18:00 = 2026-05-24 18:00 ET
+        # Set mtime to Sun 2026-05-24 12:00 ET -- earlier than 18:00 trigger.
+        self._set_mtime(path, datetime(2026, 5, 24, 12, 0, tzinfo=self.TZ))
+        now = datetime(2026, 5, 25, 9, 0, tzinfo=self.TZ)
+        assert missed_scheduled_refresh(str(path), now=now) is True
+
+    def test_returns_false_when_mtime_after_last_sunday_1800(self, tmp_path):
+        path = tmp_path / "calendar.json"
+        path.write_text("[]")
+        # mtime = Sun 2026-05-24 18:30 ET -- after 18:00 trigger.
+        self._set_mtime(path, datetime(2026, 5, 24, 18, 30, tzinfo=self.TZ))
+        now = datetime(2026, 5, 25, 9, 0, tzinfo=self.TZ)
+        assert missed_scheduled_refresh(str(path), now=now) is False
+
+    def test_handles_today_being_sunday_before_1800(self, tmp_path):
+        """If today is Sunday 17:59, the most recent trigger is LAST Sunday 18:00."""
+        path = tmp_path / "calendar.json"
+        path.write_text("[]")
+        # Today = Sun 2026-05-24 17:00 ET (before the 18:00 cron)
+        # mtime = last Sun 2026-05-17 17:00 ET -- older than last week's 18:00
+        self._set_mtime(path, datetime(2026, 5, 17, 17, 0, tzinfo=self.TZ))
+        now = datetime(2026, 5, 24, 17, 0, tzinfo=self.TZ)
+        assert missed_scheduled_refresh(str(path), now=now) is True
+
+    def test_handles_today_being_sunday_after_1800(self, tmp_path):
+        """If today is Sunday 19:00 and refresh ran today, no missed refresh."""
+        path = tmp_path / "calendar.json"
+        path.write_text("[]")
+        self._set_mtime(path, datetime(2026, 5, 24, 18, 30, tzinfo=self.TZ))
+        now = datetime(2026, 5, 24, 19, 0, tzinfo=self.TZ)
+        assert missed_scheduled_refresh(str(path), now=now) is False
+
+    def test_handles_today_being_sunday_after_1800_but_mtime_stale(self, tmp_path):
+        path = tmp_path / "calendar.json"
+        path.write_text("[]")
+        # Today Sun 19:00, mtime = previous Sun (8 days ago) -> missed today's
+        self._set_mtime(path, datetime(2026, 5, 17, 18, 30, tzinfo=self.TZ))
+        now = datetime(2026, 5, 24, 19, 0, tzinfo=self.TZ)
+        assert missed_scheduled_refresh(str(path), now=now) is True

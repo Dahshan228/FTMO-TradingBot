@@ -15,7 +15,9 @@ from pathlib import Path
 import pandas as pd
 
 from src.broker.adapter import BrokerAdapter, BrokerAPIError, MarketClosedError, Order
-from src.broker.calendar_updater import CalendarUpdater, calendar_runway_days
+from src.broker.calendar_updater import (
+    CalendarUpdater, calendar_runway_days, missed_scheduled_refresh,
+)
 from src.broker.control_bus import Command, ControlBus
 from src.broker.discord import DiscordNotifier
 from src.broker.live_data import MultiTickerFetcher
@@ -607,6 +609,12 @@ class LiveTradingLoop:
             f"{' (websocket)' if streaming else ' (polling)'}"
         )
         self._check_calendar_coverage()
+        # If the bot was off during Sunday 18:00 (weekly cron) AND off during
+        # the Mon-Fri 07:00 watchdog, the news gate would silently load a
+        # stale calendar. APScheduler does not replay missed cron fires across
+        # restarts, so the only safe catch-up is here. Idempotent: a no-op
+        # when the file's mtime is fresher than last scheduled refresh.
+        self._maybe_refresh_calendar_on_startup()
 
         if self._order_stream is not None:
             import threading
@@ -3431,6 +3439,32 @@ class LiveTradingLoop:
                     "FTMO baseline reset: auto-cleared FTMO-daily-trip pause "
                     "(equity above both FTMO floors)"
                 )
+
+    def _maybe_refresh_calendar_on_startup(self) -> None:
+        """Catch up the weekly refresh if it was missed while the bot was off.
+
+        Checks calendar file mtime against the most recent Sunday 18:00 cron
+        fire time. If older, runs `_refresh_calendar()` (which reloads the
+        news gate and fires the runway alert as needed). Idempotent.
+        """
+        if self._calendar_updater is None:
+            return
+        news_cfg = self._config.get("news", {}) if hasattr(self._config, "get") else {}
+        cal_path = (
+            news_cfg.get("calendar_path") if isinstance(news_cfg, dict) else None
+        )
+        if not cal_path:
+            return
+        try:
+            if not missed_scheduled_refresh(cal_path, now=self._now(), tz=self._tz):
+                return
+            logger.info(
+                "Calendar mtime is older than most recent Sunday 18:00 cron "
+                "fire -- running missed refresh on startup"
+            )
+            self._refresh_calendar()
+        except Exception:
+            logger.exception("startup calendar catch-up failed")
 
     def _refresh_calendar(self) -> None:
         """Weekly economic calendar refresh. Runs Sunday 18:00.
