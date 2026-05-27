@@ -99,3 +99,48 @@ def test_run_no_discord_when_url_missing(tmp_path):
     )
     # With empty expected_yearly, no R1/R4 findings
     assert all(f.rule != "R1" for f in findings)
+
+
+def test_run_from_config_disabled_returns_none(tmp_path, monkeypatch):
+    """enabled: false in settings must short-circuit — no snapshot, no findings.
+
+    The scheduled bot job calls run_from_config(); the disable switch has to
+    work on that path too, not just the operator CLI.
+    """
+    from scripts import divergence_alert
+    snap_dir = tmp_path / "snaps"
+    monkeypatch.setattr(divergence_alert, "load_config", lambda: {
+        "data": {"db_path": str(tmp_path / "t.db")},
+        "divergence_alert": {"enabled": False, "snapshot_dir": str(snap_dir)},
+    })
+    result = divergence_alert.run_from_config(as_of="2026-05-27")
+    assert result is None
+    assert not snap_dir.exists()
+
+
+def test_run_from_config_enabled_writes_snapshot(tmp_path, monkeypatch):
+    """enabled: true must evaluate, write the dated snapshot, and return a
+    severity summary — the exact behaviour the scheduled bot job relies on."""
+    from scripts import divergence_alert
+    db_path = tmp_path / "t.db"
+    _seed_db(db_path)
+    snap_dir = tmp_path / "snaps"
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(divergence_alert, "load_config", lambda: {
+        "data": {"db_path": str(db_path)},
+        "divergence_alert": {
+            "enabled": True,
+            "snapshot_dir": str(snap_dir),
+            "initial_equity": 200_000.0,
+            "expected_yearly": {"equity": 6249.0, "btc": 6510.0, "forex": 326.0},
+            "thresholds": {
+                "pnl_pace_min_pct": 50.0, "slippage_max_multiplier": 2.0,
+                "swap_max_divergence_pct": 25.0,
+                "trade_freq_min_pct": 50.0, "trade_freq_max_pct": 200.0,
+                "floor_proximity_pp": 1.0,
+            },
+        },
+    })
+    summary = divergence_alert.run_from_config(as_of="2026-05-27")
+    assert (snap_dir / "2026-05-27.json").exists()
+    assert set(summary.keys()) == {"alert", "warn", "ok"}

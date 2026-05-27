@@ -88,44 +88,59 @@ def run(*, db_path: str, snapshot_dir: str, as_of: str,
     return findings
 
 
+_DEFAULT_THRESHOLDS = {
+    "pnl_pace_min_pct": 50.0, "slippage_max_multiplier": 2.0,
+    "swap_max_divergence_pct": 25.0,
+    "trade_freq_min_pct": 50.0, "trade_freq_max_pct": 200.0,
+    "floor_proximity_pp": 1.0,
+}
+_DEFAULT_EXPECTED_YEARLY = {"equity": 6249.0, "btc": 6510.0, "forex": 326.0}
+
+
+def run_from_config(*, as_of: str | None = None,
+                    use_discord: bool = True) -> dict | None:
+    """Load settings.yaml and run one divergence evaluation.
+
+    Shared by the operator CLI (``main``) and the equity bot's scheduled
+    daily job so both honour the same ``divergence_alert`` config block and
+    the ``enabled`` switch. Returns the severity summary, or ``None`` when
+    disabled in settings.
+    """
+    as_of = as_of or date.today().isoformat()
+    config = load_config()
+    db_path = config["data"]["db_path"]
+    da_cfg = (config.get("divergence_alert") or {})
+    if not da_cfg.get("enabled", True):
+        logger.info("divergence_alert disabled in settings.yaml; skipping.")
+        return None
+    snap_dir = da_cfg.get("snapshot_dir", "data/divergence_snapshots")
+    initial_equity = float(da_cfg.get("initial_equity",
+                                      config.get("initial_equity", 100_000.0)))
+    thresholds = da_cfg.get("thresholds", dict(_DEFAULT_THRESHOLDS))
+    expected_yearly = da_cfg.get("expected_yearly", dict(_DEFAULT_EXPECTED_YEARLY))
+    webhook_url = (os.environ.get("DISCORD_WEBHOOK_URL") if use_discord else None)
+
+    findings = run(
+        db_path=db_path, snapshot_dir=snap_dir, as_of=as_of,
+        expected_yearly=expected_yearly, thresholds=thresholds,
+        initial_equity=initial_equity, webhook_url=webhook_url,
+    )
+    summary = _summarize(findings)
+    logger.info("Divergence run %s: %s", as_of, summary)
+    return summary
+
+
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     parser = argparse.ArgumentParser(description="Daily divergence alerter")
-    parser.add_argument("--as-of", default=date.today().isoformat())
+    parser.add_argument("--as-of", default=None)
     parser.add_argument("--no-discord", action="store_true")
     args = parser.parse_args()
 
-    config = load_config()
-    db_path = config["data"]["db_path"]
-    da_cfg = (config.get("divergence_alert") or {})
-    if not da_cfg.get("enabled", True):
-        logger.info("divergence_alert disabled in settings.yaml; skipping.")
-        return 0
-    snap_dir = da_cfg.get("snapshot_dir", "data/divergence_snapshots")
-    initial_equity = float(da_cfg.get("initial_equity",
-                                      config.get("initial_equity", 100_000.0)))
-    thresholds = da_cfg.get("thresholds", {
-        "pnl_pace_min_pct": 50.0, "slippage_max_multiplier": 2.0,
-        "swap_max_divergence_pct": 25.0,
-        "trade_freq_min_pct": 50.0, "trade_freq_max_pct": 200.0,
-        "floor_proximity_pp": 1.0,
-    })
-    expected_yearly = da_cfg.get("expected_yearly", {
-        "equity": 6249.0, "btc": 6510.0, "forex": 326.0,
-    })
-    webhook_url = (None if args.no_discord
-                   else os.environ.get("DISCORD_WEBHOOK_URL"))
-
-    findings = run(
-        db_path=db_path, snapshot_dir=snap_dir, as_of=args.as_of,
-        expected_yearly=expected_yearly, thresholds=thresholds,
-        initial_equity=initial_equity, webhook_url=webhook_url,
-    )
-    summary = _summarize(findings)
-    logger.info("Divergence run %s: %s", args.as_of, summary)
+    run_from_config(as_of=args.as_of, use_discord=not args.no_discord)
     return 0
 
 

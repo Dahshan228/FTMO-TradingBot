@@ -3815,6 +3815,29 @@ class TestInactivityCheck:
                 assert tracker.call_count == 1
                 assert tracker.call_args[0][0] == "daily_db_backup"
 
+    def test_divergence_failure_tracks_repeated_failure(self, tmp_path):
+        """Divergence-alert exceptions must promote to Discord via
+        _track_repeated_failure, exactly like snapshot/backup."""
+        loop = self._make_loop(tmp_path)
+        with patch("scripts.divergence_alert.run_from_config",
+                   side_effect=RuntimeError("boom")):
+            with patch.object(loop, "_track_repeated_failure") as tracker:
+                loop._daily_divergence()
+                assert tracker.call_count == 1
+                assert tracker.call_args[0][0] == "daily_divergence"
+                assert "boom" in tracker.call_args[0][1]
+
+    def test_divergence_success_clears_failure(self, tmp_path):
+        """A clean divergence run clears the failure counter so the next
+        outage gets a fresh first-failure alert."""
+        loop = self._make_loop(tmp_path)
+        with patch("scripts.divergence_alert.run_from_config",
+                   return_value={"alert": 0, "warn": 0, "ok": 5}) as rfc:
+            with patch.object(loop, "_clear_repeated_failure") as clearer:
+                loop._daily_divergence()
+                rfc.assert_called_once()
+                clearer.assert_called_once_with("daily_divergence")
+
     def test_model_age_alert_fires_when_stale(self, tmp_path):
         import os as _os
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz

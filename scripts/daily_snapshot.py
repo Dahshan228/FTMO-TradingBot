@@ -339,13 +339,11 @@ def main() -> int:
     finally:
         mt5.shutdown()
 
-    # Chain divergence alerter — never blocks snapshot success
+    # Chain divergence alerter — never blocks snapshot success. Shares
+    # run_from_config with the equity bot's scheduled daily_divergence job.
     try:
-        from scripts.divergence_alert import main as _da_main
-        _da_main()
-    except SystemExit as exc:
-        if exc.code not in (0, None):
-            logger.warning("divergence_alert raised SystemExit(%s)", exc.code)
+        from scripts.divergence_alert import run_from_config as _da_run
+        _da_run()
     except Exception as exc:
         logger.warning("divergence_alert raised: %s (non-fatal)", exc)
 

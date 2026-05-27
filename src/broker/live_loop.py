@@ -463,6 +463,17 @@ class LiveTradingLoop:
             id="daily_db_backup",
             misfire_grace_time=3600,
         )
+        # Daily live-vs-backtest divergence alerter. Fires at 18:30 ET, after
+        # the BTC and forex bots have also written today's snapshot (~18:10
+        # ET), so the evaluation reads every bot's fresh equity/closed-trade
+        # rows. This is the automated home for a check that previously only
+        # ran when the operator manually invoked the daily_snapshot CLI.
+        scheduler.add_job(
+            self._daily_divergence,
+            CronTrigger(hour=18, minute=30, timezone=self._tz),
+            id="daily_divergence",
+            misfire_grace_time=3600,
+        )
         if self._calendar_updater is not None:
             scheduler.add_job(
                 self._refresh_calendar,
@@ -3876,6 +3887,32 @@ class LiveTradingLoop:
             logger.exception("Daily DB backup failed")
             self._track_repeated_failure(
                 "daily_db_backup", f"{type(e).__name__}: {e}"
+            )
+
+    def _daily_divergence(self) -> None:
+        """Run the live-vs-backtest divergence alerter once per day.
+
+        Reads closed_trades / daily_snapshots (no MT5 connection needed),
+        writes a dated JSON snapshot, and posts a Discord alert on any breach.
+        Best-effort: a failure is logged and tracked for the maintenance alert
+        but never gates trading. Shares ``run_from_config`` with the operator
+        CLI so both honour the settings ``enabled`` switch.
+        """
+        try:
+            from scripts.divergence_alert import run_from_config
+        except ImportError as exc:
+            logger.warning("Divergence alert skipped — import failed: %s", exc)
+            self._track_repeated_failure(
+                "daily_divergence", f"ImportError: {exc}"
+            )
+            return
+        try:
+            run_from_config()
+            self._clear_repeated_failure("daily_divergence")
+        except Exception as e:
+            logger.exception("Daily divergence alert failed")
+            self._track_repeated_failure(
+                "daily_divergence", f"{type(e).__name__}: {e}"
             )
 
     def _maybe_alert_ftmo_stagnation(self, dd_state: dict) -> None:
