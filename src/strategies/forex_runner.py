@@ -494,6 +494,24 @@ class ForexTrendRunner:
                 pos = dict(self._positions[sym]) if self._positions[sym] else None
             if pos is None:
                 continue
+            # Reconcile broker-side closures: if the broker is authoritatively
+            # flat for this pair, our server-side SL (or a manual/external
+            # close) fired. The adapter raises on a comms failure and returns
+            # None only when genuinely flat, so a clean None means closed.
+            # Clear the phantom instead of repeatedly trying to manage / close
+            # a position that no longer exists (which spams failed-close alerts
+            # every monitor tick until the next restart).
+            try:
+                broker_has_position = self._broker.get_position(sym) is not None
+            except Exception as exc:
+                logger.error(
+                    "ForexTrendRunner: %s broker position check failed: %s "
+                    "— skipping pair this tick", sym, exc,
+                )
+                continue  # can't confirm broker state; skip this pair this tick
+            if not broker_has_position:
+                self._reconcile_position_closed_externally(sym, pos)
+                continue
             try:
                 current_price = self._get_current_price(sym)
             except Exception as exc:
@@ -523,6 +541,41 @@ class ForexTrendRunner:
                     continue
 
             self._check_atr_stop(sym, current_price)
+
+    def _reconcile_position_closed_externally(
+        self, symbol: str, position_snapshot: dict,
+    ) -> None:
+        """Clear in-memory state for a pair when the broker reports flat but
+        we still hold it -- the server-side SL (or a manual/external close)
+        fired.
+
+        Mirrors ``reconcile_forex_startup``'s ``clear_db`` outcome for the
+        running loop: the broker is authoritative, so we do not fabricate a
+        fill price or P&L (the daily snapshot captures the actual closed trade
+        from MT5). We notify so the operator sees the exit, then go flat for
+        this pair -- the same end state as if the bot's own ATR stop had fired.
+        """
+        with self._position_lock:
+            if self._positions.get(symbol) is None:
+                return  # a concurrent close already cleared it
+            self._positions[symbol] = None
+            self._persist_position(symbol)
+        entry_price = position_snapshot.get("entry_price", 0.0)
+        lots = position_snapshot.get("lots", 0.0)
+        logger.info(
+            "ForexTrendRunner: %s broker reports flat while we held a position "
+            "(entry=%.5f lots=%.4f) — server-side SL or external close fired; "
+            "reconciling to flat.", symbol, entry_price, lots,
+        )
+        try:
+            self._notifier.send_error(
+                f"Forex {symbol} position closed externally (server-side SL or "
+                f"manual close): entry={entry_price:.5f} lots={lots:.4f}. Bot "
+                "reconciled to flat — not an error, no action needed.",
+                context=f"forex_position_reconciled_flat_{symbol}",
+            )
+        except Exception:
+            logger.exception("notifier failed on forex reconcile-flat notice")
 
     # ------------------------------------------------------------------
     # Per-pair signal / entry / exit

@@ -1187,6 +1187,86 @@ def test_inner_kill_does_not_fire_when_loss_below_threshold(tmp_db_path):
     assert runner._position is not None
 
 
+def test_price_fetch_fail_with_broker_flat_reconciles_to_flat(tmp_db_path):
+    """When the price fetch fails AND the broker reports flat, the position
+    was closed externally (server-side SL or manual close). The bot must
+    reconcile to flat instead of counting toward a fail-closed halt -- there
+    is no open position left to protect.
+
+    Regression: a routine stop-out during a stale-data window previously left
+    the bot halted and needing manual operator recovery.
+    """
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    notifier = MagicMock()
+    # Flat broker: no position was opened through the mock.
+    broker = MockMT5Adapter(symbol="BTCUSD.sim", price=50_000.0)
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "t1",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    # Price unavailable (e.g. stale H1 bars) on every tick.
+    runner._get_current_price = lambda: None
+
+    # Even across many ticks it must not halt.
+    for _ in range(5):
+        runner._check_stops_and_ftmo()
+
+    assert runner._position is None, "phantom position should be reconciled to flat"
+    assert runner._halted is False, "closed-externally position must not halt the bot"
+    assert runner._consecutive_price_fetch_failures == 0
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert "btc_position_reconciled_flat" in contexts, (
+        f"operator should be notified of the external close, got: {contexts}"
+    )
+
+
+def test_price_fetch_fail_halt_records_reason_when_position_open(tmp_db_path):
+    """When the price fetch fails while the broker STILL holds the position
+    (a genuine can't-price outage, not a close), the fail-closed halt fires
+    and persists a halt_reason naming the cause so the dashboard renders a
+    real diagnostic instead of the generic fallback.
+    """
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+    from src.data.database import Database
+
+    notifier = MagicMock()
+    broker = MockMT5Adapter(symbol="BTCUSD.sim", price=50_000.0)
+    # Broker genuinely holds the position, so the closed-externally reconcile
+    # path does NOT short-circuit -- we exercise the real fail-closed halt.
+    broker.submit_order(
+        side="buy", qty=0.01, symbol="BTCUSD.sim",
+        order_type="market", sl=47_000.0,
+    )
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "t1",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    # Can't price a genuinely-open position.
+    runner._get_current_price = lambda: None
+
+    for _ in range(3):
+        runner._check_stops_and_ftmo()
+
+    assert runner._halted is True
+    db = Database(tmp_db_path)
+    reason = (db.get_state("mt5_btc:halt_reason") or "").lower()
+    assert "price" in reason, (
+        f"halt_reason should name the price-fetch failure, got: {reason!r}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # H3: MT5 connection health check
 # ---------------------------------------------------------------------------

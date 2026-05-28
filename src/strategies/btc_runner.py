@@ -591,6 +591,19 @@ class BTCTrendRunner:
             current_price = None
 
         if current_price is None:
+            # Distinguish "can't price an open position" (a real outage worth
+            # halting on) from "the position is already gone" (benign). The
+            # adapter RAISES on a comms failure and returns None only when the
+            # broker is authoritatively flat, so a clean None here means our
+            # server-side SL (or a manual/external close) fired -- there is
+            # nothing left to protect. Reconcile to flat instead of halting.
+            try:
+                broker_flat = self._broker.get_position(self._symbol) is None
+            except Exception:
+                broker_flat = False  # can't confirm; treat as a genuine outage
+            if broker_flat:
+                self._reconcile_position_closed_externally(position_snapshot)
+                return
             self._consecutive_price_fetch_failures += 1
             if self._consecutive_price_fetch_failures >= 3:
                 # Stops cannot fire without a current price; we'd silently
@@ -610,7 +623,12 @@ class BTCTrendRunner:
                     )
                 except Exception:
                     logger.exception("notifier failed on price-fetch-fail halt")
-                self._set_halted()
+                self._set_halted(
+                    reason=(
+                        f"{self._consecutive_price_fetch_failures} consecutive "
+                        "price-fetch failures (stops cannot evaluate)"
+                    )
+                )
             return
         # Successful fetch resets the counter.
         self._consecutive_price_fetch_failures = 0
@@ -642,6 +660,41 @@ class BTCTrendRunner:
                 return
 
         self._check_atr_stop(current_price)
+
+    def _reconcile_position_closed_externally(self, position_snapshot: dict) -> None:
+        """Clear in-memory state when the broker reports flat but we still
+        hold a position -- the server-side SL (or a manual/external close)
+        fired while the price feed was unavailable.
+
+        Mirrors ``reconcile_btc_startup``'s ``clear_db`` outcome for the
+        running loop: the broker is authoritative, so we do not fabricate a
+        fill price or P&L (the daily snapshot captures the actual closed trade
+        from MT5). We notify so the operator sees the exit in real time, reset
+        the price-fetch failure counter, and go flat -- the same end state as
+        if the bot's own ATR stop had fired.
+        """
+        with self._position_lock:
+            if self._position is None:
+                return  # a concurrent close already cleared it
+            self._position = None
+            self._persist_position()
+        self._consecutive_price_fetch_failures = 0
+        entry_price = position_snapshot.get("entry_price", 0.0)
+        lots = position_snapshot.get("lots", 0.0)
+        logger.info(
+            "BTCTrendRunner: broker reports flat while we held a position "
+            "(entry=%.2f lots=%.4f) — server-side SL or external close fired; "
+            "reconciling to flat.", entry_price, lots,
+        )
+        try:
+            self._notifier.send_error(
+                f"BTC position closed externally (server-side SL or manual "
+                f"close): entry={entry_price:.2f} lots={lots:.4f}. Bot "
+                "reconciled to flat — not an error, no action needed.",
+                context="btc_position_reconciled_flat",
+            )
+        except Exception:
+            logger.exception("notifier failed on reconcile-flat notice")
 
     # ------------------------------------------------------------------
     # Entry / exit

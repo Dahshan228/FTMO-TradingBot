@@ -938,6 +938,10 @@ def test_inner_kill_fires_per_pair(tmp_db_path, monkeypatch):
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
 
+    # Broker actually holds the pair so the broker-flat reconcile path does
+    # not short-circuit -- we want to exercise the inner-kill close here.
+    broker.submit_order(side="buy", qty=0.1, symbol="EURUSD.sim")
+
     # Entry 1.10, current 1.05 → loss 4.55% > 4% threshold.
     runner._positions["EURUSD.sim"] = {
         "entry_price": 1.10, "entry_atr_price": 0.005,
@@ -959,6 +963,42 @@ def test_inner_kill_fires_per_pair(tmp_db_path, monkeypatch):
     runner._check_stops_and_ftmo()
 
     assert runner._positions["EURUSD.sim"] is None
+
+
+def test_check_stops_reconciles_pair_when_broker_flat(tmp_db_path, monkeypatch):
+    """When the broker reports a pair flat but we still hold it in memory
+    (server-side SL or manual close fired), the running loop reconciles that
+    pair to flat -- it must not keep trying to manage / close a position that
+    no longer exists, which previously spammed failed-close alerts every
+    monitor tick until the next restart.
+    """
+    from src.strategies import forex_runner as fr
+
+    # Broker holds NO position (flat); we carry a phantom for EURUSD.
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._positions["EURUSD.sim"] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "atr_stop_mult": 4.0, "lots": 0.1,
+        "broker_ref": "ref1", "entry_time": datetime.now(timezone.utc),
+        "sl_price": 1.08,
+    }
+    # Price above entry so neither inner-kill nor ATR stop would fire -- the
+    # only way the phantom clears is via broker-flat reconciliation.
+    runner._get_current_price = lambda sym: 1.12
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions["EURUSD.sim"] is None
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert "forex_position_reconciled_flat_EURUSD.sim" in contexts, (
+        f"expected broker-flat reconcile notice, got contexts: {contexts}"
+    )
 
 
 # ---------------------------------------------------------------------------
