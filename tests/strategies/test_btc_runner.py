@@ -282,6 +282,12 @@ def test_atr_stop_fires_when_price_below_threshold(tmp_db_path):
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
 
+    # Broker holds the tracked position so the close path closes it (rather
+    # than the running-loop reconcile clearing an in-memory phantom).
+    broker.submit_order(
+        side="buy", qty=0.01, symbol="BTCUSD.sim", order_type="market",
+    )
+
     runner._position = {
         "entry_price": 50_000.0,
         "entry_atr_price": 1_000.0,
@@ -1082,6 +1088,12 @@ def test_btc_close_position_sends_bot_field(tmp_db_path):
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
 
+    # Broker holds the tracked position so the close path closes it (rather
+    # than the running-loop reconcile clearing an in-memory phantom).
+    broker.submit_order(
+        side="buy", qty=0.01, symbol="BTCUSD.sim", order_type="market",
+    )
+
     runner._position = {
         "entry_price": 50_000.0,
         "entry_atr_price": 1_000.0,
@@ -1128,6 +1140,14 @@ def test_inner_kill_fires_on_large_unrealized_loss(tmp_db_path):
         state_manager=state, notifier=notifier,
     )
 
+    # The broker actually holds the position the bot is tracking. Without a
+    # matching broker position the running-loop reconcile (audit 2026-05-28)
+    # treats the in-memory dict as a phantom and clears it before inner-kill
+    # could fire — so this test must reflect the real broker-held invariant.
+    broker.submit_order(
+        side="buy", qty=0.01, symbol="BTCUSD.sim", order_type="market",
+    )
+
     runner._position = {
         "entry_price": 50_000.0,
         "entry_atr_price": 1_000.0,
@@ -1167,6 +1187,12 @@ def test_inner_kill_does_not_fire_when_loss_below_threshold(tmp_db_path):
     runner = BTCTrendRunner(
         config=config, broker=broker,
         state_manager=state, notifier=MagicMock(),
+    )
+
+    # Broker holds the tracked position (see inner-kill-fires test): the
+    # running-loop reconcile would otherwise clear the in-memory phantom.
+    broker.submit_order(
+        side="buy", qty=0.01, symbol="BTCUSD.sim", order_type="market",
     )
 
     runner._position = {
@@ -1264,6 +1290,87 @@ def test_price_fetch_fail_halt_records_reason_when_position_open(tmp_db_path):
     reason = (db.get_state("mt5_btc:halt_reason") or "").lower()
     assert "price" in reason, (
         f"halt_reason should name the price-fetch failure, got: {reason!r}"
+    )
+
+
+def test_external_close_with_healthy_feed_reconciles_to_flat(tmp_db_path):
+    """A position closed externally while the price feed is HEALTHY must
+    reconcile to flat, just as it does on the price-fetch-failure path.
+
+    Regression (audit 2026-05-28): the running-loop reconcile was wired only
+    into the ``current_price is None`` branch. A BTC position closed
+    externally with a healthy feed -- operator manual close, or an overnight/
+    weekend CFD gap that filled the server-side SL at reopen -- left a phantom
+    long that no stop would clear. The phantom blocks BTC re-entry (missed
+    trend) and inflates the cross-bot combined-exposure read (blocks the
+    equity/forex bots) until the next restart. ForexTrendRunner already
+    reconciles every monitor tick; this brings BTC to parity.
+    """
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    notifier = MagicMock()
+    # Flat broker: the position was closed externally (nothing live).
+    broker = MockMT5Adapter(symbol="BTCUSD.sim", price=49_500.0)
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "t1",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    # Healthy feed, price ABOVE the SL and within the inner-kill band
+    # (loss 1% < 4%): no stop would fire, so absent an explicit reconcile the
+    # phantom silently persists.
+    runner._get_current_price = lambda: 49_500.0
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._position is None, (
+        "broker-flat position must be reconciled to flat even on a healthy feed"
+    )
+    assert runner._halted is False
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert "btc_position_reconciled_flat" in contexts, (
+        f"operator should be notified of the external close, got: {contexts}"
+    )
+
+
+def test_close_position_reconciles_when_broker_already_flat(tmp_db_path):
+    """If the broker is authoritatively flat when a close is requested (the
+    position was closed externally between the signal/stop check and this
+    close), _close_position must reconcile to flat rather than submit a
+    doomed close. On a real MT5 hedging account the close-by-ticket of an
+    already-closed ticket is rejected; left untracked it spams failed-close
+    alerts and leaves the phantom in memory. Covers the death-cross and
+    FTMO-forced close paths the per-tick reconcile cannot pre-empt.
+    """
+    from src.broker.mock_mt5_adapter import MockMT5Adapter
+
+    notifier = MagicMock()
+    broker = MockMT5Adapter(symbol="BTCUSD.sim", price=49_000.0)  # flat
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._position = {
+        "entry_price": 50_000.0,
+        "entry_atr_price": 1_000.0,
+        "lots": 0.01,
+        "broker_ref": "t1",
+        "entry_time": datetime.now(timezone.utc),
+        "sl_price": 47_000.0,
+    }
+    # Spy on submit_order: a doomed close must NOT be submitted when flat.
+    submit_spy = MagicMock(wraps=broker.submit_order)
+    broker.submit_order = submit_spy
+
+    runner._close_position(49_000.0, reason="death_cross")
+
+    assert runner._position is None, "phantom must be reconciled to flat"
+    submit_spy.assert_not_called()
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert "btc_position_reconciled_flat" in contexts, (
+        f"reconcile notice expected, got: {contexts}"
     )
 
 

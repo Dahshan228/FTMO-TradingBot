@@ -1001,6 +1001,40 @@ def test_check_stops_reconciles_pair_when_broker_flat(tmp_db_path, monkeypatch):
     )
 
 
+def test_forex_close_position_reconciles_when_broker_already_flat(tmp_db_path):
+    """If the broker is authoritatively flat when a close is requested (e.g. a
+    death-cross or FTMO-forced close after the server-side SL already fired),
+    _close_position must reconcile to flat rather than submit a doomed close.
+    The per-tick reconcile in _check_stops_and_ftmo covers the stop path; this
+    covers the signal-loop death-cross and forced-close paths. Parity with the
+    BTC runner (audit 2026-05-28).
+    """
+    broker = MultiSymbolMockAdapter(
+        symbols=["EURUSD.sim", "GBPJPY.sim"],
+        prices={"EURUSD.sim": 1.10, "GBPJPY.sim": 180.0},
+    )
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    sym = "EURUSD.sim"
+    # Broker flat for sym (closed externally); bot still tracks it in memory.
+    runner._positions[sym] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005,
+        "lots": 0.1, "broker_ref": "ref1", "size_pct": 0.10,
+        "entry_time": datetime.now(timezone.utc), "sl_price": 1.08,
+    }
+    submit_spy = MagicMock(wraps=broker.submit_order)
+    broker.submit_order = submit_spy
+
+    runner._close_position(sym, price=1.105, reason="death_cross")
+
+    assert runner._positions[sym] is None, "phantom must be reconciled to flat"
+    submit_spy.assert_not_called()
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert f"forex_position_reconciled_flat_{sym}" in contexts, (
+        f"reconcile notice expected, got: {contexts}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Reconcile startup
 # ---------------------------------------------------------------------------
@@ -1096,6 +1130,10 @@ def test_close_position_sends_bot_field_forex(tmp_db_path):
     )
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+
+    # Broker holds the tracked position so the close path closes it (rather
+    # than the running-loop reconcile clearing an in-memory phantom).
+    broker.submit_order(side="buy", qty=0.1, symbol="EURUSD.sim", order_type="market")
 
     runner._positions["EURUSD.sim"] = {
         "entry_price": 1.10, "entry_atr_price": 0.005,
@@ -1395,6 +1433,11 @@ def test_close_position_quiet_on_market_closed_error(tmp_db_path):
     broker = MultiSymbolMockAdapter(
         symbols=["EURUSD.sim"], prices={"EURUSD.sim": 1.10},
     )
+    # Broker holds the position: a market-closed CLOSE attempt must not be
+    # mistaken for an external close. get_position still reports the position
+    # when the market is closed; only submit_order raises. Create it before
+    # stubbing submit_order to raise.
+    broker.submit_order(side="buy", qty=0.1, symbol="EURUSD.sim", order_type="market")
     broker.submit_order = MagicMock(side_effect=MarketClosedError("MARKET_CLOSED"))
     notifier = MagicMock()
     runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier, pairs=[

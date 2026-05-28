@@ -958,12 +958,28 @@ class ForexTrendRunner:
         # the BTC runner's reconcile pattern.
         try:
             broker_pos = self._broker.get_position(symbol)
+            broker_query_ok = True
         except Exception as exc:
             logger.warning(
                 "ForexTrendRunner: %s get_position failed during close: %s "
                 "— using in-memory lots", symbol, exc,
             )
             broker_pos = None
+            broker_query_ok = False
+        # Broker authoritatively flat -> the position was closed externally
+        # between the signal/stop check and this close. Reconcile instead of
+        # submitting a doomed close-by-ticket (rejected on real MT5 hedging
+        # accounts; left untracked it spams failed-close alerts every tick).
+        # Only a CLEAN None (query succeeded) is authoritative; a comms failure
+        # falls through to the best-effort in-memory-lots close. The per-tick
+        # reconcile in _check_stops_and_ftmo covers the stop path; this covers
+        # the signal-loop death-cross and FTMO-forced close paths. Parity with
+        # the BTC runner.
+        if broker_query_ok and broker_pos is None:
+            self._reconcile_position_closed_externally(
+                symbol, {"entry_price": entry_price, "lots": lots}
+            )
+            return
         if (
             broker_pos is not None
             and broker_pos.qty > 0

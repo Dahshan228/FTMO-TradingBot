@@ -583,6 +583,26 @@ class BTCTrendRunner:
         if position_snapshot is None:
             return
 
+        # Reconcile broker-side closures regardless of feed health. If the
+        # broker is authoritatively flat while we still hold a position, the
+        # server-side SL (or a manual/external close) fired. Clear the phantom
+        # instead of managing a position that no longer exists -- otherwise it
+        # blocks BTC re-entry and inflates the cross-bot combined-exposure read
+        # (blocking the equity/forex bots) until the next restart. Mirrors
+        # ForexTrendRunner._check_stops_and_ftmo. The adapter RAISES on a comms
+        # failure and returns None only when genuinely flat, so only a clean
+        # None triggers the reconcile; an exception means "can't confirm" and
+        # we manage normally (the price-fetch branch below handles a real
+        # outage). This also covers the healthy-feed case the in-branch
+        # reconcile below could not reach.
+        try:
+            broker_flat = self._broker.get_position(self._symbol) is None
+        except Exception:
+            broker_flat = False  # can't confirm; treat as a genuine outage
+        if broker_flat:
+            self._reconcile_position_closed_externally(position_snapshot)
+            return
+
         # Fetch current price outside the lock.
         try:
             current_price = self._get_current_price()
@@ -967,12 +987,28 @@ class BTCTrendRunner:
         # or rejects with INVALID_VOLUME.
         try:
             broker_pos = self._broker.get_position(self._symbol)
+            broker_query_ok = True
         except Exception as exc:
             logger.warning(
                 "BTCTrendRunner: get_position failed during close: %s "
                 "— using in-memory lots", exc,
             )
             broker_pos = None
+            broker_query_ok = False
+        # Broker authoritatively flat -> the position was closed externally
+        # between the signal/stop check and this close. Reconcile instead of
+        # submitting a doomed close-by-ticket (rejected on real MT5 hedging
+        # accounts; left untracked it spams failed-close alerts every tick and
+        # leaves the phantom in memory). Only a CLEAN None (query succeeded) is
+        # authoritative; a comms failure falls through to the best-effort
+        # in-memory-lots close. Covers the death-cross and FTMO-forced close
+        # paths that the per-tick reconcile in _check_stops_and_ftmo cannot
+        # always pre-empt.
+        if broker_query_ok and broker_pos is None:
+            self._reconcile_position_closed_externally(
+                {"entry_price": entry_price, "lots": lots}
+            )
+            return
         if broker_pos is not None and broker_pos.qty > 0 and abs(broker_pos.qty - lots) > 1e-9:
             logger.warning(
                 "BTCTrendRunner: lot drift on close — memory=%.4f broker=%.4f. "
