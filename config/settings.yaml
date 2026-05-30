@@ -472,6 +472,10 @@ divergence_alert:
   enabled: true
   snapshot_dir: data/divergence_snapshots
   initial_equity: 200000.0
+  # Suppress the 30d-trailing pace rules (R1 P&L, R4 trade-freq) until this many
+  # days of live history exist — on a fresh account they cannot be met and would
+  # page daily. Floor/slippage/swap rules stay live. 0 disables warmup.
+  warmup_days: 30
   expected_yearly:
     equity: 6249.0
     btc: 6510.0

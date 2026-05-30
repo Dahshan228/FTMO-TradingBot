@@ -159,3 +159,65 @@ def test_evaluate_swap_drift_when_btc_trade_seeded(tmp_path):
     r3 = [f for f in findings if f.rule == "R3"]
     assert r3
     assert r3[0].bot == "btc"
+
+
+def _cfg_with_warmup(warmup_days: int):
+    from src.risk.divergence_monitor import DivergenceConfig
+    return DivergenceConfig(
+        as_of="2026-05-15",
+        expected_yearly={"equity": 6249.0, "btc": 6510.0, "forex": 326.0},
+        thresholds={
+            "pnl_pace_min_pct": 50.0, "slippage_max_multiplier": 2.0,
+            "swap_max_divergence_pct": 25.0,
+            "trade_freq_min_pct": 50.0, "trade_freq_max_pct": 200.0,
+            "floor_proximity_pp": 1.0,
+        },
+        initial_equity=200_000.0,
+        warmup_days=warmup_days,
+    )
+
+
+def test_warmup_suppresses_pace_alerts_with_thin_history(tmp_path):
+    """During the first warmup_days of live history the 30d-trailing pace rules
+    (R1 P&L, R4 trade-freq) can't be met and would page daily on a brand-new
+    account. They must downgrade to 'ok' with a warmup note until enough
+    history accrues; floor / slippage / swap rules stay live."""
+    from src.risk.divergence_monitor import evaluate
+    db_path = tmp_path / "t.db"
+    _seed_db(db_path)  # one snapshot at 2026-05-14, as_of 2026-05-15 -> ~1d live
+    findings = evaluate(str(db_path), _cfg_with_warmup(30), mt5_mod=None)
+    pace = [f for f in findings if f.rule in ("R1", "R4")]
+    assert pace, "expected R1/R4 pace findings"
+    assert all(f.severity == "ok" for f in pace), (
+        f"pace rules must be suppressed during warmup, got: "
+        f"{[(f.rule, f.bot, f.severity) for f in pace]}"
+    )
+    assert all("warmup" in f.message.lower() for f in pace)
+
+
+def test_warmup_disabled_by_default_preserves_alerts(tmp_path):
+    """warmup_days defaults to 0 -> existing alerting behavior is unchanged."""
+    from src.risk.divergence_monitor import evaluate
+    db_path = tmp_path / "t.db"
+    _seed_db(db_path)
+    findings = evaluate(str(db_path), _cfg(), mt5_mod=None)
+    btc_r1 = [f for f in findings if f.rule == "R1" and f.bot == "btc"]
+    assert btc_r1 and btc_r1[0].severity in ("warn", "alert")
+
+
+def test_warmup_expires_once_enough_history(tmp_path):
+    """Once live history >= warmup_days, the pace rules fire normally again."""
+    from src.risk.divergence_monitor import evaluate
+    db_path = tmp_path / "t.db"
+    _seed_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(  # backfill a snapshot 40d before as_of -> span exceeds warmup
+        "INSERT INTO daily_snapshots VALUES "
+        "('2026-04-05', 'mt5', 199000, 199100, 0, 0, NULL, 0, 0, '2026-04-05')"
+    )
+    conn.commit()
+    conn.close()
+    findings = evaluate(str(db_path), _cfg_with_warmup(30), mt5_mod=None)
+    btc_r1 = [f for f in findings if f.rule == "R1" and f.bot == "btc"]
+    assert btc_r1 and btc_r1[0].severity in ("warn", "alert")
+    assert "warmup" not in btc_r1[0].message.lower()

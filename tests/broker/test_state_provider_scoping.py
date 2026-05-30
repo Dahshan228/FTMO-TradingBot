@@ -176,3 +176,23 @@ def test_unscoped_warning_set_state_many_partial_allowlist(db, caplog):
     unscoped_warnings = [r for r in caplog.records if "unscoped key" in r.getMessage()]
     assert len(unscoped_warnings) == 1
     assert "'rogue_global_key'" in unscoped_warnings[0].getMessage()
+
+
+def test_last_intent_is_allowlisted_global_key(db, caplog):
+    """The equity bot persists its dashboard intent at the bare 'last_intent'
+    key, read back by health.py (check_bot_activity) and the dashboard at the
+    same bare key. It is equity-exclusive — BTC uses 'mt5_btc:last_intent' and
+    forex uses 'mt5_forex:last_intent:<sym>' — so there is no cross-bot
+    collision, and it must not emit a warning on every 15-min bar tick (the
+    sole source of trading.log bloat to ~4MB)."""
+    import logging
+    sm = StateManager(db, provider="mt5")
+    caplog.set_level(logging.WARNING, logger="src.broker.state")
+
+    sm.set_state("last_intent", "{}")
+
+    unscoped_warnings = [r for r in caplog.records if "unscoped key" in r.getMessage()]
+    assert unscoped_warnings == [], (
+        f"'last_intent' must be allowlisted as an equity-exclusive global key, "
+        f"got: {[r.getMessage() for r in unscoped_warnings]}"
+    )

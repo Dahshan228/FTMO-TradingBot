@@ -1672,3 +1672,68 @@ class TestBTCIntentWrite:
         assert intent["direction"] == "flat"
         assert "degraded" in intent["reason"].lower()
         assert "fetch" in intent["reason"].lower()
+
+
+# ---------------------------------------------------------------------------
+# _get_current_price bar fallback
+# ---------------------------------------------------------------------------
+
+
+def _mt5_shaped_bars(last_close: float, age_hours: float) -> pd.DataFrame:
+    """Mimic MT5Adapter.get_bars: an int-indexed frame whose bar close time
+    lives in a 'timestamp' COLUMN (not the index). bars.index[-1] is therefore
+    an int, which is exactly what tripped the 2026-05-27 fallback crash."""
+    last_ts = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    ts = [last_ts - timedelta(hours=2), last_ts - timedelta(hours=1), last_ts]
+    return pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(ts, utc=True),
+            "open": [last_close - 10.0, last_close - 8.0, last_close - 5.0],
+            "high": [last_close + 10.0, last_close + 12.0, last_close + 8.0],
+            "low": [last_close - 20.0, last_close - 18.0, last_close - 15.0],
+            "close": [last_close - 5.0, last_close - 2.0, last_close],
+            "volume": [100, 100, 100],
+        }
+    )
+
+
+def _bars_must_not_be_called(**kwargs):
+    raise AssertionError("bar fallback should not run when a position price exists")
+
+
+def test_get_current_price_uses_broker_position_price(tmp_db_path):
+    """When the broker reports an open position with a price, use it directly."""
+    runner = _make_runner(tmp_db_path)
+    runner._broker = SimpleNamespace(
+        get_position=lambda symbol: SimpleNamespace(current_price=73210.0),
+        get_bars=_bars_must_not_be_called,
+    )
+    assert runner._get_current_price() == pytest.approx(73210.0)
+
+
+def test_get_current_price_falls_back_to_fresh_mt5_bar_close(tmp_db_path):
+    """Regression (2026-05-27 fail-closed halt): MT5Adapter.get_bars returns an
+    int-indexed frame with the bar close time in a 'timestamp' COLUMN. The
+    fallback must read that column, not bars.index[-1] (an int) -- the old code
+    called int.replace(tzinfo=...) -> "'int' object has no attribute 'replace'"
+    -> None -> 3 consecutive "price fetch" failures -> spurious fail-closed halt
+    while the position was actually already gone."""
+    runner = _make_runner(tmp_db_path)
+    fresh = _mt5_shaped_bars(last_close=73000.0, age_hours=0.05)
+    runner._broker = SimpleNamespace(
+        get_position=lambda symbol: None,
+        get_bars=lambda **kw: fresh,
+    )
+    assert runner._get_current_price() == pytest.approx(73000.0)
+
+
+def test_get_current_price_rejects_stale_bar_fallback(tmp_db_path):
+    """A bar older than 2h must not price stop checks (audit M14): return None
+    rather than risk riding a real drawdown on a stale close."""
+    runner = _make_runner(tmp_db_path)
+    stale = _mt5_shaped_bars(last_close=73000.0, age_hours=5.0)
+    runner._broker = SimpleNamespace(
+        get_position=lambda symbol: None,
+        get_bars=lambda **kw: stale,
+    )
+    assert runner._get_current_price() is None

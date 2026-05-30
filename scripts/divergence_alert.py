@@ -65,12 +65,14 @@ def run(*, db_path: str, snapshot_dir: str, as_of: str,
         expected_yearly: dict[str, float],
         thresholds: dict[str, float], initial_equity: float,
         webhook_url: str | None,
+        warmup_days: int = 0,
         mt5_mod: Any | None = None) -> list[DivergenceFinding]:
     cfg = DivergenceConfig(
         as_of=as_of,
         expected_yearly=expected_yearly,
         thresholds=thresholds,
         initial_equity=initial_equity,
+        warmup_days=warmup_days,
     )
     findings = evaluate(db_path, cfg, mt5_mod=mt5_mod)
 
@@ -118,12 +120,14 @@ def run_from_config(*, as_of: str | None = None,
                                       config.get("initial_equity", 100_000.0)))
     thresholds = da_cfg.get("thresholds", dict(_DEFAULT_THRESHOLDS))
     expected_yearly = da_cfg.get("expected_yearly", dict(_DEFAULT_EXPECTED_YEARLY))
+    warmup_days = int(da_cfg.get("warmup_days", 0))
     webhook_url = (os.environ.get("DISCORD_WEBHOOK_URL") if use_discord else None)
 
     findings = run(
         db_path=db_path, snapshot_dir=snap_dir, as_of=as_of,
         expected_yearly=expected_yearly, thresholds=thresholds,
         initial_equity=initial_equity, webhook_url=webhook_url,
+        warmup_days=warmup_days,
     )
     summary = _summarize(findings)
     logger.info("Divergence run %s: %s", as_of, summary)

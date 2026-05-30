@@ -1748,16 +1748,23 @@ class BTCTrendRunner:
                 start=start,
             )
             if bars is not None and len(bars) > 0:
-                # Validate freshness — bars indexed by close time. If the
-                # latest bar close is older than 2 hours, treat as missing.
-                last_idx = bars.index[-1]
-                if hasattr(last_idx, "to_pydatetime"):
-                    last_dt = last_idx.to_pydatetime()
+                # Validate freshness. MT5Adapter.get_bars returns an int-indexed
+                # frame with the bar close time in a 'timestamp' COLUMN, so read
+                # that — NOT bars.index[-1], which is an integer RangeIndex
+                # position. The old code did int.replace(tzinfo=...) and raised
+                # "'int' object has no attribute 'replace'", collapsing the whole
+                # fallback to None and tripping a spurious fail-closed halt on
+                # 2026-05-27. The index is only datetime-like for DatetimeIndex
+                # frames (some mocks / the yfinance path), handled as a fallback.
+                if "timestamp" in getattr(bars, "columns", ()):
+                    last_dt = bars["timestamp"].iloc[-1]
                 else:
-                    last_dt = last_idx
-                if last_dt is not None and getattr(last_dt, "tzinfo", None) is None:
-                    last_dt = last_dt.replace(tzinfo=timezone.utc)
-                if last_dt is not None:
+                    last_dt = bars.index[-1]
+                if hasattr(last_dt, "to_pydatetime"):
+                    last_dt = last_dt.to_pydatetime()
+                if isinstance(last_dt, datetime):
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
                     age_s = (datetime.now(timezone.utc) - last_dt).total_seconds()
                     if age_s > 2 * 3600:
                         logger.warning(
@@ -1765,6 +1772,14 @@ class BTCTrendRunner:
                             "(>2h) — refusing to use for stop checks", age_s,
                         )
                         return None
+                else:
+                    # No usable bar timestamp — can't prove freshness, so refuse
+                    # to price stop checks rather than risk a stale close (M14).
+                    logger.warning(
+                        "BTCTrendRunner: bar fallback has no usable timestamp "
+                        "(got %r) — refusing to use for stop checks", last_dt,
+                    )
+                    return None
                 return float(bars["close"].iloc[-1])
         except Exception as exc:
             logger.warning("BTCTrendRunner: could not fetch current price: %s", exc)

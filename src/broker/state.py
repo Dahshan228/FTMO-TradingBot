@@ -119,6 +119,10 @@ class StateManager:
         "model_path",
         "stream_mode",
         "regime",
+        # Dashboard intent — equity bot writes this every bar tick; BTC/forex
+        # use 'mt5_btc:last_intent' / 'mt5_forex:last_intent:<sym>'. Read by
+        # health.check_bot_activity and the dashboard at this bare key.
+        "last_intent",
         # Account snapshot for the dashboard
         "account_equity",
         "account_cash",

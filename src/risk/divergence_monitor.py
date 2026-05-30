@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -58,6 +58,9 @@ class DivergenceConfig:
     backtest_trades_per_year: dict[str, float] = field(
         default_factory=lambda: {"equity": 28.0, "btc": 12.0, "forex": 30.0}
     )
+    # Suppress the 30d-trailing pace rules (R1, R4) until this many days of live
+    # history exist. 0 disables warmup (default — preserves prior behavior).
+    warmup_days: int = 0
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
@@ -81,6 +84,27 @@ def _safe_fetchall(conn: sqlite3.Connection, sql: str, params: tuple) -> list:
         return conn.execute(sql, params).fetchall()
     except sqlite3.OperationalError:
         return []
+
+
+def _days_live(conn: sqlite3.Connection, cfg: DivergenceConfig) -> int:
+    """Span in days from the earliest daily snapshot to as_of — a proxy for how
+    long this DB has been recording live data. The state DB is archived and
+    reset when switching FTMO accounts, so the earliest snapshot tracks the
+    current account's go-live. Returns 0 when no snapshots exist yet."""
+    rows = _safe_fetchall(
+        conn,
+        "SELECT MIN(snapshot_date) AS lo FROM daily_snapshots "
+        "WHERE snapshot_date <= ?",
+        (cfg.as_of,),
+    )
+    if not rows or rows[0]["lo"] is None:
+        return 0
+    try:
+        lo = datetime.fromisoformat(rows[0]["lo"])
+        end = datetime.fromisoformat(cfg.as_of)
+    except ValueError:
+        return 0
+    return max((end - lo).days, 0)
 
 
 def _r1_pnl_pace(conn: sqlite3.Connection, cfg: DivergenceConfig
@@ -276,8 +300,25 @@ def evaluate(db_path: str, cfg: DivergenceConfig, mt5_mod: Any | None = None
         out.extend(_r3_swap_drift(conn, cfg, mt5_mod))
         out.extend(_r4_trade_freq(conn, cfg))
         out.extend(_r5_floor_proximity(conn, cfg))
+        days_live = _days_live(conn, cfg) if cfg.warmup_days > 0 else None
     finally:
         conn.close()
+
+    # Warmup grace period: the 30d-trailing pace rules (R1 P&L, R4 trade-freq)
+    # are structurally unmeetable until ~30d of live history exist, so on a
+    # fresh account they page daily and train the operator to ignore Discord.
+    # Downgrade them to 'ok' (the alerter only posts alert/warn) with a note
+    # until enough history accrues. Floor / slippage / swap rules stay live —
+    # they are meaningful from the first trade.
+    if cfg.warmup_days > 0 and days_live is not None and days_live < cfg.warmup_days:
+        note = f" [warmup {days_live}/{cfg.warmup_days}d live]"
+        out = [
+            replace(f, severity="ok", message=f.message + note)
+            if (f.rule in ("R1", "R4") and f.severity in ("alert", "warn"))
+            else f
+            for f in out
+        ]
+
     severity_order = {"alert": 0, "warn": 1, "ok": 2}
     out.sort(key=lambda f: (severity_order[f.severity], f.rule, f.bot))
     return out
