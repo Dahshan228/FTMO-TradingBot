@@ -137,8 +137,14 @@ broker:
     # stop placed at that pair's original entry price (break-even on the add).
     # Same threshold and addon_fraction apply to all pairs. Walk-forward 4/4
     # windows on each of GBPJPY/USDJPY/CHFJPY individually.
+    # DISABLED 2026-06-02: the per-pair B6 backtest floored the add-on's realized
+    # loss at zero, so the Sharpe/income-improvement claims below are bug
+    # artifacts. Corrected accounting (scripts/audit_b6_addon_pnl.py) shows the
+    # forex add-ons add ~$0/yr AND LOWER Sharpe on all 3 pairs (GBPJPY 0.33->0.25,
+    # USDJPY 0.60->0.57, CHFJPY 0.69->0.65), losing on ~2/3 of fires. Turned off.
+    # See memory project_b6_addon_backtest_bug_2026_06_02.
     scale_on_profit:
-      enabled: true                # ENABLED 2026-05-08 for fresh-demo validation
+      enabled: false               # DISABLED 2026-06-02 (B6 backtest bug; forex add-on Sharpe-negative)
       threshold_atr: 1.0           # +1 ATR profit before add fires (0.5 = aggressive)
       # Forex per-pair sweep 2026-05-11: ALL 3 pairs (GBPJPY/USDJPY/CHFJPY)
       # show Sharpe AND income improvements at addon=0.75 vs 0.5:
