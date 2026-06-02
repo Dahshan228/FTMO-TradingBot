@@ -512,6 +512,17 @@ class ForexTrendRunner:
             if not broker_has_position:
                 self._reconcile_position_closed_externally(sym, pos)
                 continue
+            # A scale-on-profit add-on is a separate broker ticket with its own
+            # break-even SL. On a retrace it can close on that SL while the main
+            # (confirmed live above) stays open, so the broker-flat path won't
+            # catch it. Detect the vanished add-on ticket and clear the stale
+            # record -- otherwise it overstates combined exposure and blocks a
+            # fresh add-on until the main closes. Mirrors the main-leg reconcile
+            # (audit 2026-05-28; add-on leg added 2026-06-02). No ``continue``:
+            # the main's own stops still need evaluating this tick.
+            addon = pos.get("addon")
+            if addon is not None:
+                self._reconcile_addon_closed_externally(sym, addon)
             try:
                 current_price = self._get_current_price(sym)
             except Exception as exc:
@@ -576,6 +587,62 @@ class ForexTrendRunner:
             )
         except Exception:
             logger.exception("notifier failed on forex reconcile-flat notice")
+
+    def _reconcile_addon_closed_externally(
+        self, symbol: str, addon_snapshot: dict,
+    ) -> None:
+        """Clear a stale scale-on-profit add-on record when its broker ticket
+        is gone while the MAIN position is still open.
+
+        The add-on is a separate broker ticket with its own break-even SL at
+        the main's entry. On a retrace it closes on that SL on its own;
+        ``get_position`` still returns the live main, so the broker-flat
+        reconcile in ``_check_stops_and_ftmo`` never fires for it. Left
+        uncleared, the add-on record overstates combined exposure and blocks a
+        fresh add-on until the main closes. We confirm the add-on ticket is
+        absent from the broker's open refs, then clear only the add-on leg and
+        notify. The broker is authoritative, so we fabricate no fill/PnL -- the
+        daily snapshot captures the actual closed add-on trade from MT5.
+        """
+        addon_ref = addon_snapshot.get("broker_ref")
+        if addon_ref is None:
+            return
+        try:
+            open_refs = self._broker.get_open_refs(symbol)
+        except Exception as exc:
+            logger.error(
+                "ForexTrendRunner: %s add-on liveness check failed: %s "
+                "— leaving add-on state unchanged this tick", symbol, exc,
+            )
+            return
+        if open_refs is None:
+            return  # broker can't enumerate tickets -- take no action
+        if str(addon_ref) in {str(r) for r in open_refs}:
+            return  # add-on still open on the broker
+        with self._position_lock:
+            pos = self._positions.get(symbol)
+            if not pos or pos.get("addon") is None:
+                return  # a concurrent close already cleared it
+            pos["addon"] = None
+            self._persist_position(symbol)
+        entry_price = addon_snapshot.get("entry_price", 0.0)
+        lots = addon_snapshot.get("lots", 0.0)
+        logger.info(
+            "ForexTrendRunner: %s scale-on-profit add-on ticket %s no longer "
+            "open on broker (break-even SL fired; entry=%.5f lots=%.4f) — "
+            "clearing stale add-on record; main position unaffected.",
+            symbol, addon_ref, entry_price, lots,
+        )
+        try:
+            self._notifier.send_error(
+                f"Forex {symbol} scale-on-profit add-on closed externally "
+                f"(break-even SL): entry={entry_price:.5f} lots={lots:.4f}. "
+                "Bot cleared the stale add-on record; main position still open. "
+                "Not an error, no action needed.",
+                context=f"forex_addon_reconciled_flat_{symbol}",
+            )
+        except Exception:
+            logger.exception("notifier failed on forex add-on reconcile notice")
 
     # ------------------------------------------------------------------
     # Per-pair signal / entry / exit

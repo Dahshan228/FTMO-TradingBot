@@ -52,6 +52,10 @@ class MultiSymbolMockAdapter(BrokerAdapter):
         self._contract_size = contract_size_per_lot
         self._connected = True
         self._orders: list[Order] = []
+        # Open broker ticket refs per symbol. Lets tests model a
+        # scale-on-profit add-on (a 2nd ticket on the same symbol) closing on
+        # its own break-even SL while the main position stays open.
+        self._open_refs: dict[str, set[str]] = {s: set() for s in symbols}
 
     def set_price(self, symbol: str, price: float) -> None:
         self._prices[symbol] = price
@@ -76,16 +80,19 @@ class MultiSymbolMockAdapter(BrokerAdapter):
                 current_price=price,
             )
             self._sl[symbol] = sl
+            self._open_refs[symbol] = {ticket}
         elif side == "sell":
             if self._positions.get(symbol) is not None:
                 self._positions[symbol] = None
                 self._sl[symbol] = None
+                self._open_refs[symbol] = set()
             else:
                 self._positions[symbol] = BrokerPosition(
                     symbol=symbol, qty=float(qty), side="short",
                     avg_entry_price=price, unrealized_pnl=0.0,
                     current_price=price,
                 )
+                self._open_refs[symbol] = {ticket}
         order = Order(
             id=ticket, symbol=symbol, side=side,
             qty=float(qty), filled_qty=float(qty),
@@ -108,6 +115,9 @@ class MultiSymbolMockAdapter(BrokerAdapter):
 
     def list_positions(self) -> list[BrokerPosition]:
         return [p for p in self._positions.values() if p is not None]
+
+    def get_open_refs(self, symbol: str) -> set[str]:
+        return set(self._open_refs.get(symbol, set()))
 
     def get_account(self) -> AccountInfo:
         return AccountInfo(
@@ -1033,6 +1043,137 @@ def test_forex_close_position_reconciles_when_broker_already_flat(tmp_db_path):
     assert f"forex_position_reconciled_flat_{sym}" in contexts, (
         f"reconcile notice expected, got: {contexts}"
     )
+
+
+def test_check_stops_reconciles_addon_when_addon_ticket_closed(tmp_db_path, monkeypatch):
+    """A scale-on-profit add-on is a separate broker ticket with its own
+    break-even SL. On a retrace it can close on that SL while the MAIN
+    position stays open. The broker-flat check sees the live main, so without a
+    dedicated check the stale add-on record would linger -- overstating
+    combined exposure and blocking a fresh add-on -- until the main eventually
+    closes. The running loop must detect the add-on ticket is gone and clear
+    just the add-on, leaving the main intact. (CHFJPY add-on, 2026-06-01;
+    mirrors the main-leg reconcile from the 2026-05-28 audit.)
+    """
+    from src.strategies import forex_runner as fr
+
+    sym = "EURUSD.sim"
+    broker = MultiSymbolMockAdapter(
+        symbols=[sym, "GBPJPY.sim"],
+        prices={sym: 1.10, "GBPJPY.sim": 180.0},
+    )
+    # Main position still open on the broker; the add-on ticket is NO LONGER
+    # among the open refs (its break-even SL fired).
+    broker._positions[sym] = BrokerPosition(
+        symbol=sym, qty=0.1, side="long",
+        avg_entry_price=1.10, current_price=1.12, unrealized_pnl=0.0,
+    )
+    broker._open_refs[sym] = {"main_ref"}  # addon_ref absent -> add-on closed
+
+    notifier = MagicMock()
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._positions[sym] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005, "atr_stop_mult": 4.0,
+        "lots": 0.1, "broker_ref": "main_ref", "size_pct": 0.10,
+        "entry_time": datetime.now(timezone.utc), "sl_price": 1.08,
+        "addon": {
+            "entry_price": 1.11, "lots": 0.05, "broker_ref": "addon_ref",
+            "entry_time": datetime.now(timezone.utc), "sl_price": 1.10,
+            "size_pct": 0.075,
+        },
+    }
+    # Price above entry so neither inner-kill nor ATR stop fires -- isolate the
+    # add-on reconcile.
+    runner._get_current_price = lambda s: 1.12
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions[sym] is not None, "main position must stay open"
+    assert runner._positions[sym].get("addon") is None, (
+        "stale add-on record must be cleared once its broker ticket is gone"
+    )
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert f"forex_addon_reconciled_flat_{sym}" in contexts, (
+        f"expected add-on reconcile notice, got contexts: {contexts}"
+    )
+
+
+def _runner_with_live_addon(tmp_db_path, notifier):
+    """A runner holding a main + add-on on EURUSD with the broker's main
+    position live. Returns (runner, broker, sym) for add-on-reconcile guards."""
+    sym = "EURUSD.sim"
+    broker = MultiSymbolMockAdapter(
+        symbols=[sym, "GBPJPY.sim"],
+        prices={sym: 1.10, "GBPJPY.sim": 180.0},
+    )
+    broker._positions[sym] = BrokerPosition(
+        symbol=sym, qty=0.1, side="long",
+        avg_entry_price=1.10, current_price=1.12, unrealized_pnl=0.0,
+    )
+    runner = _make_runner(tmp_db_path, broker=broker, notifier=notifier)
+    runner._positions[sym] = {
+        "entry_price": 1.10, "entry_atr_price": 0.005, "atr_stop_mult": 4.0,
+        "lots": 0.1, "broker_ref": "main_ref", "size_pct": 0.10,
+        "entry_time": datetime.now(timezone.utc), "sl_price": 1.08,
+        "addon": {
+            "entry_price": 1.11, "lots": 0.05, "broker_ref": "addon_ref",
+            "entry_time": datetime.now(timezone.utc), "sl_price": 1.10,
+            "size_pct": 0.075,
+        },
+    }
+    runner._get_current_price = lambda s: 1.12
+    return runner, broker, sym
+
+
+def test_check_stops_keeps_addon_when_addon_ticket_still_open(tmp_db_path, monkeypatch):
+    """The add-on must NOT be cleared while its ticket is still open."""
+    from src.strategies import forex_runner as fr
+
+    notifier = MagicMock()
+    runner, broker, sym = _runner_with_live_addon(tmp_db_path, notifier)
+    broker._open_refs[sym] = {"main_ref", "addon_ref"}  # both still open
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions[sym]["addon"] is not None, "add-on must be kept"
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert f"forex_addon_reconciled_flat_{sym}" not in contexts
+
+
+def test_check_stops_keeps_addon_when_open_refs_check_errors(tmp_db_path, monkeypatch):
+    """If the broker liveness check raises, leave the add-on untouched (we must
+    never clear an add-on we can't confirm is gone)."""
+    from src.strategies import forex_runner as fr
+
+    notifier = MagicMock()
+    runner, broker, sym = _runner_with_live_addon(tmp_db_path, notifier)
+    broker.get_open_refs = MagicMock(side_effect=RuntimeError("comms blip"))
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions[sym]["addon"] is not None, "add-on must be kept on error"
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert f"forex_addon_reconciled_flat_{sym}" not in contexts
+
+
+def test_check_stops_keeps_addon_when_broker_cannot_enumerate_refs(tmp_db_path, monkeypatch):
+    """A broker that can't enumerate tickets returns None; treat as unknown and
+    take no action (default ABC behavior for non-MT5 adapters)."""
+    from src.strategies import forex_runner as fr
+
+    notifier = MagicMock()
+    runner, broker, sym = _runner_with_live_addon(tmp_db_path, notifier)
+    broker.get_open_refs = lambda s: None  # capability unsupported
+    monkeypatch.setattr(fr, "_is_forex_market_open", lambda now=None: True)
+
+    runner._check_stops_and_ftmo()
+
+    assert runner._positions[sym]["addon"] is not None, "add-on must be kept when unknown"
+    contexts = [c.kwargs.get("context") for c in notifier.send_error.call_args_list]
+    assert f"forex_addon_reconciled_flat_{sym}" not in contexts
 
 
 # ---------------------------------------------------------------------------

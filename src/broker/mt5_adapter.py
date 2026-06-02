@@ -236,6 +236,25 @@ class MT5Adapter(BrokerAdapter):
             unrealized_pnl=float(p.profit),
         )
 
+    def get_open_refs(self, symbol: str) -> set[str]:
+        """Return every open position ticket for ``symbol`` as strings.
+
+        Unlike ``get_position`` (which surfaces only ``positions[0]``), this
+        returns all tickets so callers can tell whether a specific leg -- e.g.
+        a scale-on-profit add-on that closed on its own break-even SL while the
+        main is still open -- is gone. Raises on a comms failure (mirrors
+        ``get_position``); a returned set is authoritative (empty == flat).
+        """
+        resolved = self._resolve_for_call(symbol)
+        positions = self._retry(
+            lambda: self._mt5.positions_get(symbol=resolved)
+        )
+        if positions is None:
+            raise BrokerAPIError(
+                f"positions_get failed: {self._mt5.last_error()}"
+            )
+        return {str(p.ticket) for p in positions}
+
     def get_order(self, order_id: str) -> Order:
         order_id_int = int(order_id)
         result = self._mt5.orders_get(ticket=order_id_int)

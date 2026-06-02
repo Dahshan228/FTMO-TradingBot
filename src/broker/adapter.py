@@ -138,6 +138,18 @@ class BrokerAdapter(ABC):
     def get_position(self, symbol: str) -> BrokerPosition | None:
         ...
 
+    def get_open_refs(self, symbol: str) -> set[str] | None:
+        """Return the set of open broker position refs (tickets) for ``symbol``.
+
+        Used to detect when a scale-on-profit add-on -- a separate broker
+        ticket from the main position -- has closed on its own break-even SL
+        while the main is still open (``get_position`` only surfaces one
+        position per symbol). Returns ``None`` when the broker cannot enumerate
+        per-position tickets; callers must treat ``None`` as "unknown" and take
+        no action. MT5Adapter overrides this with a ``positions_get`` query.
+        """
+        return None
+
     @abstractmethod
     def get_account(self) -> AccountInfo:
         ...
