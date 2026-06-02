@@ -18,9 +18,17 @@ Negative values represent COST (long pays). Positive = carry income (long earns)
 from __future__ import annotations
 
 # BTC long-swap on FTMO CFD wrapper.
-# Live measured 2026-05-08 → 2026-05-15: -0.072 to -0.075%/day. Use the floor
-# of that range so backtest drag is slightly conservative vs live.
-BTC_SWAP_PCT_PER_DAY = 0.00072  # cost; use as negative drag in P&L modeling
+# Live measured 2026-05-08 → 2026-05-15: -0.072 to -0.075%/day (floor used).
+# RECALIBRATED 2026-06-02: realized swap drifted up. Divergence rule R3 read
+# 0.098%/day averaged over the last 10 closed BTC trades (+36% vs the old
+# 0.072% floor; the monitor flagged +20% on 2026-05-08, now +36%). Bumped to
+# 0.00085 -- a conservative midpoint, NOT the full 0.098 spike, since the broker
+# rate is variable and the closed-trade sample is modest. This re-baselines R3
+# (delta back to ~+15%, OK band; re-warns only if realized swap exceeds
+# ~0.106%/day) and makes BTC backtest income honest (~ -$1,400/yr more drag at
+# $200K than the old floor). Mitigation is NOT an option (exhaustively closed
+# 2026-05-15) -- this is projection-honesty only.
+BTC_SWAP_PCT_PER_DAY = 0.00085  # cost; use as negative drag in P&L modeling
 
 # Equity (US500 / SPX index CFD) long-swap.
 # Live measured 2026-04-27 → 2026-05-09: -0.0098%/day single-trade sample.

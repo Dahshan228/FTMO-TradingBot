@@ -182,7 +182,7 @@ def _r2_slippage(conn: sqlite3.Connection, cfg: DivergenceConfig
 def _r3_swap_drift(conn: sqlite3.Connection, cfg: DivergenceConfig,
                    mt5_mod: Any | None) -> list[DivergenceFinding]:
     out: list[DivergenceFinding] = []
-    expected_pct = cfg.backtest_swap_per_day.get("btc", 0.00072)
+    expected_pct = cfg.backtest_swap_per_day.get("btc", BTC_SWAP_PCT_PER_DAY)
     if expected_pct <= 0:
         return out
     rows = _safe_fetchall(

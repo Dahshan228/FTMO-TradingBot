@@ -11,16 +11,18 @@ from __future__ import annotations
 
 
 def test_btc_swap_rate_is_live_calibrated():
-    """The central BTC swap constant must equal the live-measured rate.
+    """The central BTC swap constant must equal the live-calibrated rate.
 
     If broker conditions change and this rate drifts, update swap_rates.py
-    in one place rather than chasing duplicates across scripts. Live-measured
-    range as of 2026-05-15: -0.072 to -0.075%/day. Use the floor (most
-    conservative for backtest income forecasts).
+    in one place rather than chasing duplicates across scripts. Recalibrated
+    2026-06-02: realized swap rose to ~0.098%/day (R3 +36% vs the old 0.072%
+    floor); bumped to a conservative 0.085%/day midpoint (not the full spike,
+    since the broker rate is variable). Mitigation stays closed -- this is
+    projection-honesty only.
     """
     from src.risk.swap_rates import BTC_SWAP_PCT_PER_DAY
-    assert BTC_SWAP_PCT_PER_DAY == 0.00072, (
-        "BTC swap rate drifted from live-measured baseline. If broker raised "
+    assert BTC_SWAP_PCT_PER_DAY == 0.00085, (
+        "BTC swap rate drifted from live-calibrated baseline. If broker raised "
         "rates, update both swap_rates.py AND re-calibrate backtest income forecasts."
     )
 
