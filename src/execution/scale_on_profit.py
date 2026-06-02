@@ -3,16 +3,26 @@ from __future__ import annotations
 """Scale-on-profit add-on logic — pure functions reused by all bot runners.
 
 Adds a fraction of the original position size once price moves N ATR in the
-trade's favor. The add-on's stop is set at the original entry price, so the
-add-on cannot produce a gross loss: if price retraces to entry the add-on
-exits at break-even, while the original position retains its own ATR/trail
-stop and continues to manage drawdown.
+trade's favor. The add-on's stop is set at the ORIGINAL position's entry price.
+
+IMPORTANT — "break-even" refers to the MAIN position, NOT the add-on. The add-on
+ENTERS at the +N ATR trigger price but its stop sits N ATR lower (at the main's
+entry), so a retrace to that stop is a real ~N-ATR LOSS on the add-on leg
+(worst case ~= threshold_atr * ATR_at_entry * addon_size). The stop placement
+caps how far the add-on can drag the COMBINED position below your original
+entry; it does NOT make the add-on itself risk-free. (Live CHFJPY add-on,
+2026-06-01: closed at -$77.57 on exactly this retrace.)
 
 This is structurally distinct from the failed pyramiding test (Test #13,
-2026-04). That test stacked ATR-based stops on each add-on, accumulating
-drawdown risk across the stack. The break-even-stop semantics here cap the
-worst-case add-on outcome at zero gross PnL, which is what made it pass
-walk-forward on BTC and forex (Wave 2A research, 2026-05-08).
+2026-04), which stacked ATR-based stops accumulating drawdown across the stack.
+The add-on is net +EV because in-trend continuation pays more than the ~N-ATR
+giveback on retraces -- NOT because it can't lose.
+
+NOTE (audit 2026-06-02): the original B6 backtests overstated this edge ~4x by
+flooring the add-on's realized loss at zero. Correct accounting
+(`scripts/audit_b6_addon_pnl.py`) shows BTC add-on ~+$3.5K/yr but the forex
+add-ons near zero AND Sharpe-negative. Trust the audit, not the 2026-05-11
+`test_*_b6_*.py` scripts.
 
 Usage from a runner:
 
@@ -84,13 +94,15 @@ def addon_size_pct(
 
 
 def addon_break_even_stop(side: str, original_entry_price: float) -> float:
-    """Return the break-even stop price for the add-on.
+    """Return the add-on's stop price = the ORIGINAL position's entry price.
 
-    The add-on's SL is set at the ORIGINAL position's entry price. This
-    means: if price retraces from the +N ATR profit zone all the way back
-    to the original entry, the add-on closes at break-even (gross of
-    spread / commission), and the main position's own ATR stop continues
-    to handle the rest of the drawdown.
+    "break-even" here means the MAIN position's break-even, not the add-on's.
+    The add-on entered ~threshold_atr ATR ABOVE this level (that's the trigger),
+    so if price retraces all the way back to the original entry, the add-on is
+    stopped at a ~threshold_atr-ATR LOSS (not break-even). What this stop
+    guarantees is that the add-on is closed by the time your ORIGINAL position
+    is back to flat, so the add-on can't drag the combined trade below your core
+    entry; the main's own ATR stop then handles the rest.
 
     Same value for long and short — the stop is the original entry price;
     side just determines which way ``current_price`` has to move to hit it.

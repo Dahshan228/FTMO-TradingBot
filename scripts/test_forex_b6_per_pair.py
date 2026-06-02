@@ -1,5 +1,12 @@
 """Forex B6 parameters per-pair sweep.
 
+!!! KNOWN-BUGGY ADD-ON ACCOUNTING (flagged 2026-06-02) !!!
+This sweep floors the add-on's realized P&L at zero (`max(... , 0.0)`, ~line 115),
+so its "all 3 pairs improve at addon=0.75" conclusion is a backtest artifact.
+Correct accounting (`scripts/audit_b6_addon_pnl.py`) shows the forex add-ons add
+~$0/yr AND lower Sharpe on every pair. Do NOT trust this script's output.
+Kept as the audit record of the (since-corrected) 2026-05-11 decision.
+
 Production: uniform B6 trigger=1.0 ATR, addon_fraction=0.5 for all 3 pairs.
 
 GBPJPY, USDJPY, CHFJPY have different volatility / trend characteristics —

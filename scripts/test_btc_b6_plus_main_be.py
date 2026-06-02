@@ -1,5 +1,12 @@
 """Combined B6 addon + main-position BE protection on BTC.
 
+!!! KNOWN-BUGGY ADD-ON ACCOUNTING (flagged 2026-06-02) !!!
+This script floors the add-on's realized P&L at zero (`max(raw, 0.0)`, ~line 191)
+and never closes the add-on at its own stop independently -- so it OVERSTATES the
+B6 add-on edge ~4x. The MAIN-BE finding (config C, add-on off) is unaffected and
+still valid. For correct add-on numbers use `scripts/audit_b6_addon_pnl.py`.
+Kept as the audit record of what drove the (since-corrected) 2026-05-11 decision.
+
 Production today: B6 addon fires at +1 ATR with break-even SL on the addon.
 The MAIN keeps its static -2 ATR stop, so a retrace to entry costs the main's
 unrealized profit + the cost of riding the rest of the way down.
