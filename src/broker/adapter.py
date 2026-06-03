@@ -40,6 +40,10 @@ class AccountInfo:
     equity: float
     cash: float
     buying_power: float
+    # Realized balance (excludes floating P/L). FTMO's daily-loss reference is
+    # the BALANCE at 00:00 CE(S)T, not equity. Defaults to 0.0 for adapters
+    # that don't distinguish it; callers that need it fall back to equity.
+    balance: float = 0.0
 
 
 class BrokerAPIError(Exception):

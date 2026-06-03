@@ -244,16 +244,16 @@ class BTCTrendRunner:
             misfire_grace_time=3600,
         )
 
-        # FTMO daily baseline sync at 17:01 Europe/Prague — 1 minute after
-        # the equity bot's canonical reset (17:00) so the saved value is
-        # available when BTC reads it. With this offset BTC reads the
+        # FTMO daily baseline sync at 00:01 Europe/Prague — 1 minute after
+        # the equity bot's canonical reset (00:00 midnight CE(S)T) so the saved
+        # value is available when BTC reads it. With this offset BTC reads the
         # equity bot's value via FTMOStateStore.load_prev_day_close()
         # instead of calling get_account independently. Falls back to
         # direct get_account if the equity bot baseline isn't present.
         scheduler.add_job(
             self._ftmo_daily_baseline_reset,
             "cron",
-            hour=17,
+            hour=0,
             minute=1,
             timezone=ZoneInfo("Europe/Prague"),
             id="btc_ftmo_daily_baseline_reset",
@@ -2040,7 +2040,7 @@ class BTCTrendRunner:
     # ------------------------------------------------------------------
 
     def _ftmo_daily_baseline_reset(self) -> None:
-        """Sync FTMO daily baseline at 17:00 Europe/Prague.
+        """Sync FTMO daily baseline at 00:00 Europe/Prague (midnight CE(S)T).
 
         Reads the equity bot's canonical baseline (provider="mt5") rather
         than calling get_account() independently. Three independent
@@ -2060,7 +2060,7 @@ class BTCTrendRunner:
         # provider) to read its persisted value.
         #
         # Freshness guard (audit H4): the equity bot writes its baseline at
-        # 17:00 Prague; we run at 17:01. If the equity bot is delayed
+        # 00:00 Prague; we run at 00:01. If the equity bot is delayed
         # (Streamlit holding a read lock, GC pause, scheduler misfire), a
         # plain read would return YESTERDAY's value and silently install
         # a wrong floor. Retry up to a few seconds while the value is stale.
@@ -2070,7 +2070,7 @@ class BTCTrendRunner:
             from src.risk.ftmo_compliance import FTMOStateStore as _Store
             equity_store = _Store(self._state._db, provider="mt5")
             # Accept the read if the update was within the last 600 seconds
-            # (10 minutes — comfortably covers an on-time 17:00 write plus
+            # (10 minutes — comfortably covers an on-time 00:00 write plus
             # any reasonable scheduler jitter).
             for _attempt in range(5):
                 equity, age = equity_store.load_prev_day_close_with_age()
@@ -2095,9 +2095,13 @@ class BTCTrendRunner:
             # write a baseline that disagrees with the equity bot's, so the
             # three bots end up gating against different floors. Surface this
             # loudly so the operator can investigate why the equity bot
-            # missed its 17:00 reset.
+            # missed its 00:00 reset.
             try:
-                equity = float(self._broker.get_account().equity)
+                _acct = self._broker.get_account()
+                # FTMO references BALANCE at midnight; equity fallback if unset.
+                equity = float(
+                    _acct.balance if _acct.balance and _acct.balance > 0 else _acct.equity
+                )
             except Exception as exc:
                 logger.error(
                     "BTCTrendRunner: FTMO baseline reset: get_account failed: %s",
@@ -2113,7 +2117,7 @@ class BTCTrendRunner:
             try:
                 self._notifier.send_error(
                     f"BTC FTMO baseline fell back to direct get_account "
-                    f"(equity={equity:.2f}). Equity bot's 17:00 reset was "
+                    f"(equity={equity:.2f}). Equity bot's 00:00 reset was "
                     "not persisted — bots may now have diverging FTMO "
                     "floors. Investigate equity bot status.",
                     context="btc_ftmo_baseline_fallback",

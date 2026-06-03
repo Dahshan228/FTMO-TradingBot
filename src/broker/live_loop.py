@@ -362,8 +362,8 @@ class LiveTradingLoop:
             self._adaptive_threshold = None
 
         # FTMO compliance overlay. Optional — None means Alpaca / non-FTMO path.
-        # When present, the daily baseline reset job fires at 17:00 Europe/Prague
-        # to capture broker equity as the new prev-day close.
+        # When present, the daily baseline reset job fires at 00:00 Europe/Prague
+        # (midnight CE(S)T) to capture the broker balance as the day-start reference.
         self._ftmo_compliance = ftmo_compliance
         self._ftmo_store: "FTMOStateStore | None" = None  # type: ignore[name-defined]
         if ftmo_compliance is not None and config.get("broker", {}).get("provider") == "mt5":
@@ -589,9 +589,10 @@ class LiveTradingLoop:
             id="drift_check",
         )
 
-        # FTMO daily baseline reset. Fires at 17:00 Europe/Prague (server EOD)
-        # to capture broker equity as the new prev-day close for the daily loss
-        # limit calculation. Only scheduled when ftmo_compliance is configured.
+        # FTMO daily baseline reset. Fires at 00:00 Europe/Prague (midnight
+        # CE(S)T — FTMO's documented daily reset) to capture the broker BALANCE
+        # as the day-start reference for the daily-loss limit. Every day incl.
+        # weekends (Swing holds over weekends). Only when ftmo_compliance is set.
         if self._ftmo_compliance is not None:
             server_tz_str = (
                 self._config.get("broker", {}).get("mt5", {}).get("server_tz", "Europe/Prague")
@@ -599,7 +600,7 @@ class LiveTradingLoop:
             server_tz = ZoneInfo(server_tz_str)
             scheduler.add_job(
                 self._ftmo_daily_baseline_reset,
-                CronTrigger(hour=17, minute=0, timezone=server_tz),
+                CronTrigger(hour=0, minute=0, timezone=server_tz),
                 id="ftmo_daily_baseline_reset",
                 misfire_grace_time=3600,
             )
@@ -1209,9 +1210,11 @@ class LiveTradingLoop:
             return
 
         if not self._ftmo_compliance.check_daily_limit(equity):
-            baseline = getattr(self._ftmo_compliance, "daily_loss_baseline", None)
+            fc = self._ftmo_compliance
+            baseline = getattr(fc, "daily_loss_baseline", None)
             floor_str = (
-                f"{baseline * 0.95:.2f}" if baseline else "n/a"
+                f"{baseline - fc.daily_loss_pct * fc.initial_balance:.2f}"
+                if baseline else "n/a"
             )
             logger.error(
                 f"FTMO DAILY LIMIT HIT -- equity={equity:.2f} below "
@@ -1251,9 +1254,10 @@ class LiveTradingLoop:
         No-op when ``_ftmo_store`` is None (Alpaca / non-FTMO path).
 
         The history is a list of ``(date_iso, cumulative_dollar_pnl)`` tuples
-        keyed by FTMO server-local date (Europe/Prague). FTMO's daily-baseline
-        cut is 17:00 Prague; bucketing by UTC date splits a single FTMO
-        trading day across two history rows and gives the consistency rule the
+        keyed by FTMO server-local date (Europe/Prague). FTMO's daily reset is
+        00:00 Prague (midnight CE(S)T), so bucketing by the Prague calendar date
+        matches the daily-baseline boundary; bucketing by UTC date would split a
+        single FTMO trading day across two rows and give the consistency rule the
         wrong denominator. Audit B-CET-bucket.
         """
         if self._ftmo_store is None:
@@ -3376,9 +3380,9 @@ class LiveTradingLoop:
 
         MT5/FTMO exception: when provider=mt5 and _ftmo_compliance is configured,
         do NOT clear _paused at NYSE 09:30 ET. The FTMO daily-loss baseline resets
-        at 17:00 Europe/Prague (10:00-11:00 ET depending on DST), which is AFTER
-        the NYSE open. Clearing the pause here would allow entries for 30-90 minutes
-        while the account is still below yesterday's FTMO floor. The FTMO baseline
+        on its own schedule (00:00 Europe/Prague — midnight CE(S)T), not at the
+        NYSE open. Clearing the pause here would allow entries while the account is
+        still below the FTMO floor for the current FTMO day. The FTMO baseline
         reset job (_ftmo_daily_baseline_reset) is responsible for un-pausing once
         the new day's baseline is captured and compliance re-confirmed.
         """
@@ -3395,7 +3399,7 @@ class LiveTradingLoop:
         if provider == "mt5" and self._ftmo_compliance is not None:
             logger.info(
                 "Daily reset: MT5/FTMO provider detected — deferring pause-clear "
-                "to FTMO baseline reset job at 17:00 Prague"
+                "to FTMO baseline reset job at 00:00 Prague"
             )
             return
         if (
@@ -3409,10 +3413,12 @@ class LiveTradingLoop:
             self._save_halt_flags()
 
     def _ftmo_daily_baseline_reset(self) -> None:
-        """Capture broker equity at 17:00 Europe/Prague as the FTMO daily baseline.
+        """Capture broker BALANCE at 00:00 Europe/Prague as the FTMO daily baseline.
 
-        Called by the APScheduler cron job. No-op when ftmo_compliance or
-        ftmo_store are not configured (Alpaca / non-FTMO path).
+        FTMO's daily floor = day-start balance - 5% of initial; the reference is
+        the BALANCE at midnight CE(S)T (equity fallback for adapters that don't
+        report balance). Called by the APScheduler cron job. No-op when
+        ftmo_compliance or ftmo_store are not configured (Alpaca / non-FTMO path).
 
         After resetting the baseline, clears _paused if the only reason for
         the pause was an FTMO daily-loss trip and the new baseline brings
@@ -3422,21 +3428,27 @@ class LiveTradingLoop:
         Runs under ``_decision_lock`` so the read-check-write sequence on
         ``_paused`` / ``_pause_reason`` cannot interleave with the bar
         handler thread (which also reads/writes those flags). Without the
-        lock, a bar arriving within ~1s of the 17:00 cron job could either
+        lock, a bar arriving within ~1s of the 00:00 cron job could either
         leave the bot paused all day or admit an entry the moment after the
         scheduler clears the pause.
         """
         if self._ftmo_compliance is None or self._ftmo_store is None:
             return
         try:
-            equity = self._broker.get_account().equity
+            acct = self._broker.get_account()
+            equity = acct.equity
+            # FTMO references the BALANCE (realized) at midnight, not equity.
+            # Fall back to equity for adapters that don't report balance.
+            day_start = acct.balance if acct.balance and acct.balance > 0 else equity
         except Exception as exc:
             logger.error(f"FTMO baseline reset: get_account failed: {exc}")
             return
         with self._decision_lock:
-            self._ftmo_store.save_prev_day_close(equity)
-            self._ftmo_compliance.update_daily_baseline(equity)
-            logger.info(f"FTMO daily baseline reset: equity={equity:.2f}")
+            self._ftmo_store.save_prev_day_close(day_start)
+            self._ftmo_compliance.update_daily_baseline(day_start)
+            logger.info(
+                f"FTMO daily baseline reset: balance={day_start:.2f} equity={equity:.2f}"
+            )
 
             # Auto-clear an FTMO-trip-only pause. The new baseline grants a fresh
             # 5% daily envelope; if no other halt source is active and both FTMO
@@ -4343,7 +4355,7 @@ class LiveTradingLoop:
                 if not self._ftmo_compliance.check_daily_limit(equity):
                     raise RuntimeError(
                         f"resume blocked: equity {equity:.2f} below FTMO daily floor. "
-                        "Wait for 17:00 Prague baseline reset or resume with "
+                        "Wait for 00:00 Prague baseline reset or resume with "
                         "args={'force': true}."
                     )
             self._paused = False

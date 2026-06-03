@@ -262,12 +262,12 @@ class ForexTrendRunner:
             id="forex_daily_signal",
             misfire_grace_time=3600,
         )
-        # FTMO baseline sync at 17:02 Europe/Prague — 2 min after equity
-        # bot's canonical reset (17:00). Reads the equity bot's saved
-        # value rather than fetching independently to avoid read-skew.
+        # FTMO baseline sync at 00:02 Europe/Prague — 2 min after equity
+        # bot's canonical reset (00:00 midnight CE(S)T). Reads the equity bot's
+        # saved value rather than fetching independently to avoid read-skew.
         scheduler.add_job(
             self._ftmo_daily_baseline_reset, "cron",
-            hour=17, minute=2, timezone=ZoneInfo("Europe/Prague"),
+            hour=0, minute=2, timezone=ZoneInfo("Europe/Prague"),
             id="forex_ftmo_daily_baseline_reset", misfire_grace_time=3600,
         )
         if self._control_bus is not None:
@@ -1714,7 +1714,11 @@ class ForexTrendRunner:
             )
         if equity is None:
             try:
-                equity = float(self._broker.get_account().equity)
+                _acct = self._broker.get_account()
+                # FTMO references BALANCE at midnight; equity fallback if unset.
+                equity = float(
+                    _acct.balance if _acct.balance and _acct.balance > 0 else _acct.equity
+                )
             except Exception as exc:
                 logger.error(
                     "ForexTrendRunner: FTMO baseline reset: get_account failed: %s",
@@ -1734,7 +1738,7 @@ class ForexTrendRunner:
             try:
                 self._notifier.send_error(
                     f"Forex FTMO baseline fell back to direct get_account "
-                    f"(equity={equity:.2f}). Equity bot's 17:00 reset was "
+                    f"(equity={equity:.2f}). Equity bot's 00:00 reset was "
                     "not persisted — bots may now have diverging FTMO "
                     "floors. Investigate equity bot status.",
                     context="forex_ftmo_baseline_fallback",

@@ -71,6 +71,7 @@ def test_ftmo_daily_limit_pauses_loop():
     loop._ftmo_compliance.check_overall_limit.return_value = True
     loop._ftmo_compliance.daily_loss_baseline = 100_000.0
     loop._ftmo_compliance.initial_balance = 100_000.0
+    loop._ftmo_compliance.daily_loss_pct = 0.05
     loop.broker = MagicMock()
     loop.broker.get_account.return_value = MagicMock(equity=94_000.0)
     loop._set_paused = MagicMock()

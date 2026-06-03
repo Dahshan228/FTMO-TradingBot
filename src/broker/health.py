@@ -491,15 +491,14 @@ class HealthChecker:
             status,
             f"equity=${equity:,.2f}  floor=${overall_floor:,.2f}  margin={overall_margin_pct:.2f}%",
         ))
-        # Daily — needs the prev-day close from FTMO state store. When it's
-        # absent (first session, or reset job missed because bot crashed
-        # past 17:00 Prague), the runtime falls back to using the higher
-        # of (prev_close, initial_balance). Mirror that here so the check
-        # is meaningful from day 1.
+        # Daily — needs the day-start balance from FTMO state store. When it's
+        # absent (first session, or reset job missed because bot crashed past
+        # the 00:00 Prague reset), fall back to initial_balance. FTMO floor =
+        # day-start balance - 5% of INITIAL capital (mirrors FTMOCompliance).
         prev_close = self._load_ftmo_prev_close()
-        baseline = max(prev_close or 0, self.initial_balance)
+        baseline = prev_close if prev_close else self.initial_balance
         baseline_source = "captured" if prev_close else "init_balance fallback"
-        daily_floor = baseline * (1 - self.daily_loss_pct)
+        daily_floor = baseline - self.daily_loss_pct * self.initial_balance
         daily_margin_pct = (equity - daily_floor) / equity * 100 if equity > 0 else 0
         if daily_margin_pct < 1:
             status = FAIL

@@ -199,6 +199,7 @@ class MT5Adapter(BrokerAdapter):
             equity=float(acct.equity),
             cash=float(acct.balance),
             buying_power=float(acct.margin_free),
+            balance=float(acct.balance),
         )
 
     def get_position(self, symbol: str) -> BrokerPosition | None:

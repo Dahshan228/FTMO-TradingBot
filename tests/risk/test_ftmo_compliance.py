@@ -11,33 +11,43 @@ import pytest
 from src.risk.ftmo_compliance import FTMOCompliance
 
 
-def test_daily_limit_uses_max_of_prev_close_and_initial_balance():
+def test_daily_limit_default_baseline_is_initial():
     fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10)
-    # No prev-day close yet — baseline = initial_balance
+    # No day-start balance yet — baseline = initial_balance.
     assert fc.daily_loss_baseline == 100_000.0
-    # 5% below initial = $95k floor; 1-cent buffer trips gate at $95_000.01
+    # FTMO floor = baseline - 5% of INITIAL = 100k - 5k = 95k. 1-cent buffer.
     assert fc.check_daily_limit(equity=95_001.0) is True
     assert fc.check_daily_limit(equity=94_999.0) is False
-    # Edge case: exactly at the floor (or within 1 cent) must also trip — defensive.
     assert fc.check_daily_limit(equity=95_000.005) is False
     assert fc.check_daily_limit(equity=95_000.01) is False   # exactly at buffer boundary
 
 
-def test_daily_baseline_uses_higher_of_two_after_winning_day():
+def test_daily_limit_is_5pct_of_initial_not_of_baseline_when_in_profit():
+    """FTMO Swing: daily floor = day-start balance - 5% of INITIAL capital
+    (a fixed $ amount), NOT 5% of the (higher) day-start balance. Getting this
+    wrong is the dangerous direction — it lets the account drop PAST FTMO's
+    real floor when in profit. (Audit 2026-06-02.)
+    """
     fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10)
-    fc.update_daily_baseline(close_equity=105_000.0)
-    # Now baseline = max(105_000, 100_000) = 105_000
+    fc.update_daily_baseline(day_start_balance=105_000.0)
     assert fc.daily_loss_baseline == 105_000.0
-    # 5% below 105k = $99,750 floor
-    assert fc.check_daily_limit(equity=99_751.0) is True
-    assert fc.check_daily_limit(equity=99_749.0) is False
+    # FTMO floor = 105k - 5%*100k = 100,000  (NOT 105k*0.95 = 99,750).
+    assert fc.check_daily_limit(equity=100_001.0) is True
+    assert fc.check_daily_limit(equity=99_999.0) is False
+    # The old buggy floor (99,750) would have PASSED 99,999 — that's the breach.
 
 
-def test_daily_baseline_uses_initial_after_losing_day():
+def test_daily_baseline_tracks_actual_balance_no_clamp_to_initial():
+    """FTMO references the actual day-start balance, even below initial — it does
+    NOT clamp to initial. (The old max(prev, initial) clamp was over-strict when
+    down; the overall 10% floor is the real backstop in drawdown.)
+    """
     fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10)
-    fc.update_daily_baseline(close_equity=98_000.0)
-    # Baseline = max(98_000, 100_000) = 100_000
-    assert fc.daily_loss_baseline == 100_000.0
+    fc.update_daily_baseline(day_start_balance=98_000.0)
+    assert fc.daily_loss_baseline == 98_000.0
+    # Floor = 98k - 5%*100k = 93k.
+    assert fc.check_daily_limit(equity=93_001.0) is True
+    assert fc.check_daily_limit(equity=92_999.0) is False
 
 
 def test_overall_limit_always_against_initial_balance():
@@ -46,7 +56,7 @@ def test_overall_limit_always_against_initial_balance():
     assert fc.check_overall_limit(equity=90_001.0) is True
     assert fc.check_overall_limit(equity=89_999.0) is False
     # Even after a winning streak, the overall limit doesn't move up
-    fc.update_daily_baseline(close_equity=130_000.0)
+    fc.update_daily_baseline(day_start_balance=130_000.0)
     assert fc.check_overall_limit(equity=89_999.0) is False
 
 
@@ -63,15 +73,15 @@ def test_consistency_rule_warns_only():
 
 def test_progress_reports_distance_to_targets():
     fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10)
-    fc.update_daily_baseline(close_equity=103_000.0)
+    fc.update_daily_baseline(day_start_balance=103_000.0)
 
     progress = fc.progress(equity=102_500.0)
-    # Denominators are FTMO baselines, not current equity:
-    #   daily   -> daily_loss_baseline (max(prev_close, initial) == 103_000)
-    #   overall -> initial_balance (100_000)
-    # This makes the identity drawdown + headroom == FTMO limit hold exactly.
+    # FTMO daily floor = day-start balance - 5% of INITIAL = 103_000 - 5_000 = 98_000.
+    # Distance denominators are initial_balance for BOTH daily and overall, so the
+    # identity drawdown + headroom == FTMO limit (5% / 10%) holds exactly.
+    assert progress["daily_loss_floor"] == pytest.approx(98_000.0, rel=1e-6)
     assert progress["distance_to_daily_loss_pct"] == pytest.approx(
-        (102_500.0 - 103_000.0 * 0.95) / 103_000.0, rel=1e-6
+        (102_500.0 - 98_000.0) / 100_000.0, rel=1e-6
     )
     assert progress["distance_to_overall_loss_pct"] == pytest.approx(
         (102_500.0 - 100_000.0 * 0.90) / 100_000.0, rel=1e-6
