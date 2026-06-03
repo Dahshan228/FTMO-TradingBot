@@ -11,6 +11,7 @@ import pandas as pd
 from src.execution.backtest import run_backtest
 from src.model.backtest import backtest_signals, compute_metrics
 from src.model.predict import signal_score_from_proba
+from src.risk.swap_rates import EQUITY_SWAP_PCT_PER_DAY
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +490,10 @@ def run_walk_forward_exec_engine(
             slippage_atr_scale=float(bt_cfg.get("slippage_atr_scale", 1.0)),
             slippage_atr_ref_pct=float(bt_cfg.get("slippage_atr_ref_pct", 0.01)),
             slippage_max_multiplier=float(bt_cfg.get("slippage_max_multiplier", 5.0)),
+            # Charge the US500 long swap so the promotion gate + fold_metrics
+            # reflect honest economics (red-team 2026-06-02: this was uncounted,
+            # ~$0.5K/yr optimism). Takes effect on the next retrain.
+            swap_pct_per_day=float(bt_cfg.get("equity_swap_pct_per_day", EQUITY_SWAP_PCT_PER_DAY)),
             regimes=test_regimes,
         )
 
