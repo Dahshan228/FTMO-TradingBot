@@ -3880,3 +3880,103 @@ class TestInactivityCheck:
                     loop._inactivity_check()
                     assert send.call_count == 1
                     assert send.call_args[1]["context"] == "ftmo_inactivity_urgent"
+
+
+class TestBrokerCloseMetricsLogging:
+    """Broker-fired TP/SL closes must be logged to execution_events.
+
+    Regression: the equity bot attaches SL/TP at the broker via modify_stops,
+    so a stopped-out trade closes broker-side and arrives via the order stream
+    as a 'close' OrderEvent routed to _handle_broker_close. That path booked the
+    engine close and sent the Discord trade notification but never called
+    TradeMetrics.record_exit -- so the exit was missing from the
+    execution_events ledger that slippage, divergence, and regime KPIs read
+    from. The two bar-driven close paths both log the exit; this one must too.
+    """
+
+    def _make_loop_with_metrics(self):
+        from src.broker.metrics import TradeMetrics
+
+        config = _make_config()
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db = Database(tmp.name)
+        db.create_tables()
+        adapter = MockAdapter(equity=100_000, bars=_make_bars(n=80))
+        loop = LiveTradingLoop(
+            config=config,
+            broker=adapter,
+            engine=ExecutionEngine(config, win_rate=0.55, avg_win=0.02, avg_loss=0.015),
+            news_gate=NewsGate("/nonexistent.json", 30, 15),
+            state_manager=StateManager(db),
+            notifier=DiscordNotifier(webhook_url=None),
+            metrics=TradeMetrics(db),
+        )
+        return loop, db
+
+    def _open_long(self, loop, entry_price=470.0, atr=5.0, qty=10.0):
+        from src.execution.engine import Position
+        from src.execution.stops import StopState
+
+        stop = StopState.from_entry(
+            side="long", entry_price=entry_price, atr=atr,
+            atr_stop_loss_mult=1.5, atr_take_profit_mult=3.0,
+            trailing_stop_pct=0.015, partial_profit_pct=0.5,
+            partial_profit_threshold=0.04, time_stop_bars=20, entry_bar=0,
+        )
+        loop._engine.position = Position(
+            side="long", entry_price=entry_price, entry_bar=0,
+            entry_time=datetime(2026, 6, 2, 9, 30), size=0.08, qty=qty,
+            stop_state=stop,
+        )
+        return stop
+
+    def test_broker_stop_loss_writes_execution_exit(self):
+        from src.broker.order_stream import OrderEvent
+
+        loop, db = self._make_loop_with_metrics()
+        stop = self._open_long(loop, entry_price=470.0, atr=5.0, qty=10.0)
+        sl = stop.stop_loss_price  # 470 - 1.5 * 5 = 462.5
+
+        ev = OrderEvent(
+            order_id="ticket-1", event_type="close", symbol="SPY",
+            side="sell", qty=10.0, filled_qty=10.0, filled_avg_price=sl,
+            status="filled", timestamp=datetime.now(timezone.utc),
+        )
+        loop._on_order_event(ev)
+
+        rows = db.conn.execute(
+            "SELECT side, event_type, qty, pnl_pct, reason, fill_price "
+            "FROM execution_events WHERE event_type = 'exit'"
+        ).fetchall()
+        assert len(rows) == 1, "broker-fired stop must write exactly one exit row"
+        side, event_type, qty, pnl_pct, reason, fill_price = rows[0]
+        assert reason == "broker_stop_loss"
+        assert side == "sell"  # closing a long
+        assert qty == pytest.approx(10.0)
+        assert fill_price == pytest.approx(sl)
+        assert pnl_pct == pytest.approx((sl - 470.0) / 470.0)
+        # Sanity: the close was actually booked (engine flat).
+        assert loop._engine.position is None
+
+    def test_broker_take_profit_writes_execution_exit(self):
+        from src.broker.order_stream import OrderEvent
+
+        loop, db = self._make_loop_with_metrics()
+        stop = self._open_long(loop, entry_price=470.0, atr=5.0, qty=8.0)
+        tp = stop.take_profit_price  # 470 + 3.0 * 5 = 485.0
+
+        ev = OrderEvent(
+            order_id="ticket-2", event_type="close", symbol="SPY",
+            side="sell", qty=8.0, filled_qty=8.0, filled_avg_price=tp,
+            status="filled", timestamp=datetime.now(timezone.utc),
+        )
+        loop._on_order_event(ev)
+
+        rows = db.conn.execute(
+            "SELECT pnl_pct, reason FROM execution_events WHERE event_type = 'exit'"
+        ).fetchall()
+        assert len(rows) == 1
+        pnl_pct, reason = rows[0]
+        assert reason == "broker_take_profit"
+        assert pnl_pct == pytest.approx((tp - 470.0) / 470.0)

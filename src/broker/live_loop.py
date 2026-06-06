@@ -4024,6 +4024,40 @@ class LiveTradingLoop:
             # entry's first SL push to be skipped by the delta-bps filter.
             self._last_pushed_sl = None
             self._notify_broker_close(reason, pos, float(exit_price))
+            # Mirror the bar-driven close paths (_execute_action /
+            # _handle_close_partial_fill): log the exit to execution_events so
+            # slippage, divergence, and regime KPIs see broker-fired TP/SL fills
+            # too. Without this, stopped-out trades vanished from the ledger --
+            # the same notification asymmetry _notify_broker_close fixed, but for
+            # metrics. Expected price is the resting TP/SL level we matched so
+            # slippage_bps captures any gap-through; fall back to the fill price
+            # for an unclassified broker_close.
+            if self._metrics is not None:
+                exit_px = float(exit_price)
+                close_side = "sell" if pos.side == "long" else "buy"
+                pnl_pct = (
+                    (exit_px - pos.entry_price) / pos.entry_price
+                    if pos.side == "long"
+                    else (pos.entry_price - exit_px) / pos.entry_price
+                )
+                ss = pos.stop_state
+                if reason == "broker_take_profit" and ss is not None and ss.take_profit_price > 0:
+                    expected_px = ss.take_profit_price
+                elif reason == "broker_stop_loss" and ss is not None and ss.stop_loss_price > 0:
+                    expected_px = ss.stop_loss_price
+                else:
+                    expected_px = exit_px
+                self._metrics.record_exit(
+                    timestamp=self._now(),
+                    symbol=self._symbol,
+                    side=close_side,
+                    expected_price=expected_px,
+                    fill_price=exit_px,
+                    qty=pos.qty,
+                    exit_reason=reason,
+                    pnl_pct=pnl_pct,
+                    vix_close=self._last_vix_close,
+                )
 
     def _classify_broker_close(self, pos, exit_price: float) -> str:
         """Map an exit price to a reason string by comparing to the position's
