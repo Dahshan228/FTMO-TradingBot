@@ -33,6 +33,13 @@ class BrokerPosition:
     avg_entry_price: float
     current_price: float
     unrealized_pnl: float
+    # Broker-side ticket/handle for THIS position leg (MT5 ticket as a
+    # string). On hedging accounts a symbol can carry multiple legs (main +
+    # scale-on-profit add-on) and get_position surfaces only positions[0] —
+    # callers reconciling volumes must check ``ref`` against their stored
+    # broker_ref before trusting the read. None for adapters that don't
+    # expose per-position handles (Alpaca, legacy mocks).
+    ref: str | None = None
 
 
 @dataclass

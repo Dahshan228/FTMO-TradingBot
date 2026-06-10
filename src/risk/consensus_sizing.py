@@ -18,11 +18,13 @@ Each bot publishes its current direction to the SQLite kv store under
   - Forex bot (provider="mt5_forex"): 0 or +1 (majority of pairs long)
 
 The pipe-separated timestamp lets ``read_direction`` reject stale rows from
-crashed/paused bots (TTL ``DIRECTION_STALENESS_SECONDS``). A bot with no
-fresh publication is treated as having **no opinion** and is excluded from
-the consensus tally entirely (rather than counted as flat=0). This avoids
-the cold-start failure mode where every bot looks flat on a fresh DB and
-every new entry gets the |c|=0 -> 0.50x penalty.
+long-dead/paused bots (TTL ``DIRECTION_STALENESS_SECONDS`` — sized to the
+DAILY validity of the underlying signals, not to the publish loop period;
+see the constant's comment). A bot with no fresh publication is treated as
+having **no opinion** and is excluded from the consensus tally entirely
+(rather than counted as flat=0). This avoids the cold-start failure mode
+where every bot looks flat on a fresh DB and every new entry gets the
+|c|=0 -> 0.50x penalty.
 
 The entering bot's CURRENT intent overrides its stored direction in the
 consensus tally — the function takes ``this_direction`` as the bot's
@@ -58,11 +60,19 @@ SIZE_MULTIPLIERS = {
 ALL_PROVIDERS = ("mt5", "mt5_btc", "mt5_forex")
 
 # Directions are considered stale after this many seconds without a
-# republish. The bots' main loops republish every signal evaluation
-# (sub-minute cadence on the equity bot; per-bar on BTC/forex). 600s (10
-# min) is well above the loop period and well below any meaningful
-# regime persistence window.
-DIRECTION_STALENESS_SECONDS = 600
+# republish. Actual republish cadences: BTC and forex publish on their
+# HOURLY signal checks (plus the daily 00:15/00:20 UTC checks); equity
+# publishes per 15-min bar and ONLY during the NYSE cash session (so its
+# freshest possible opinion at the overnight daily checks is hours old,
+# and Friday's over a weekend). Directions derive from DAILY signals, so
+# they stay meaningful for a full trading day — the TTL is sized to that
+# signal validity (26h, matching FTMOCompliance.from_store max_age_hours),
+# NOT to the republish loop period. The original 600s TTL was based on a
+# wrong cadence premise and expired every opinion before the other bots'
+# entry checks could read it, silently disabling the consensus defense
+# (audit 2026-06-09). Crash detection is not this TTL's job — a crashed
+# bot's day-old direction is still its best-known daily opinion.
+DIRECTION_STALENESS_SECONDS = 26 * 3600
 
 
 def read_direction(db: Database, provider: str) -> Optional[int]:

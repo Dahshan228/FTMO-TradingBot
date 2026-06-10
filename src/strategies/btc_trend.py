@@ -33,6 +33,46 @@ def _atr_pct(close: pd.Series, high: pd.Series, low: pd.Series,
     return tr.rolling(window=window, min_periods=window).mean() / close
 
 
+def drop_forming_daily_bar(bars: pd.DataFrame, today) -> pd.DataFrame:
+    """Drop trailing rows whose bar-open date is ``today`` or later.
+
+    MT5's ``copy_rates_range`` includes the current, still-FORMING daily
+    bar (and yfinance serves a partial current-day row for 24/7 assets).
+    Golden-cross MAs computed on that partial bar flip intraday, producing
+    entries/exits the completed-close backtests never make — measured at
+    2.6x the round-trips and ~-$2,191/yr live at $200K on BTC (audit
+    2026-06-09). Signals must be computed on SETTLED bars only, matching
+    the equity bot's ``ts_dates < today`` discipline in
+    ``live_loop._compute_signal``.
+
+    Args:
+        bars: Daily bars with a ``timestamp`` column holding the bar OPEN
+            time. For MT5 frames the epoch is server wall-clock (labeled
+            UTC), so pass the server-tz current date; for yfinance frames
+            pass the UTC current date.
+        today: ``datetime.date`` of "now" in the same clock basis as the
+            timestamps.
+
+    Only trailing rows are inspected — historical rows are never touched.
+    Frames without a ``timestamp`` column (or empty) pass through
+    unchanged. Rows with unparseable timestamps are kept (treated as the
+    settled boundary) rather than silently discarded.
+    """
+    if bars is None or len(bars) == 0:
+        return bars
+    if "timestamp" not in getattr(bars, "columns", ()):
+        return bars
+    end = len(bars)
+    while end > 0:
+        last_ts = pd.to_datetime(bars["timestamp"].iloc[end - 1], errors="coerce")
+        if pd.isna(last_ts) or last_ts.date() < today:
+            break
+        end -= 1
+    if end == len(bars):
+        return bars
+    return bars.iloc[:end].reset_index(drop=True)
+
+
 def golden_cross_signals(
     bars: pd.DataFrame,
     fast_window: int = 50,
@@ -65,6 +105,7 @@ def backtest_btc_trend(
     cost_round_trip_bps: float = 10.0,
     slippage_bps_per_side: float = 5.0,
     swap_pct_per_day: float = 0.0,
+    inner_kill_pct: float | None = None,
 ) -> dict:
     """Backtest the BTC trend strategy on daily bars.
 
@@ -72,6 +113,17 @@ def backtest_btc_trend(
     ``scripts.combined_backtest``.
 
     Args:
+        inner_kill_pct: When set, caps the modeled stop distance at this
+            fraction below entry: ``stop = min(atr_stop_mult * ATR%,
+            inner_kill_pct)``. Mirrors the live runners' per-position
+            inner kill (``broker.{btc,forex}.inner_kill_pct``, 4%),
+            which the 5-minute monitor fires BEFORE the broker-side ATR
+            SL whenever the ATR stop is wider. On BTC the cap binds on
+            ~77% of days (14d ATR% median 3.2-3.8% vs 4%/1.5 = 2.67%
+            threshold — audit 2026-06-09), so omitting it validates a
+            stop the live system does not trade. ``None`` (default)
+            preserves the legacy ATR-only model for older research
+            scripts whose published numbers were produced without it.
         swap_pct_per_day: Daily overnight financing rate as a SIGNED decimal
             fraction applied to the position notional on every held day
             (including the exit day, excluding the entry day — matches FTMO
@@ -118,7 +170,10 @@ def backtest_btc_trend(
             # trade pnl_pct relative to entry. Booking the full pnl on
             # exit double-counts every prior day's MTM, biasing CAGR/Sharpe
             # up on winning trades and down on losing ones.
-            stop_price = entry_price * (1 - atr_stop_mult * atr[entry_idx])
+            stop_dist = atr_stop_mult * atr[entry_idx]
+            if inner_kill_pct is not None and stop_dist > inner_kill_pct:
+                stop_dist = inner_kill_pct
+            stop_price = entry_price * (1 - stop_dist)
             # Daily overnight swap on the bar where the position was open.
             # Positive rate = drag, negative = income (see docstring).
             swap_drag = swap_pct_per_day * position_size_pct

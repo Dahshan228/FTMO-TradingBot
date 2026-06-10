@@ -29,6 +29,24 @@ def test_combined_backtest_btc_config_matches_settings_yaml(yaml_cfg: dict) -> N
     assert cb.BTC_CONFIG["size_pct"] == float(btc_yaml["position_size_pct"])
 
 
+def test_combined_backtest_models_inner_kill_from_settings(yaml_cfg: dict) -> None:
+    """The backtest must model the live per-position inner kill.
+
+    The live runners cap losses at broker.{btc,forex}.inner_kill_pct (4%)
+    via the 5-minute monitor, which BINDS over the ATR stop on ~77% of BTC
+    days (audit 2026-06-09). A backtest without it validates a stop the
+    live system does not trade.
+    """
+    from scripts import combined_backtest as cb
+
+    assert cb.BTC_CONFIG["inner_kill_pct"] == float(
+        yaml_cfg["broker"]["btc"]["inner_kill_pct"]
+    )
+    assert cb.FOREX_INNER_KILL_PCT == float(
+        yaml_cfg["broker"]["forex"]["inner_kill_pct"]
+    )
+
+
 def test_combined_backtest_initial_equity_matches_challenge_balance(
     yaml_cfg: dict,
 ) -> None:

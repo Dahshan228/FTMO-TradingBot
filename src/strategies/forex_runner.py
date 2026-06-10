@@ -30,7 +30,11 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from src.strategies.btc_trend import _atr_pct, golden_cross_signals
+from src.strategies.btc_trend import (
+    _atr_pct,
+    drop_forming_daily_bar,
+    golden_cross_signals,
+)
 
 if TYPE_CHECKING:
     from src.broker.adapter import BrokerAdapter
@@ -980,7 +984,11 @@ class ForexTrendRunner:
                 # ``size_pct`` is the authoritative exposure fraction for the
                 # cross-bot combined-exposure cap check.  Forex contract_size
                 # (100,000) makes lots*entry_price unreliable as a proxy.
-                "size_pct": size_pct,
+                # Persist the EFFECTIVE (post-consensus) size: the lots above
+                # were computed from it, so the base size would overstate
+                # this position's real exposure by 1/multiplier (audit
+                # 2026-06-09).
+                "size_pct": effective_size_pct,
                 "broker_ref": order.id,
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,
@@ -1015,7 +1023,13 @@ class ForexTrendRunner:
             # only remaining position when its close is submitted.
             addon_snapshot = pos.get("addon")
 
-        size_pct = float(self._pair_params[symbol].get("position_size_pct", 0.05))
+        # Size actually traded at entry (post-consensus, stored on the
+        # position). Legacy positions without it fall back to the pair's
+        # configured base size.
+        size_pct = float(
+            pos.get("size_pct")
+            or self._pair_params[symbol].get("position_size_pct", 0.05)
+        )
 
         # Reconcile lots against the broker. After a partial fill, manual
         # MT5 GUI adjustment, or a previously-failed close (MarketClosedError
@@ -1052,12 +1066,29 @@ class ForexTrendRunner:
             and broker_pos.qty > 0
             and abs(broker_pos.qty - lots) > 1e-9
         ):
-            logger.warning(
-                "ForexTrendRunner: %s lot drift on close — memory=%.4f "
-                "broker=%.4f. Using broker qty as authoritative.",
-                symbol, lots, broker_pos.qty,
-            )
-            lots = float(broker_pos.qty)
+            # Ticket guard — see BTCTrendRunner._close_position: only adopt
+            # the broker volume when get_position's read is for the leg we
+            # are closing; with an add-on open, positions[0] can be the
+            # add-on leg (audit 2026-06-09).
+            broker_ref_read = getattr(broker_pos, "ref", None)
+            if (
+                broker_ref_read is not None
+                and broker_ref is not None
+                and str(broker_ref_read) != str(broker_ref)
+            ):
+                logger.warning(
+                    "ForexTrendRunner: %s get_position returned a different "
+                    "ticket (%s) than the leg being closed (%s) — keeping "
+                    "memory lots=%.4f (broker read was likely the add-on leg)",
+                    symbol, broker_ref_read, broker_ref, lots,
+                )
+            else:
+                logger.warning(
+                    "ForexTrendRunner: %s lot drift on close — memory=%.4f "
+                    "broker=%.4f. Using broker qty as authoritative.",
+                    symbol, lots, broker_pos.qty,
+                )
+                lots = float(broker_pos.qty)
 
         logger.info(
             "ForexTrendRunner: %s closing LONG reason=%s lots=%.4f entry=%.5f current=%.5f",
@@ -1776,6 +1807,15 @@ class ForexTrendRunner:
                 symbol, exc,
             )
 
+        # MT5 includes the current FORMING daily bar; the fast MAs (5/20,
+        # 10/30) flip intraday on the partial close, producing whipsaw
+        # entries/exits the completed-close backtests never make (audit
+        # 2026-06-09, same mechanism quantified on BTC at 2.6x round-trips).
+        # Signals use settled bars only. On weekends the last bar is
+        # Friday's COMPLETED bar (dated before "today"), so it is kept.
+        if bars is not None and len(bars) > 0:
+            bars = drop_forming_daily_bar(bars, self._server_today())
+
         if bars is not None and len(bars) >= _MIN_BARS_FOR_SIGNAL:
             return bars, False
 
@@ -1808,14 +1848,38 @@ class ForexTrendRunner:
                         "ForexTrendRunner: %s yfinance missing column %s", symbol, col
                     )
                     return bars, False
+            # Drop yfinance's partial current-day row — settled bars only,
+            # same as the MT5 path. yfinance daily rows are UTC-dated.
+            yf_bars = drop_forming_daily_bar(
+                yf_bars, datetime.now(timezone.utc).date(),
+            )
             logger.info(
-                "ForexTrendRunner: %s yfinance returned %d bars (%s)",
+                "ForexTrendRunner: %s yfinance returned %d settled bars (%s)",
                 symbol, len(yf_bars), yf_sym,
             )
             return yf_bars, True
         except Exception as exc:
             logger.error("ForexTrendRunner: %s yfinance fallback failed: %s", symbol, exc)
             return bars, False
+
+    def _server_today(self):
+        """Current calendar date on the broker server's clock.
+
+        MT5 bar timestamps are server wall-clock values (labeled UTC by
+        the SDK), so the forming-bar check must compare against the
+        server's date. Falls back to Europe/Prague (FTMO) on a missing or
+        bad config value. Mirrors BTCTrendRunner._server_today.
+        """
+        from zoneinfo import ZoneInfo
+        tz_name = (
+            (self._config.get("broker", {}).get("mt5", {}) or {})
+            .get("server_tz", "Europe/Prague")
+        )
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo("Europe/Prague")
+        return datetime.now(tz).date()
 
     def _get_current_price(self, symbol: str) -> float | None:
         try:

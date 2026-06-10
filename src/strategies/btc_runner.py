@@ -47,7 +47,11 @@ from typing import TYPE_CHECKING
 
 import pandas as pd
 
-from src.strategies.btc_trend import _atr_pct, golden_cross_signals
+from src.strategies.btc_trend import (
+    _atr_pct,
+    drop_forming_daily_bar,
+    golden_cross_signals,
+)
 
 if TYPE_CHECKING:
     from src.broker.adapter import BrokerAdapter
@@ -936,6 +940,10 @@ class BTCTrendRunner:
                 "entry_price": fill_price,
                 "entry_atr_price": atr_price,
                 "lots": actual_lots,
+                # Size actually traded (post-consensus). Exit P&L reporting
+                # uses this, not the base position_size_pct — under a 0.5x
+                # consensus multiplier the base would overstate P&L 2x.
+                "size_pct": effective_size_pct,
                 "broker_ref": order.id,
                 "entry_time": datetime.now(timezone.utc),
                 "sl_price": sl_price,
@@ -975,6 +983,12 @@ class BTCTrendRunner:
             lots = self._position["lots"]
             entry_price = self._position["entry_price"]
             broker_ref = self._position.get("broker_ref")
+            # Size actually traded at entry (post-consensus). Legacy
+            # positions persisted before size_pct existed fall back to the
+            # configured base size.
+            size_pct = float(
+                self._position.get("size_pct") or self._position_size_pct
+            )
             # Snapshot the add-on (if any) before clearing state so we can
             # close it after the main position is flat. Server-side break-even
             # SL on the addon may have already fired; _close_addon handles
@@ -1010,12 +1024,32 @@ class BTCTrendRunner:
             )
             return
         if broker_pos is not None and broker_pos.qty > 0 and abs(broker_pos.qty - lots) > 1e-9:
-            logger.warning(
-                "BTCTrendRunner: lot drift on close — memory=%.4f broker=%.4f. "
-                "Using broker qty as authoritative.",
-                lots, broker_pos.qty,
-            )
-            lots = float(broker_pos.qty)
+            # Only adopt the broker's volume when the read is for OUR
+            # ticket. On hedging accounts get_position returns positions[0],
+            # which with a scale-on-profit add-on open can be the ADD-ON
+            # leg — adopting its smaller volume would shrink the main
+            # close-by-ticket and leave a residual unmanaged main leg
+            # (audit 2026-06-09). ref=None (adapter without tickets) keeps
+            # the legacy adopt behavior.
+            broker_ref_read = getattr(broker_pos, "ref", None)
+            if (
+                broker_ref_read is not None
+                and broker_ref is not None
+                and str(broker_ref_read) != str(broker_ref)
+            ):
+                logger.warning(
+                    "BTCTrendRunner: get_position returned a different ticket "
+                    "(%s) than the leg being closed (%s) — keeping memory "
+                    "lots=%.4f (broker read was likely the add-on leg)",
+                    broker_ref_read, broker_ref, lots,
+                )
+            else:
+                logger.warning(
+                    "BTCTrendRunner: lot drift on close — memory=%.4f broker=%.4f. "
+                    "Using broker qty as authoritative.",
+                    lots, broker_pos.qty,
+                )
+                lots = float(broker_pos.qty)
 
         logger.info(
             "BTCTrendRunner: closing LONG reason=%s lots=%.4f entry=%.2f current=%.2f",
@@ -1046,7 +1080,7 @@ class BTCTrendRunner:
             return
 
         fill_price = order.filled_avg_price if order.filled_avg_price else price
-        pnl = (fill_price - entry_price) / entry_price * self._position_size_pct
+        pnl = (fill_price - entry_price) / entry_price * size_pct
 
         self._notifier.send_trade({
             "bot": "BTC",
@@ -1654,6 +1688,25 @@ class BTCTrendRunner:
     # Bar / price fetching
     # ------------------------------------------------------------------
 
+    def _server_today(self):
+        """Current calendar date on the broker server's clock.
+
+        MT5 bar timestamps are server wall-clock values (labeled UTC by
+        the SDK), so the forming-bar check must compare against the
+        server's date, not the local or UTC date. Falls back to
+        Europe/Prague (FTMO's server tz) on a missing/bad config value.
+        """
+        from zoneinfo import ZoneInfo
+        tz_name = (
+            (self._config.get("broker", {}).get("mt5", {}) or {})
+            .get("server_tz", "Europe/Prague")
+        )
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo("Europe/Prague")
+        return datetime.now(tz).date()
+
     def _fetch_daily_bars(self) -> pd.DataFrame | None:
         """Fetch 400+ daily bars from MT5; fall back to yfinance if too few.
 
@@ -1686,6 +1739,14 @@ class BTCTrendRunner:
             mt5_fetch_error = str(exc)
             logger.warning("BTCTrendRunner: MT5 fetch raised: %s — trying yfinance", exc)
 
+        # MT5 includes the current FORMING daily bar; signals must use
+        # settled closes only or the 3/50 cross flips intraday (audit
+        # 2026-06-09: 2.6x round-trips, ~-$2,191/yr live at $200K). MT5
+        # bar timestamps are server wall-clock, so "today" is the server
+        # date.
+        if bars is not None and len(bars) > 0:
+            bars = drop_forming_daily_bar(bars, self._server_today())
+
         if bars is not None and len(bars) >= _MIN_BARS_FOR_SIGNAL:
             return bars, False
 
@@ -1715,8 +1776,15 @@ class BTCTrendRunner:
                 if col not in yf_bars.columns:
                     logger.error("BTCTrendRunner: yfinance missing column %s", col)
                     return bars, False
+            # yfinance serves a PARTIAL current-day row for 24/7 assets —
+            # drop it for the same settled-bars-only reason as the MT5
+            # path. yfinance daily rows are UTC-dated.
+            yf_bars = drop_forming_daily_bar(
+                yf_bars, datetime.now(timezone.utc).date(),
+            )
             logger.info(
-                "BTCTrendRunner: yfinance returned %d bars for BTC-USD", len(yf_bars)
+                "BTCTrendRunner: yfinance returned %d settled bars for BTC-USD",
+                len(yf_bars),
             )
             return yf_bars, True
         except Exception as exc:

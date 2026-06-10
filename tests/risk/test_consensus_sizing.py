@@ -70,6 +70,41 @@ def test_read_direction_corrupt_value_returns_none(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_direction_survives_hourly_republish_gap(tmp_path):
+    """A direction published 2 hours ago must still read as an opinion.
+
+    BTC/forex republish only on their HOURLY signal checks (plus the daily
+    00:15/00:20 UTC checks) and equity republishes only per 15-min bar
+    during the NYSE cash session. With a TTL shorter than those cadences,
+    consensus reads degrade to "no opinion" at almost every entry moment
+    and the validated -16.4% MaxDD defense never operates (audit
+    2026-06-09).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from src.data.database import Database
+    from src.risk.consensus_sizing import read_direction
+
+    db = Database(str(tmp_path / "test.db"))
+    db.create_tables()
+    two_hours_ago = (
+        datetime.now(timezone.utc) - timedelta(hours=2)
+    ).isoformat()
+    db.set_state("mt5_forex:direction", f"1|{two_hours_ago}")
+    assert read_direction(db, "mt5_forex") == 1
+
+
+def test_staleness_ttl_covers_daily_signal_validity():
+    """Directions derive from DAILY signals, so they stay meaningful for a
+    full trading day. The TTL must cover at least 26 hours (matching the
+    FTMOCompliance.from_store max_age_hours precedent) so the overnight
+    daily checks still see the other bots' latest opinions instead of
+    padding them out as silent."""
+    from src.risk.consensus_sizing import DIRECTION_STALENESS_SECONDS
+
+    assert DIRECTION_STALENESS_SECONDS >= 26 * 3600
+
+
 def test_read_direction_stale_returns_none(tmp_path):
     """Directions older than DIRECTION_STALENESS_SECONDS read as None."""
     from datetime import datetime, timedelta, timezone

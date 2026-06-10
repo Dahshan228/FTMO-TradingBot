@@ -151,6 +151,37 @@ def test_get_position_maps_long_position(mock_mt5, monkeypatch):
     assert pos.unrealized_pnl == 10.0
 
 
+def test_get_position_carries_ticket_ref(mock_mt5, monkeypatch):
+    """get_position must expose the broker ticket as ``ref``.
+
+    In hedging mode positions_get can return the scale-on-profit ADD-ON
+    leg first; the runners' close-time lot-drift reconcile needs the
+    ticket to confirm the read is for THEIR leg before adopting its
+    volume (audit 2026-06-09 LOW finding).
+    """
+    monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
+    monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")
+    _seed_symbol_info(mock_mt5)
+    mock_mt5.account_info.return_value = SimpleNamespace(
+        margin_mode=mock_mt5.ACCOUNT_MARGIN_MODE_RETAIL_NETTING,
+        equity=100_000.0, balance=100_000.0, margin_free=100_000.0,
+    )
+    mock_mt5.positions_get.return_value = (
+        SimpleNamespace(
+            ticket=987654321, symbol="US500", volume=0.10,
+            type=mock_mt5.POSITION_TYPE_BUY, price_open=5500.0,
+            price_current=5510.0, profit=10.0,
+        ),
+    )
+
+    from src.broker.mt5_adapter import MT5Adapter
+    a = MT5Adapter(_config())
+
+    pos = a.get_position("US500")
+    assert pos is not None
+    assert pos.ref == "987654321"
+
+
 def test_get_bars_maps_M15_timeframe(mock_mt5, monkeypatch):
     monkeypatch.setenv("FTMO_MT5_ACCOUNT", "12345")
     monkeypatch.setenv("FTMO_MT5_PASSWORD", "secret")

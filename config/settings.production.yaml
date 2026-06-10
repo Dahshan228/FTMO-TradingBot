@@ -478,10 +478,22 @@ divergence_alert:
   enabled: true
   snapshot_dir: data/divergence_snapshots
   initial_equity: 200000.0
+  # Suppress the 30d-trailing pace rules (R1 P&L, R4 trade-freq) until this many
+  # days of live history exist — on a fresh account they cannot be met and would
+  # page daily. Floor/slippage/swap rules stay live. 0 disables warmup.
+  warmup_days: 30
+  # Per-bot expected LIVE income at $200K (gross x 0.60 degradation x 0.80
+  # split). Source: `python -m scripts.combined_backtest` per-bot yearly
+  # table (2015-2026 README window), per-bot avg yearly gross % x initial
+  # x 0.48. REFRESH these whenever swap rates, strategy params, or the
+  # stop model change — they calibrate the R1 pace alert and drift twice
+  # went unnoticed (audit 2026-06-09: btc still carried the pre-recalibration
+  # swap, equity predated the time-stop lift). Last refresh 2026-06-10 with
+  # inner-kill stop modeling + 0.085%/day BTC swap.
   expected_yearly:
-    equity: 6249.0
-    btc: 6510.0
-    forex: 326.0
+    equity: 1715.0
+    btc: 8868.0
+    forex: 855.0
   thresholds:
     pnl_pace_min_pct: 50.0
     slippage_max_multiplier: 2.0

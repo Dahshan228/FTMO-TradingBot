@@ -235,6 +235,7 @@ class MT5Adapter(BrokerAdapter):
             avg_entry_price=float(p.price_open),
             current_price=float(p.price_current),
             unrealized_pnl=float(p.profit),
+            ref=str(p.ticket),
         )
 
     def get_open_refs(self, symbol: str) -> set[str]:

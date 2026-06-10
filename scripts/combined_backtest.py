@@ -110,6 +110,11 @@ def _build_btc_config(cfg: dict) -> dict:
         "slow": int(_require(btc_cfg, "slow_ma_window")),
         "atr_mult": float(_require(btc_cfg, "atr_stop_mult")),
         "size_pct": float(_require(btc_cfg, "position_size_pct")),
+        # Live per-position inner kill (5-min monitor). Caps the modeled
+        # stop at min(atr_mult * ATR%, inner_kill_pct) — on BTC the cap
+        # binds on ~77% of days, so omitting it backtests a stop the live
+        # system does not trade (audit 2026-06-09).
+        "inner_kill_pct": float(_require(btc_cfg, "inner_kill_pct")),
         "symbol": str(_require(btc_cfg, "symbol")),
         # Cost assumptions are not in settings.yaml (they are backtest-only
         # frictions, not live params). BTC majors via MT5 CFD: ~10 bps RT
@@ -171,6 +176,10 @@ FOREX_COSTS = {
     # Forex spreads on majors are 0.5-1 pip; round-trip ~2 bps + 0.5 bps slip/side.
     "cost_round_trip_bps": 2.0, "slippage_bps_per_side": 0.5,
 }
+# Live per-position inner kill, shared across all pairs (section-level key).
+# Rarely binds on forex (2-3x ATR ~ 1.6-2.4% < 4%) but modeled for parity
+# with the live runners — see BTC_CONFIG["inner_kill_pct"].
+FOREX_INNER_KILL_PCT = float(_require(_CFG, "broker.forex.inner_kill_pct"))
 
 EQUITY_FOLD_METRICS_PATH = Path("models_gspc_full_kelly/fold_metrics.json")
 
@@ -242,6 +251,7 @@ def run_btc_backtest(start: str = "2013-01-01") -> tuple[pd.Series, pd.Series]:
         cost_round_trip_bps=BTC_CONFIG["cost_round_trip_bps"],
         slippage_bps_per_side=BTC_CONFIG["slippage_bps_per_side"],
         swap_pct_per_day=BTC_SWAP_PCT_PER_DAY,
+        inner_kill_pct=BTC_CONFIG["inner_kill_pct"],
     )
     rets = daily_returns_from_equity_curve(
         result["equity_curve"], pd.DatetimeIndex(bars["timestamp"]),
@@ -281,6 +291,7 @@ def run_forex_backtest(start: str = "2013-01-01") -> tuple[pd.Series, dict, pd.S
             cost_round_trip_bps=FOREX_COSTS["cost_round_trip_bps"],
             slippage_bps_per_side=FOREX_COSTS["slippage_bps_per_side"],
             swap_pct_per_day=-FOREX_JPY_CARRY_PCT_PER_DAY_ESTIMATE,
+            inner_kill_pct=FOREX_INNER_KILL_PCT,
         )
         rets = daily_returns_from_equity_curve(
             result["equity_curve"], pd.DatetimeIndex(bars["timestamp"]),

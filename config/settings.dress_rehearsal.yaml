@@ -29,9 +29,9 @@ divergence_alert:
   snapshot_dir: data/divergence_snapshots
   initial_equity: 200000.0
   expected_yearly:
-    equity: 6249.0
-    btc: 6510.0
-    forex: 326.0
+    equity: 1715.0
+    btc: 8868.0
+    forex: 855.0
   thresholds:
     pnl_pace_min_pct: 95.0
     slippage_max_multiplier: 1.0

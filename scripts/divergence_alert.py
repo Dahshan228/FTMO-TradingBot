@@ -96,7 +96,11 @@ _DEFAULT_THRESHOLDS = {
     "trade_freq_min_pct": 50.0, "trade_freq_max_pct": 200.0,
     "floor_proximity_pp": 1.0,
 }
-_DEFAULT_EXPECTED_YEARLY = {"equity": 6249.0, "btc": 6510.0, "forex": 326.0}
+# Fallback when settings.yaml omits divergence_alert.expected_yearly.
+# Keep in sync with settings.yaml (canonical source: per-bot yearly table
+# of `python -m scripts.combined_backtest`; refreshed 2026-06-10 with
+# inner-kill stop modeling + 0.085%/day BTC swap).
+_DEFAULT_EXPECTED_YEARLY = {"equity": 1715.0, "btc": 8868.0, "forex": 855.0}
 
 
 def run_from_config(*, as_of: str | None = None,
