@@ -32,8 +32,12 @@ def maybe_ping_deadman(state: dict) -> None:
     url = os.environ.get("DEADMAN_PING_URL", "").strip()
     if not url:
         return
+    # First call always pings. A default of 0.0 would silently throttle
+    # the first ping on any machine with uptime under the interval —
+    # time.monotonic() counts from boot, so 0.0 means "pinged at boot".
     now = time.monotonic()
-    if now - state.get("last_deadman_ping", 0.0) < DEADMAN_PING_INTERVAL_S:
+    last = state.get("last_deadman_ping")
+    if last is not None and now - last < DEADMAN_PING_INTERVAL_S:
         return
     state["last_deadman_ping"] = now
     try:
