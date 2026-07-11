@@ -46,7 +46,7 @@ Common FAIL signals that block launch:
 
 ### 2.2 MT5 desktop terminal verification
 
-- MT5 app open and logged into FTMO (account 1600132089 for current demo, server OANDA-Demo-1)
+- MT5 app open and logged into your FTMO account (Free Trial demos run on server OANDA-Demo-1)
 - Algo Trading button **GREEN** in toolbar
 - Tools → Options → Expert Advisors → "Allow algo trading" checked
 - All 5 symbols visible in Market Watch:

@@ -1,5 +1,9 @@
 # FTMO Trading Bot
 
+[![tests](https://github.com/Dahshan228/FTMO-TradingBot/actions/workflows/tests.yml/badge.svg)](https://github.com/Dahshan228/FTMO-TradingBot/actions/workflows/tests.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+
 Multi-strategy algorithmic trading bot for FTMO MT5 prop accounts. Three independent bots run side-by-side on a shared account with full FTMO compliance baked in: 5%/10% loss limits, 8-10% stagnation rule, 30-day inactivity rule, post-target evaluation flow.
 
 | Bot | Strategy | Symbol | Sizing |
@@ -527,6 +531,10 @@ Tests use the `mock_mt5` fixture (`tests/conftest.py`) to stub the MetaTrader5 m
 
 ---
 
+## Disclaimer
+
+This project is provided for educational and research purposes only. It is not financial advice, and nothing here is a recommendation to trade any instrument. Trading CFDs, forex, and crypto involves substantial risk of loss. Backtest results do not guarantee future performance. If you run this software against a live or funded account, you do so entirely at your own risk.
+
 ## License
 
-Private repository. All rights reserved.
+[MIT](LICENSE)

@@ -104,8 +104,6 @@ Anything that **exits or shrinks the position cuts the right tail.** Working lev
 
 The equity bot's 22-feature LightGBM is at a structural ceiling. Multiple independent paths (CPCV PBO 0.588, regularization sweep, XGBoost Optuna, new-features Optuna) confirm material improvement would require multi-week external data infrastructure (news sentiment NLP, options order flow, etc.).
 
-See `memory/project_exhaustive_research_2026_05_11.md` for full results.
-
 ---
 
 ## Deep audit (2026-05-10)
@@ -124,8 +122,6 @@ Five-agent audit found three CRITICAL and twelve HIGH defensive gaps; all fixed 
 - **`production_execution.json` overrides logged at WARNING.**
 - **BTC/forex runners warn loudly** if `settings.yaml` is missing a tuning key.
 - **Stale H1 bar refused for stop checks.** `btc_runner._get_current_price` rejects bars older than 2 hours.
-
-See `memory/project_deep_audit_2026_05_10.md` for the full manifest.
 
 ---
 
