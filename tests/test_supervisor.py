@@ -146,3 +146,47 @@ def test_record_restart_uses_timezone_aware_datetime(tmp_path):
     assert dt.tzinfo is not None, (
         f"supervisor_last_restart_iso must be timezone-aware; got: {raw!r}"
     )
+
+
+class TestDeadmanPing:
+    """maybe_ping_deadman: external dead-man's-switch ping from the supervisor tick."""
+
+    def test_noop_when_env_unset(self, monkeypatch):
+        from scripts import _supervisor_common as sc
+
+        monkeypatch.delenv("DEADMAN_PING_URL", raising=False)
+        with patch("requests.get") as get:
+            sc.maybe_ping_deadman({})
+        get.assert_not_called()
+
+    def test_pings_configured_url(self, monkeypatch):
+        from scripts import _supervisor_common as sc
+
+        monkeypatch.setenv("DEADMAN_PING_URL", "https://hc-ping.com/abc")
+        state: dict = {}
+        with patch("requests.get") as get:
+            sc.maybe_ping_deadman(state)
+        get.assert_called_once_with("https://hc-ping.com/abc", timeout=5)
+
+    def test_throttles_to_interval(self, monkeypatch):
+        from scripts import _supervisor_common as sc
+
+        monkeypatch.setenv("DEADMAN_PING_URL", "https://hc-ping.com/abc")
+        state: dict = {}
+        with patch("requests.get") as get:
+            sc.maybe_ping_deadman(state)  # fires
+            sc.maybe_ping_deadman(state)  # throttled
+            sc.maybe_ping_deadman(state)  # throttled
+        assert get.call_count == 1
+        # Simulate the interval elapsing; next call fires again.
+        state["last_deadman_ping"] -= sc.DEADMAN_PING_INTERVAL_S + 1
+        with patch("requests.get") as get2:
+            sc.maybe_ping_deadman(state)
+        get2.assert_called_once()
+
+    def test_request_failure_never_raises(self, monkeypatch):
+        from scripts import _supervisor_common as sc
+
+        monkeypatch.setenv("DEADMAN_PING_URL", "https://hc-ping.com/abc")
+        with patch("requests.get", side_effect=OSError("network down")):
+            sc.maybe_ping_deadman({})  # must not raise

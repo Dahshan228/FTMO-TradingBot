@@ -31,6 +31,7 @@ from src.config import load_config
 from src.data.database import Database
 from scripts._supervisor_common import (
     check_mt5_health,
+    maybe_ping_deadman,
     record_restart,
     sleep_interruptibly,
 )
@@ -52,6 +53,7 @@ def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
     child_handle["proc"] = proc
     try:
         last_health_check = time.monotonic()
+        deadman_state: dict = {}
         while True:
             try:
                 code = proc.wait(timeout=1.0)
@@ -59,6 +61,7 @@ def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
             except subprocess.TimeoutExpired:
                 pass
 
+            maybe_ping_deadman(deadman_state)
             now = time.monotonic()
             if now - last_health_check >= MT5_HEALTH_POLL_S:
                 last_health_check = now

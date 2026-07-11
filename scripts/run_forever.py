@@ -31,6 +31,7 @@ from src.config import load_config
 from src.data.database import Database
 from scripts._supervisor_common import (
     check_mt5_health as _check_mt5_health_shared,
+    maybe_ping_deadman as _maybe_ping_deadman,
     record_restart as _record_restart_shared,
     sleep_interruptibly as _sleep_interruptibly_shared,
 )
@@ -71,6 +72,7 @@ def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
     child_handle["proc"] = proc
     try:
         last_health_check = time.monotonic()
+        deadman_state: dict = {}
         while True:
             # Poll every second so we remain responsive to the shutdown flag
             # and can run periodic health checks without blocking.
@@ -80,6 +82,7 @@ def _run_once(extra_args: list[str], child_handle: dict, config: dict) -> int:
             except subprocess.TimeoutExpired:
                 pass
 
+            _maybe_ping_deadman(deadman_state)
             now = time.monotonic()
             if now - last_health_check >= MT5_HEALTH_POLL_S:
                 last_health_check = now

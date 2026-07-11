@@ -95,6 +95,11 @@ models_*/
 # Live runtime artifacts — regenerable from training/baseline scripts.
 config/signal_baseline.json
 
+# Machine-local config overrides, deep-merged over the base file by
+# src/config.py. Keep account-specific values and private parameter
+# retunes here so they never land in the public repo.
+config/*.local.yaml
+
 # Logs — runtime tail; trading.log + btc_trading.log explicitly because
 # they live at repo root. Per-bot logs follow the pattern <name>_trading.log
 # (e.g. btc_trading.log from src/broker/btc_main.py).

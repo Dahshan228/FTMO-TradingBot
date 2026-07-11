@@ -7,10 +7,41 @@ MT5-health logic without code duplication.
 """
 
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
+
+DEADMAN_PING_INTERVAL_S = 300.0
+
+
+def maybe_ping_deadman(state: dict) -> None:
+    """Ping an external dead-man's-switch URL (healthchecks.io style).
+
+    Set ``DEADMAN_PING_URL`` in .env to enable; leave unset to disable.
+    The external service alerts the operator when pings STOP arriving —
+    the one failure mode bot-side alerting cannot cover: if this machine
+    dies, the FTMO gates and Discord alerts die with it, while positions
+    stay open at the broker with only server-side stops standing.
+
+    Call once per supervisor tick; throttles itself to one request every
+    ``DEADMAN_PING_INTERVAL_S`` via ``state`` (any mutable dict owned by
+    the caller's loop). Best-effort — never raises.
+    """
+    url = os.environ.get("DEADMAN_PING_URL", "").strip()
+    if not url:
+        return
+    now = time.monotonic()
+    if now - state.get("last_deadman_ping", 0.0) < DEADMAN_PING_INTERVAL_S:
+        return
+    state["last_deadman_ping"] = now
+    try:
+        import requests
+
+        requests.get(url, timeout=5)
+    except Exception as exc:
+        logger.warning(f"Dead-man's-switch ping failed: {exc}")
 
 
 def check_mt5_health(config: dict) -> bool:

@@ -38,9 +38,11 @@ After the first run: edit `.env` with your FTMO credentials, install + log into 
 ### Manual setup (any platform)
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 cp .env.example .env
 ```
+
+`constraints.txt` pins the full dependency set from the last verified-green test run — LightGBM/numpy/pandas drift can subtly change model behavior, so live deployments should always install with `-c`.
 
 Then edit `.env`:
 
@@ -411,6 +413,14 @@ streamlit run src/broker/dashboard.py
 | Before 2031 | Extend NYSE + CFD calendars | Edit `src/broker/market_calendar.py` and `src/broker/cfd_calendar.py` — both fail closed past coverage |
 | As needed | Log rotation | Manually rotate `trading.log` / `btc_trading.log` / `forex_trading.log` / `dashboard.log` |
 
+### Dead-man's switch (recommended for live)
+
+Bot-side alerting cannot cover machine death — if the PC dies, the FTMO gates and Discord alerts die with it while positions stay open at the broker with only server-side stops standing. Set `DEADMAN_PING_URL` in `.env` to a [healthchecks.io](https://healthchecks.io)-style ping URL; every supervisor pings it every 5 minutes, and the external service alerts you when pings stop.
+
+### Dashboard security
+
+The Streamlit dashboard has **no authentication** — its Danger Zone can flatten every position. It binds to localhost by default; never launch it with `--server.address 0.0.0.0` or expose the port beyond the local machine.
+
 ### Automated (don't touch)
 
 - Daily MT5 account snapshot (17:00 ET)
@@ -428,7 +438,9 @@ streamlit run src/broker/dashboard.py
 
 ## Configuration
 
-All parameters live in `config/settings.yaml`. Most are well-tuned defaults — the knobs operators actually touch:
+All parameters live in `config/settings.yaml`. A gitignored `config/settings.local.yaml` (same name + `.local` for any settings file) deep-merges over the base file at load time — put account-specific values and any private parameter retunes there, restating only the keys that differ. **If you run this against a real FTMO account, retune at least the trend-bot parameters in your local override**: everyone running the public defaults produces near-identical trades, and FTMO's prohibited-practices rules cover duplicated trading patterns across accounts.
+
+The knobs operators actually touch:
 
 | Key | Default | When to change |
 |---|---|---|
@@ -530,6 +542,17 @@ Tests use the `mock_mt5` fixture (`tests/conftest.py`) to stub the MetaTrader5 m
 | Calendar coverage past 2030 | NYSE + CFD calendars fail closed. Extend `market_calendar.py` and `cfd_calendar.py` before 2031 |
 
 ---
+
+## Known limitations
+
+Documented deliberately — knowing where the edges are is part of the risk management.
+
+- **The equity model's edge is statistically fragile.** CPCV puts the probability of backtest overfitting at 0.588, and the headline "11/12 profitable years" is a post-selection statistic from many sequential research waves over the same 2015–2025 data. The risk containment is the proven part of this system; the alpha is a monitored hypothesis (see the divergence alerter).
+- **Gap risk is structurally understated by daily-close backtests.** All three bots are long-risk-assets; in a correlated shock (e.g., a JPY carry unwind) they draw down together, and stops do not protect against gaps — a weekend or overnight gap fills at the open, past the stop. FTMO's 5% daily limit is breached intraday; the backtest can't see that.
+- **The 60% live-degradation multiplier rests on a 9-day demo reconciliation** in calm conditions. Live BTC swap already measured ~20% worse than modeled; the divergence monitor exists to catch further drift, not prevent it.
+- **Live features depend on yfinance** (VIX/HYG/TLT complex plus the BTC fallback) — an unofficial data path that rate-limits and occasionally breaks. Staleness alerts and degraded modes mitigate; a paid feed would fix.
+- **Public parameters are copyable.** Anyone running the unmodified trend-bot defaults on FTMO produces near-identical trades to every other clone, which FTMO's duplicate-pattern detection may flag. Retune privately via `config/settings.local.yaml`.
+- **Scheduled-event news gate only.** Unscheduled events (BoJ interventions, flash crashes) are not gated — inherent to daily-cadence trend following.
 
 ## Disclaimer
 

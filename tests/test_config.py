@@ -40,6 +40,55 @@ def test_config_loads_custom_path():
     os.unlink(f.name)
 
 
+def test_local_override_deep_merges(tmp_path):
+    from src.config import load_config
+    base = tmp_path / "settings.yaml"
+    base.write_text(
+        "broker:\n"
+        "  provider: mt5\n"
+        "  btc:\n"
+        "    fast_ma_window: 3\n"
+        "    position_size_pct: 0.15\n"
+        "risk:\n"
+        "  kill_switch_pct: 0.06\n"
+    )
+    (tmp_path / "settings.local.yaml").write_text(
+        "broker:\n"
+        "  btc:\n"
+        "    fast_ma_window: 7\n"
+    )
+    config = load_config(str(base))
+    assert config["broker"]["btc"]["fast_ma_window"] == 7  # overridden
+    assert config["broker"]["btc"]["position_size_pct"] == 0.15  # sibling preserved
+    assert config["risk"]["kill_switch_pct"] == 0.06  # untouched section preserved
+
+
+def test_local_override_absent_is_noop(tmp_path):
+    from src.config import load_config
+    base = tmp_path / "settings.yaml"
+    base.write_text("broker:\n  provider: mt5\n")
+    config = load_config(str(base))
+    assert config == {"broker": {"provider": "mt5"}}
+
+
+def test_local_override_empty_file_is_noop(tmp_path):
+    from src.config import load_config
+    base = tmp_path / "settings.yaml"
+    base.write_text("broker:\n  provider: mt5\n")
+    (tmp_path / "settings.local.yaml").write_text("")
+    config = load_config(str(base))
+    assert config == {"broker": {"provider": "mt5"}}
+
+
+def test_local_override_non_mapping_raises(tmp_path):
+    from src.config import load_config
+    base = tmp_path / "settings.yaml"
+    base.write_text("broker:\n  provider: mt5\n")
+    (tmp_path / "settings.local.yaml").write_text("- not\n- a\n- mapping\n")
+    with pytest.raises(TypeError):
+        load_config(str(base))
+
+
 def test_get_env_returns_env_var(monkeypatch):
     from src.config import get_env
     monkeypatch.setenv("TEST_KEY_12345", "test_value")
