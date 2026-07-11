@@ -114,13 +114,22 @@ class TestLock:
         assert rs._acquire_lock(str(path)) is True
         assert rs._acquire_lock(str(path)) is False
 
-    def test_stale_lock_reclaimed(self, tmp_path, monkeypatch):
-        """A lock older than LOCK_STALE_SECONDS is abandoned — reclaim it."""
-        monkeypatch.setattr(rs, "LOCK_STALE_SECONDS", 0)
+    def test_stale_lock_reclaimed(self, tmp_path):
+        """A lock older than LOCK_STALE_SECONDS is abandoned — reclaim it.
+
+        Write the stale lock file directly instead of racing the wall
+        clock with LOCK_STALE_SECONDS=0 — on Windows the clock tick is
+        ~15ms, so two back-to-back calls can compute age == 0 exactly
+        and the reclaim never fires.
+        """
+        from datetime import datetime, timedelta, timezone
+
         path = tmp_path / "lock"
-        assert rs._acquire_lock(str(path)) is True
-        # With stale=0 and time.monotonic changes between calls, a second
-        # attempt should reclaim.
+        stale_iso = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=rs.LOCK_STALE_SECONDS + 60)
+        ).isoformat()
+        path.write_text(f"12345,{stale_iso}")
         assert rs._acquire_lock(str(path)) is True
 
     def test_malformed_lock_reclaimed(self, tmp_path):
