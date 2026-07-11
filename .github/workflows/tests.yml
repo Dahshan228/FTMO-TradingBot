@@ -16,5 +16,7 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
+      - name: Syntax check (all sources on 3.11)
+        run: python -m compileall -q src scripts tests
       - name: Run test suite
         run: pytest tests/ -q

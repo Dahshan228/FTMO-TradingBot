@@ -232,8 +232,8 @@ def main() -> None:
             verdict = "MIXED"
         else:
             verdict = "CURVE-FIT"
-        print(f"  {symbol:>10} | "
-              f"{'  '.join(f'{results.get(w[0], '?'):>10}' for w in WINDOWS)} | "
+        window_cells = "  ".join(f"{results.get(w[0], '?'):>10}" for w in WINDOWS)
+        print(f"  {symbol:>10} | {window_cells} | "
               f"{oks}/{n_real:>5} | {verdict:>15}")
 
     print("\nInterpretation:")

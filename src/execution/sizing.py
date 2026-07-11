@@ -132,7 +132,11 @@ class AdaptiveThreshold:
         mean = sum(pnls) / len(pnls)
         var = sum((p - mean) ** 2 for p in pnls) / max(1, len(pnls) - 1)
         std = math.sqrt(var)
-        if std <= 0 or not math.isfinite(std):
+        # A constant-pnl window can yield std ~1e-18 instead of exactly 0
+        # (float summation error; sum() is only compensated on Python 3.12+).
+        # Treat std that is negligible relative to the mean as degenerate
+        # rather than dividing by it and producing an astronomical Sharpe.
+        if not math.isfinite(std) or std <= abs(mean) * 1e-9:
             return
         sharpe = mean / std * math.sqrt(252.0)
         if not math.isfinite(sharpe):

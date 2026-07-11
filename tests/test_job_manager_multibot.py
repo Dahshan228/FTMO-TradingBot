@@ -313,7 +313,8 @@ def test_stop_all_terminates_each_running_kind(jm):
 
     with patch("src.broker.job_manager._pid_alive",
                side_effect=pid_alive_side_effect), \
-         patch("src.broker.job_manager._terminate", side_effect=fake_term):
+         patch("src.broker.job_manager._terminate", side_effect=fake_term), \
+         patch("src.broker.job_manager._kill_tree"):
         jm.stop_all_supervisors(grace_s=0.0)
 
     assert sorted(terminated) == [10001, 10002, 10003]

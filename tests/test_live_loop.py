@@ -3756,7 +3756,7 @@ class TestInactivityCheck:
             notifier=DiscordNotifier(webhook_url=None),
         )
 
-    def test_fires_alert_when_last_trade_is_22_days_old(self, tmp_path):
+    def test_fires_alert_when_last_trade_is_22_days_old(self, tmp_path, mock_mt5):
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         loop = self._make_loop(tmp_path)
         # Seed closed_trades with a 22-day-old close
@@ -3777,7 +3777,7 @@ class TestInactivityCheck:
             assert "22" in args[0]
             assert kwargs.get("context") == "ftmo_inactivity_warn"
 
-    def test_no_alert_when_position_open(self, tmp_path):
+    def test_no_alert_when_position_open(self, tmp_path, mock_mt5):
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         loop = self._make_loop(tmp_path)
         now = _dt.now(_tz.utc)
@@ -3796,7 +3796,7 @@ class TestInactivityCheck:
                     loop._inactivity_check()
                     assert send.call_count == 0
 
-    def test_snapshot_failure_tracks_repeated_failure(self, tmp_path):
+    def test_snapshot_failure_tracks_repeated_failure(self, tmp_path, mock_mt5):
         """Daily snapshot exceptions must promote to Discord via _track_repeated_failure."""
         loop = self._make_loop(tmp_path)
         # Force _daily_snapshot to throw inside the inner try (after imports)
@@ -3863,7 +3863,7 @@ class TestInactivityCheck:
             loop._maybe_alert_model_age()
             assert send.call_count == 0
 
-    def test_urgent_severity_at_29_days(self, tmp_path):
+    def test_urgent_severity_at_29_days(self, tmp_path, mock_mt5):
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         loop = self._make_loop(tmp_path)
         now = _dt.now(_tz.utc)

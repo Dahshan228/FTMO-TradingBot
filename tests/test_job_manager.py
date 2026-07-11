@@ -261,7 +261,8 @@ class TestStopSupervisor:
             return call_count["n"] == 1  # alive on first call only
 
         with patch("src.broker.job_manager._pid_alive", side_effect=pid_alive_side_effect), \
-             patch("src.broker.job_manager._terminate", return_value=True) as mock_term:
+             patch("src.broker.job_manager._terminate", return_value=True) as mock_term, \
+             patch("src.broker.job_manager._kill_tree"):
             result = jm.stop_supervisor(grace_s=0.0)
 
         mock_term.assert_called_once_with(55555, grace_s=0.0)

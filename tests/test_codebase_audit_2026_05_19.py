@@ -52,7 +52,7 @@ def test_mt5_adapter_retcode_defaults_match_sdk():
     exposes. Otherwise a future SDK update that drops one of these
     constants would silently activate a wrong-numeric fallback.
     """
-    import MetaTrader5 as m
+    m = pytest.importorskip("MetaTrader5", reason="real MT5 SDK is Windows-only")
 
     expected = {
         "TRADE_RETCODE_NO_CHANGES": 10025,
@@ -75,8 +75,9 @@ def test_mt5_adapter_getattr_defaults_match_sdk_values():
     constant doesn't exist).
     """
     import re
-    import MetaTrader5 as m
     from pathlib import Path
+
+    m = pytest.importorskip("MetaTrader5", reason="real MT5 SDK is Windows-only")
 
     src = Path("src/broker/mt5_adapter.py").read_text()
     pattern = re.compile(
