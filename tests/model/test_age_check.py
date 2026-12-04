@@ -39,6 +39,16 @@ class TestModelAgeWarning:
         assert "120" in msg
         assert "retrain" in msg.lower()
 
+    def test_age_counts_real_elapsed_time_across_dst(self, tmp_path):
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("US/Eastern")
+        now = datetime(2026, 12, 3, 3, 0, tzinfo=et)  # EST
+        p = tmp_path / "model.lgb"
+        p.write_bytes(b"placeholder")
+        # exactly 120 real days earlier (subtract in UTC); lands in EDT
+        _set_mtime(p, now.astimezone(timezone.utc) - timedelta(days=120))
+        assert "is 120 days old" in model_age_warning(str(p), now=now)
+
     def test_custom_threshold(self, tmp_path):
         p = tmp_path / "model.lgb"
         p.write_bytes(b"placeholder")

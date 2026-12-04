@@ -224,8 +224,7 @@ def test_check_signal_stays_flat_on_no_cross(tmp_db_path):
         price=float(bars["close"].iloc[-1]),
     )
 
-    runner = _make_runner(tmp_db_path, broker=broker)
-    runner._fetch_daily_bars = lambda: bars
+    runner = _make_runner(tmp_db_path, broker=broker, bars=bars)
 
     runner._check_signal()
     assert runner._position is None
@@ -245,7 +244,9 @@ def test_check_signal_exits_on_death_cross(tmp_db_path):
         contract_size_per_lot=1.0,
     )
 
-    runner = _make_runner(tmp_db_path, broker=broker)
+    # bars= stubs _fetch_daily_bars_with_source, the seam _check_signal
+    # calls; stubbing _fetch_daily_bars alone fell through to live yfinance.
+    runner = _make_runner(tmp_db_path, broker=broker, bars=bars_down)
 
     # Manually seed an open position.
     runner._position = {
@@ -256,9 +257,6 @@ def test_check_signal_exits_on_death_cross(tmp_db_path):
         "entry_time": datetime.now(timezone.utc),
         "sl_price": 47_000.0,
     }
-
-    # Bars with flat/death-cross signal.
-    runner._fetch_daily_bars = lambda: bars_down
 
     runner._check_signal()
     # Position should be closed.

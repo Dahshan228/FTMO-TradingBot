@@ -18,8 +18,10 @@ apscheduler>=3.10.4
 psutil>=5.9.0
 pytest>=8.0.0
 
-# Windows has no system IANA timezone database; zoneinfo needs this there.
-tzdata; sys_platform == 'win32'
+# Windows has no system IANA timezone database, and newer Ubuntu images
+# moved legacy names like US/Eastern to tzdata-legacy; zoneinfo falls back
+# to this package in both cases.
+tzdata
 
 # Live trading only — Windows-only SDK. pip skips on non-Windows.
 MetaTrader5>=5.0.45; sys_platform == 'win32'

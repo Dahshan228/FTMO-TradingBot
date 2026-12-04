@@ -26,10 +26,12 @@ def model_age_warning(
     p = Path(model_path)
     if not p.exists():
         return None
-    tz = now.tzinfo or timezone.utc
-    mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=tz)
+    # mtime in UTC, not now's tzinfo: subtracting two datetimes that share a
+    # tzinfo is wall-clock arithmetic, so a DST change between them drops an
+    # hour (120 days across EDT->EST came out as 119).
+    mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
     if now.tzinfo is None:
-        now = now.replace(tzinfo=tz)
+        now = now.replace(tzinfo=timezone.utc)
     age_days = (now - mtime).days
     if age_days < threshold_days:
         return None
