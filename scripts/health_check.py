@@ -166,6 +166,7 @@ def main() -> int:
         mt5_module=mt5_mod,
         project_root=project_root,
         initial_balance=float(mt5_cfg["challenge_initial_balance"]),
+        daily_loss_pct=float(mt5_cfg.get("daily_loss_pct", 0.05)),
         combined_cap_pct=float(risk_cfg["combined_exposure_cap_pct"]),
     )
     results = checker.run_all()

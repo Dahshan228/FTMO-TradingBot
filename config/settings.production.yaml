@@ -20,7 +20,10 @@ broker:
     order_poll_interval_s: 2
     sl_modify_min_delta_bps: 5
     challenge_initial_balance: 200000
-    profit_target_pct: 0.10
+    # Copy both from your FTMO checkout page. From 2026-12-17, Swing accounts in
+    # some countries use daily_loss_pct 0.03 and a 6% (0.06) Verification target.
+    profit_target_pct: 0.10        # Challenge 0.10; Verification 0.05 or 0.06; funded 0
+    daily_loss_pct: 0.05           # fraction of INITIAL balance
     server_tz: Europe/Prague
     reconcile_qty_tolerance: 0
     reconcile_price_tolerance_bps: 25.0

@@ -56,7 +56,10 @@ from src.risk.swap_rates import (
     BTC_SWAP_PCT_PER_DAY,
     FOREX_JPY_CARRY_PCT_PER_DAY_ESTIMATE,
 )
-from src.strategies.btc_trend import backtest_btc_trend
+from src.strategies.btc_trend import (
+    backtest_btc_trend,
+    daily_returns_from_equity_curve,
+)
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
@@ -158,7 +161,7 @@ _CFG = load_config()
 
 INITIAL_EQUITY = float(_require(_CFG, "broker.mt5.challenge_initial_balance"))
 COMBINED_EXPOSURE_CAP_PCT = float(_require(_CFG, "risk.combined_exposure_cap_pct"))
-FTMO_DAILY_LOSS_PCT = 0.05
+FTMO_DAILY_LOSS_PCT = float(_require(_CFG, "broker.mt5.daily_loss_pct"))
 FTMO_OVERALL_LOSS_PCT = 0.10
 TRADER_PROFIT_SPLIT = 0.80  # FTMO funded: trader keeps 80%
 
@@ -207,20 +210,6 @@ def fetch_yfinance(symbol: str, start: str = "2013-01-01") -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Per-bot backtests
 # ---------------------------------------------------------------------------
-
-
-def daily_returns_from_equity_curve(equity_curve: np.ndarray, dates: pd.DatetimeIndex) -> pd.Series:
-    """Convert an equity-curve array to a daily-return series indexed by date.
-
-    The input length is N+1 (initial + per-bar) but dates are length N — we
-    align by dropping the leading 1.0 baseline.
-    """
-    eq = np.asarray(equity_curve, dtype=float)
-    if len(eq) < 2:
-        return pd.Series(dtype=float)
-    rets = np.diff(eq) / eq[:-1]
-    n = min(len(rets), len(dates))
-    return pd.Series(rets[:n], index=dates[:n])
 
 
 def daily_position_flag_from_signals(bars: pd.DataFrame, fast: int, slow: int) -> pd.Series:
@@ -618,7 +607,7 @@ def main() -> None:
         btc_returns, forex_returns, equity_daily, start_year=2015,
     )
     report(sim_readme, btc_summary, forex_summary, equity_annual,
-           window_label="2015-2025 (README-comparable window)")
+           window_label="SINCE 2015 (README window)")
 
     exposure_analysis(btc_exp, forex_exp, equity_annual)
 

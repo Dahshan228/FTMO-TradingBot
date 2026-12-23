@@ -66,6 +66,7 @@ def run(*, db_path: str, snapshot_dir: str, as_of: str,
         thresholds: dict[str, float], initial_equity: float,
         webhook_url: str | None,
         warmup_days: int = 0,
+        daily_loss_pct: float = 0.05,
         mt5_mod: Any | None = None) -> list[DivergenceFinding]:
     cfg = DivergenceConfig(
         as_of=as_of,
@@ -73,6 +74,7 @@ def run(*, db_path: str, snapshot_dir: str, as_of: str,
         thresholds=thresholds,
         initial_equity=initial_equity,
         warmup_days=warmup_days,
+        daily_loss_pct=daily_loss_pct,
     )
     findings = evaluate(db_path, cfg, mt5_mod=mt5_mod)
 
@@ -132,6 +134,9 @@ def run_from_config(*, as_of: str | None = None,
         expected_yearly=expected_yearly, thresholds=thresholds,
         initial_equity=initial_equity, webhook_url=webhook_url,
         warmup_days=warmup_days,
+        daily_loss_pct=float(
+            config.get("broker", {}).get("mt5", {}).get("daily_loss_pct", 0.05)
+        ),
     )
     summary = _summarize(findings)
     logger.info("Divergence run %s: %s", as_of, summary)

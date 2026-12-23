@@ -823,6 +823,7 @@ def load_ftmo_progress(
     current_equity: float,
     initial_balance: float,
     profit_target_pct: float,
+    daily_loss_pct: float = 0.05,
 ) -> dict:
     """Compute FTMO progress + risk-distance metrics for the dashboard panel.
 
@@ -847,6 +848,7 @@ def load_ftmo_progress(
         initial_balance=initial_balance,
         profit_target_pct=profit_target_pct,
         store=store,
+        daily_loss_pct=daily_loss_pct,
     )
     result = fc.progress(current_equity)
 

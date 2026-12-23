@@ -5,8 +5,8 @@ from __future__ import annotations
 FTMO Swing rules (verified against FTMO Academy 2026 — same loss limits as
 Standard; Swing only adds weekend/news holding):
 - Max daily loss: daily floor = (account BALANCE at 00:00 CE(S)T)
-  - 5% of the INITIAL capital. The 5% is a FIXED dollar amount off the
-  initial balance, NOT 5% of the (possibly higher) day-start balance.
+  - daily_loss_pct (5%, or 3% on some accounts) of the INITIAL capital. It is
+  a FIXED dollar amount off the initial balance, NOT a percentage of the (possibly higher) day-start balance.
   Measured against live equity (floating P/L + commissions + swaps count).
 - Max overall loss: 10% from initial balance (static; never updates).
 - Consistency rule: no single trading day's profit can exceed 50% of
@@ -37,6 +37,15 @@ class FTMOCompliance:
     overall_loss_pct: float = 0.10
 
     _day_start_balance: float | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        # "5" typed for "0.05" would put the floor below zero and silently
+        # switch the daily gate off.
+        if not 0 < self.daily_loss_pct <= self.overall_loss_pct < 1:
+            raise ValueError(
+                f"daily_loss_pct={self.daily_loss_pct} must be a fraction above 0 "
+                f"and at most overall_loss_pct={self.overall_loss_pct} (5% is 0.05)"
+            )
 
     @property
     def daily_loss_baseline(self) -> float:

@@ -96,6 +96,23 @@ def golden_cross_signals(
     return sig
 
 
+def daily_returns_from_equity_curve(equity_curve, dates) -> pd.Series:
+    """Daily returns from ``backtest_btc_trend``'s curve, on their true dates.
+
+    The curve is the 1.0 baseline plus one point per bar AFTER the slow-MA
+    warm-up, so it is shorter than ``dates`` and lines up with the END of it.
+    Aligning from the start booked every return ``slow_window`` bars early.
+    """
+    eq = np.asarray(equity_curve, dtype=float)
+    if len(eq) < 2:
+        return pd.Series(dtype=float)
+    rets = np.diff(eq) / eq[:-1]
+    dates = pd.DatetimeIndex(dates)
+    if len(rets) > len(dates):
+        raise ValueError(f"{len(rets)} returns but only {len(dates)} dates")
+    return pd.Series(rets, index=dates[-len(rets):])
+
+
 def backtest_btc_trend(
     bars: pd.DataFrame,
     position_size_pct: float = 0.05,

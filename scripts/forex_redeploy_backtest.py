@@ -33,7 +33,10 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from src.strategies.btc_trend import backtest_btc_trend
+from src.strategies.btc_trend import (
+    backtest_btc_trend,
+    daily_returns_from_equity_curve,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -91,9 +94,7 @@ def run_btc(size_pct: float) -> pd.Series:
     eq = np.asarray(r["equity_curve"], dtype=float)
     if len(eq) < 2:
         return pd.Series(dtype=float)
-    rets = np.diff(eq) / eq[:-1]
-    dates = pd.DatetimeIndex(bars["timestamp"])[: len(rets)]
-    return pd.Series(rets, index=dates)
+    return daily_returns_from_equity_curve(eq, bars["timestamp"])
 
 
 def run_forex(size_pct_per_pair: float) -> pd.Series:
@@ -118,9 +119,7 @@ def run_forex(size_pct_per_pair: float) -> pd.Series:
         eq = np.asarray(r["equity_curve"], dtype=float)
         if len(eq) < 2:
             continue
-        rets = np.diff(eq) / eq[:-1]
-        dates = pd.DatetimeIndex(bars["timestamp"])[: len(rets)]
-        pair_rets.append(pd.Series(rets, index=dates))
+        pair_rets.append(daily_returns_from_equity_curve(eq, bars["timestamp"]))
     if not pair_rets:
         return pd.Series(dtype=float)
     idx = sorted(set().union(*[r.index for r in pair_rets]))

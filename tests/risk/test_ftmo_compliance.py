@@ -299,3 +299,26 @@ def test_from_store_handles_missing_age_metadata(tmp_path):
     )
     # Age unknown -> use the value (don't blindly discard).
     assert fc.daily_loss_baseline == 108_500.0
+
+
+def test_three_percent_daily_limit_trips_before_five():
+    fc = FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10,
+                        daily_loss_pct=0.03)
+    assert fc.check_daily_limit(97_001.0)
+    assert not fc.check_daily_limit(96_999.0)
+
+
+@pytest.mark.parametrize("bad", [5, 3.0, 0, -0.05])
+def test_daily_loss_typed_as_percent_is_rejected(bad):
+    """5 instead of 0.05 would silently switch the daily gate off."""
+    with pytest.raises(ValueError, match="daily_loss_pct"):
+        FTMOCompliance(initial_balance=100_000.0, profit_target_pct=0.10,
+                       daily_loss_pct=bad)
+
+
+@pytest.mark.parametrize("module", ["main", "btc_main", "forex_main"])
+def test_every_bot_reads_daily_loss_from_settings(module):
+    import inspect
+    import importlib
+    src = inspect.getsource(importlib.import_module(f"src.broker.{module}"))
+    assert 'daily_loss_pct=float(mt5_cfg.get("daily_loss_pct"' in src

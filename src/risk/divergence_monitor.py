@@ -61,6 +61,7 @@ class DivergenceConfig:
     # Suppress the 30d-trailing pace rules (R1, R4) until this many days of live
     # history exist. 0 disables warmup (default — preserves prior behavior).
     warmup_days: int = 0
+    daily_loss_pct: float = 0.05  # broker.mt5.daily_loss_pct (R5 floor)
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
@@ -274,17 +275,18 @@ def _r5_floor_proximity(conn: sqlite3.Connection, cfg: DivergenceConfig
         return []
     initial = cfg.initial_equity
     worst_dd_pct = (initial - float(rows["min_eq"])) / initial * 100.0
-    distance_5 = 5.0 - worst_dd_pct
+    daily_limit = cfg.daily_loss_pct * 100.0
+    distance_daily = daily_limit - worst_dd_pct
     distance_10 = 10.0 - worst_dd_pct
     pp = cfg.thresholds["floor_proximity_pp"]
-    sev = "alert" if distance_5 < pp * 0.5 else (
-        "warn" if distance_5 < pp else "ok")
+    sev = "alert" if distance_daily < pp * 0.5 else (
+        "warn" if distance_daily < pp else "ok")
     return [DivergenceFinding(
         rule="R5", bot="combined", severity=sev,
-        observed=worst_dd_pct, expected=5.0,
-        delta_pct=worst_dd_pct - 5.0,
+        observed=worst_dd_pct, expected=daily_limit,
+        delta_pct=worst_dd_pct - daily_limit,
         message=f"30d worst DD {worst_dd_pct:.2f}% — "
-                f"distance to 5% floor {distance_5:+.2f}pp, "
+                f"distance to {daily_limit:g}% floor {distance_daily:+.2f}pp, "
                 f"to 10% floor {distance_10:+.2f}pp",
     )]
 

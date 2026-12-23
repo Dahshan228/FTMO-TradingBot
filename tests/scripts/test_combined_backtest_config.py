@@ -148,3 +148,28 @@ def test_walk_forward_validation_includes_chfjpy(yaml_cfg: dict) -> None:
     assert new_cfg["fast"] == 10
     assert new_cfg["slow"] == 30
     assert new_cfg["atr_mult"] == 3.0
+
+
+def test_daily_returns_land_on_the_day_they_happened() -> None:
+    """Returns used to be booked slow_window bars early (50 days for BTC)."""
+    import numpy as np
+    import pandas as pd
+    from scripts import combined_backtest as cb
+
+    close = np.full(120, 100.0)
+    close[80:] = np.linspace(101, 140, 40)  # first rise is on bar 80
+    dates = pd.date_range("2024-01-01", periods=120)
+    bars = pd.DataFrame({"timestamp": dates, "open": close, "high": close + 0.01,
+                         "low": close - 0.01, "close": close})
+    curve = cb.backtest_btc_trend(bars, 0.15, 3, 50, 1.5, 0, 0)["equity_curve"]
+    rets = cb.daily_returns_from_equity_curve(curve, dates)
+
+    assert rets.index[-1] == dates[-1]
+    # Buys at bar 80's close, so bar 81 is the first day in profit.
+    assert rets[rets > 0].index[0] == dates[81]
+
+
+def test_combined_backtest_daily_loss_limit_matches_settings(yaml_cfg: dict) -> None:
+    from scripts import combined_backtest as cb
+
+    assert cb.FTMO_DAILY_LOSS_PCT == float(yaml_cfg["broker"]["mt5"]["daily_loss_pct"])

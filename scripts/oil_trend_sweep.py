@@ -21,7 +21,11 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from src.strategies.btc_trend import backtest_btc_trend, golden_cross_signals
+from src.strategies.btc_trend import (
+    backtest_btc_trend,
+    daily_returns_from_equity_curve,
+    golden_cross_signals,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -89,8 +93,7 @@ def run_one(bars: pd.DataFrame, fast: int, slow: int, atr_mult: float, size: flo
     eq = np.asarray(r["equity_curve"], dtype=float)
     if len(eq) < 2:
         return None
-    rets = pd.Series(np.diff(eq) / eq[:-1],
-                     index=pd.DatetimeIndex(bars["timestamp"])[: len(eq) - 1])
+    rets = daily_returns_from_equity_curve(eq, bars["timestamp"])
     n_years = len(rets) / 252
     cagr_gross = (eq[-1] / eq[0]) ** (1 / max(n_years, 1e-9)) - 1
     cagr_after_drag = cagr_gross - OIL_STRUCTURAL_DRAG_PCT_PER_YEAR * size  # drag scales with size

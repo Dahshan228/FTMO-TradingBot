@@ -207,7 +207,7 @@ def main() -> None:
 
     btc_bars = fetch_index("BTC-USD", start="2013-01-01")
     btc_rets = btc_bars["close"].pct_change().dropna()
-    btc_rets.index = pd.DatetimeIndex(btc_bars["timestamp"])[: len(btc_rets)]
+    btc_rets.index = pd.DatetimeIndex(btc_bars["timestamp"])[-len(btc_rets):]
 
     df_gspc = sweep("GSPC", gspc_bars, btc_rets)
     df_ndx = sweep("NDX", ndx_bars, btc_rets)

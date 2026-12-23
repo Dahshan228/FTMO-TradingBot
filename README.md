@@ -4,7 +4,7 @@
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
-Multi-strategy algorithmic trading bot for FTMO MT5 prop accounts. Three independent bots run side-by-side on a shared account with full FTMO compliance baked in: 5%/10% loss limits, 8-10% stagnation rule, 30-day inactivity rule, post-target evaluation flow.
+Multi-strategy algorithmic trading bot for FTMO MT5 prop accounts. Three independent bots run side-by-side on a shared account, with FTMO's rules built in: configurable daily and overall loss limits, the 8-10% stagnation rule, the 30-day inactivity rule and the post-target evaluation flow.
 
 | Bot | Strategy | Symbol | Sizing |
 |---|---|---|---|
@@ -12,7 +12,31 @@ Multi-strategy algorithmic trading bot for FTMO MT5 prop accounts. Three indepen
 | BTC | Golden cross 3/50 MA, 1.5× ATR stop | BTCUSD | 15% per trade |
 | Forex | Golden cross, multi-pair | GBPJPY / USDJPY / CHFJPY | 10% per pair |
 
-Backtest 2015-2025: **+12.97% gross CAGR / +7.81% live** (60% live haircut for slippage + spread + swap). 11/12 profitable years. Max DD 13.50% peak-to-trough, -7.69% from a fresh start. See `HISTORY.md` for the year-by-year table and the research that drove every parameter.
+## Status: a working system without a proven edge
+
+**Do not trade real money or buy a challenge with this.** The execution, risk and recovery layers are solid (1,656 tests). The strategies have not shown an edge that survives outside the years they were tuned on. Backtest re-run on 2026-12-23, gross, before any live haircut:
+
+| Year | Equity | BTC | Forex | Combined | Max DD |
+|---|---:|---:|---:|---:|---:|
+| 2015 | +0.44% | +8.11% | +0.00% | +8.59% | -3.88% |
+| 2016 | +2.37% | +9.03% | -1.04% | +10.44% | -4.67% |
+| 2017 | +0.82% | +36.70% | -0.08% | +37.72% | -5.86% |
+| 2018 | +0.33% | -5.52% | -0.21% | -5.41% | -8.57% |
+| 2019 | +0.67% | +10.33% | +0.59% | +11.73% | -5.95% |
+| 2020 | +0.61% | +22.24% | -0.70% | +22.12% | -3.85% |
+| 2021 | +3.20% | +14.17% | +1.42% | +19.48% | -4.03% |
+| 2022 | -3.25% | -6.98% | +3.07% | -7.23% | -7.46% |
+| 2023 | +4.77% | +11.39% | +3.24% | +20.49% | -1.66% |
+| 2024 | +3.24% | +7.48% | +2.29% | +13.50% | -2.81% |
+| 2025 | +0.47% | -0.47% | +1.42% | +1.43% | -2.84% |
+| 2026 (to Dec 23) | -2.08% | -0.66% | -1.57% | **-4.25%** | -6.87% |
+
+- **Nearly all the profit is BTC trend-following**, and most of that came before 2022.
+- **The equity model fails its own promotion gate** when retrained on data through December 2026 (median Sharpe 0.30, needs 0.40).
+- **Parameters were chosen on these same years**, so even the good ones are optimistic.
+- The equity column spreads each year's return evenly across its days, so real drawdowns would be deeper. The BTC add-on and consensus sizing are not modeled.
+
+Reproduce with `python -m scripts.combined_backtest` (needs a trained model, see below). `HISTORY.md` has the research trail, including the bugs that made earlier versions of this README look better.
 
 ---
 
@@ -126,18 +150,21 @@ All three bots connect to the same MT5 terminal, see the same account equity, ma
 
 LightGBM 3-class classifier on `^GSPC` (S&P 500 cash index, not SPY). Trained on 20 years of daily bars, walk-forward validated across 13 folds. Trades the US500 CFD on FTMO.
 
-| Metric | Value |
-|---|---|
-| Profitable folds | 11/13 |
-| Median Sharpe | 0.66 |
-| Worst single-fold DD | 3.83% (2025) |
-| EV per trade (gross) | 40 bps |
-| Win rate / payoff | 63.3% / 1.02 |
-| Profit factor | 1.81 |
-| SHAP-stable features | 16/22 (73%) |
-| Total trades (13 yrs) | 381 |
+| Metric | May 2026 model | Retrained 2026-12-23 |
+|---|---|---|
+| Promotion gate | Passed | **Failed** (Sharpe, edge per trade) |
+| Profitable folds | 11/13 | 12/14 |
+| Median Sharpe | 0.66 | 0.30 |
+| Worst single-fold DD | 3.83% | 3.66% |
+| EV per trade (gross) | 40 bps | 21 bps |
+| Win rate / payoff | 63.3% / 1.02 | 47.2% / 1.50 |
+| Profit factor | 1.81 | 1.34 |
+| SHAP-stable features | 73% | 64% |
+| Total trades | 381 | 430 |
 
-Execution params (Optuna-tuned): SL 2.63× ATR, TP 2.30× ATR, trail 3.0%, partial 23.4% at 8.2% MFE, time-stop 208 daily-bar-equivalents (~8 trading days). Signal threshold 0.079.
+A failed gate means `run_training` does not write `production.lgb`, so on a fresh clone the equity bot has no model to run. That is intended.
+
+Execution params (Optuna-tuned, May 2026 model): SL 2.63× ATR, TP 2.30× ATR, trail 3.0%, partial 23.4% at 8.2% MFE, time-stop 208 daily-bar-equivalents (~8 trading days). Signal threshold 0.079.
 
 Each NYSE cash-hours 15-min bar:
 1. Mark-to-market any open position
@@ -174,7 +201,7 @@ Same trend logic as BTC, parametric over 3 pairs running in parallel under one s
 | USDJPY.sim | 5 / 20 | 10% | 2× |
 | CHFJPY.sim | 10 / 30 | 10% | 3× |
 
-Forex differs from BTC in two ways: B6 add-on fraction is **75%** instead of 50% (forex's positive JPY carry rewards bigger in-trend positions; BTC's negative swap punishes them), and a pre-close gate blocks fresh entries within 120 min of Friday 17:00 ET close (FTMO weekend-gap rule).
+Forex differs from BTC in two ways: the B6 add-on is **off** (see below), and a pre-close gate blocks fresh entries within 120 min of Friday 17:00 ET close (FTMO weekend-gap rule).
 
 ### Trend-bot per-tick logic (BTC + forex)
 
@@ -188,7 +215,7 @@ Flat?
 - Golden cross active → enter long at `base_size × consensus_multiplier` with SL at entry - `atr_mult × ATR`
 - Otherwise stay flat
 
-### Scale-on-Profit add-on (B6)
+### Scale-on-Profit add-on (B6): BTC only
 
 For each open position, once unrealized profit reaches `1.0 × ATR_at_entry`:
 
@@ -198,9 +225,9 @@ For each open position, once unrealized profit reaches `1.0 × ATR_at_entry`:
 4. Track add-on as a separate broker ticket nested in the position dict; persist across restart
 5. On main close (death cross / ATR / FTMO halt / control bus), cascade-close the add-on too
 
-The break-even stop on the add caps its worst-case at zero gross PnL — distinct from earlier pyramiding experiments that stacked ATR stops and accumulated drawdown across the stack. Walk-forward validated 4/4 sub-windows positive on every BTC and forex pair.
+The break-even stop is meant to cap the add's worst case near zero gross PnL. Gaps, slippage and costs can still make it a loss. **The original validation was wrong:** the backtest floored the add-on's realized loss at zero. With corrected accounting (`scripts/audit_b6_addon_pnl.py`) the forex add-ons earned about $0/yr and lowered Sharpe on all three pairs, so they were turned off on 2026-06-02.
 
-Per-bot add-on fraction: BTC 50%, forex 75%. Both bots opt in via `broker.<bot>.scale_on_profit.enabled: true`.
+BTC keeps a 50% add-on (`broker.btc.scale_on_profit.enabled: true`). Forex is `enabled: false`; leave it off.
 
 ### Cross-bot consensus sizing
 
@@ -223,10 +250,10 @@ Applies to **new entries only** — open positions are unaffected. Backtest: -1.
 
 1. **ATR stop loss** — server-side, attached to position; broker fires automatically
 2. **Inner kill switch** — bot-side, 4% per BTC/forex position OR 6% peak-relative for equity
-3. **FTMO daily loss** — 5% from prev-day close → bot halts
+3. **FTMO daily loss** — day-start balance minus `broker.mt5.daily_loss_pct` (default 5%) of the initial balance → bot halts
 4. **FTMO overall loss** — 10% from initial balance → bot kills + flattens
 
-**Plus combined-exposure cap (75%):** every bot checks the others' open positions (including active B6 add-ons) before entering or firing an add. Worst-case stack post-CHFJPY: 30% equity + 15% BTC + 30% forex = 75% (exactly at cap). With B6 active, theoretical max stack rises to 30% + 22.5% + 45% = 97.5%, so the cap actively throttles add-ons during multi-bot busy periods — by design, keeps multi-bot drawdown survivable against -10% correlated tail events at FTMO's 10% floor.
+**Plus combined-exposure cap (75%):** every bot checks the others' open positions (including an active BTC add-on) before entering or firing an add. Worst-case stack: 30% equity + 15% BTC + 30% forex = 75%, exactly at the cap. The BTC add-on would take that to 82.5%, so the cap blocks it when every bot is fully invested.
 
 **Two-ring detail:**
 
@@ -236,7 +263,7 @@ Applies to **new entries only** — open positions are unaffected. Backtest: -1.
 | Inner — equity bot daily | 3% from start-of-day | Pause until next reset |
 | Inner — equity bot circuit | 3 stop-loss exits in 60 min | 2-hour cooldown |
 | Inner — BTC/forex per-position | 4% loss on position | Close position |
-| Outer — FTMO daily | 5% from `max(prev-close, initial)` | Pause |
+| Outer — FTMO daily | Equity below balance at 00:00 Prague minus `daily_loss_pct` of initial (default 5%) | Pause |
 | Outer — FTMO overall | 10% from initial balance | Kill + flatten |
 | Outer — consistency | Single day > 50% of total profit | Warn |
 
@@ -247,6 +274,19 @@ Both rings fire on every CFD bar (23/5), not just NYSE cash hours.
 ---
 
 ## FTMO compliance
+
+### Set the limits for your account
+
+FTMO sells accounts with different limits, so copy yours from checkout into `config/settings.local.yaml`:
+
+| Account | `daily_loss_pct` | `profit_target_pct` (Challenge / Verification) |
+|---|---|---|
+| 2-Step | 0.05 | 0.10 / 0.05 |
+| 2-Step Swing bought from 2026-12-17, selected countries | 0.03 | 0.10 / 0.06 |
+
+Checked on 2026-12-23 against [FTMO's trading objectives](https://ftmo.com/en/trading-objectives/); [US clients](https://ftmo.oanda.com/trading-objectives/) have their own page. The values are fractions: the bot refuses to start on `5` instead of `0.05`. With a 3% limit the equity bot's inner 3% daily stop no longer fires first, so lower `risk.daily_loss_limit_pct` as well.
+
+**1-Step and Instant accounts are not supported.** Their maximum loss trails upward, and this code only models a fixed floor.
 
 ### Drawdown band tracker (Clause 12.2.3(b) — 8-10% stagnation)
 
@@ -326,9 +366,9 @@ The `MT5Adapter._resolve_symbol` refuses to launch with `.sim` symbols against a
 
 ### Demo as a live proxy
 
-Demo P&L is an accurate proxy for funded performance. Demo runs on OANDA's real demo server, sourcing prices, swap rates, commissions, and margin behavior from the same liquidity provider FTMO uses on funded.
+Demo runs on OANDA's demo server with the same prices, swap rates, commissions and margin rules FTMO uses. That makes it a fair check on costs and fills. It says nothing about whether the strategy has an edge.
 
-The **60% live-degradation multiplier** in the backtest (13.0% gross → 7.8% live) is the buffer for symbol naming differences, stress-condition slippage, and order-routing scrutiny on funded. See `HISTORY.md` for the 9-day reconciliation that validated the proxy.
+The backtest's **60% live multiplier** is a rough allowance for slippage, spread and swap, based on a 9-day demo reconciliation. See `HISTORY.md`.
 
 ---
 
@@ -341,7 +381,7 @@ python -m scripts.preflight
 # Expected: PASSED 56  WARNINGS 0  FAILED 0  -> "GO"
 ```
 
-Runs ~30 environment, config, credential, model-artifact, and MT5-connectivity checks. Optional sanity: `pytest tests/ -q` (1494+ passing) and `grep -oE '^[A-Z_]+' .env | sort` to verify credentials.
+Runs ~30 environment, config, credential, model-artifact, and MT5-connectivity checks. Optional sanity: `pytest tests/ -q` (1,656 passing) and `grep -oE '^[A-Z_]+' .env | sort` to verify credentials.
 
 ### Sunday-night launch (dashboard one-click)
 
@@ -426,7 +466,7 @@ The Streamlit dashboard has **no authentication** — its Danger Zone can flatte
 - Daily MT5 account snapshot (17:00 ET)
 - Daily SQLite backup to `data/backups/` (17:30 ET, 14-day retention)
 - Weekly economic calendar runway check (Sunday 18:00 ET)
-- FTMO daily baseline reset (17:00 Europe/Prague — broker EOD)
+- FTMO daily baseline reset (00:00 Europe/Prague)
 - Heartbeat (every 10s)
 - Drift detection (every 60 min)
 - Engine ↔ broker reconcile (every 30 min)
@@ -448,7 +488,8 @@ The knobs operators actually touch:
 | `broker.mt5.symbol`, `broker.btc.symbol`, `broker.forex.pairs[].symbol` | `*.sim` | Strip `.sim` when funding |
 | `broker.mt5.server` | `OANDA-Demo-1` | FTMO assigns `FTMO-Server2` / `Server3` for paid accounts |
 | `broker.mt5.challenge_initial_balance` | account-dependent | Match your funded account size |
-| `broker.btc.scale_on_profit.*`, `broker.forex.scale_on_profit.*` | enabled | Disable to revert to base-size-only |
+| `broker.mt5.daily_loss_pct`, `broker.mt5.profit_target_pct` | 0.05 / 0.10 | Match your FTMO account type and phase |
+| `broker.btc.scale_on_profit.*` | enabled | Disable to revert to base-size-only |
 | `risk.consensus_sizing_enabled` | `true` | Disable to revert to independent bot sizing |
 | `risk.combined_exposure_cap_pct` | 0.75 | Lower it to throttle multi-bot stress |
 | `risk.daily_loss_limit_pct`, `risk.kill_switch_pct` | 0.03 / 0.06 | Tighten if you want inner ring more aggressive than FTMO 0.05/0.10 |
@@ -482,7 +523,7 @@ scripts/                         # supervisors (incl. run_forever_shadow), prefl
 config/                          # settings.yaml, settings.production.yaml,
                                  # settings.dress_rehearsal.yaml, shadow_strategies.yaml,
                                  # economic_calendar.json, signal_baseline.json
-tests/                           # 1494 tests
+tests/                           # 1656 tests
 ```
 
 ---
@@ -506,7 +547,7 @@ Webhook URL is type-only-logged on errors (the secret never appears in stack tra
 ## Tests
 
 ```bash
-pytest tests/                       # all 1494 tests
+pytest tests/                       # all 1656 tests
 pytest tests/ -k mt5                # filter
 pytest tests/strategies/            # BTC + forex runner tests
 pytest tests/risk/                  # FTMO compliance + combined exposure tests
@@ -547,7 +588,7 @@ Tests use the `mock_mt5` fixture (`tests/conftest.py`) to stub the MetaTrader5 m
 
 Documented deliberately — knowing where the edges are is part of the risk management.
 
-- **The equity model's edge is statistically fragile.** CPCV puts the probability of backtest overfitting at 0.588, and the headline "11/12 profitable years" is a post-selection statistic from many sequential research waves over the same 2015–2025 data. The risk containment is the proven part of this system; the alpha is a monitored hypothesis (see the divergence alerter).
+- **No strategy here has a proven edge.** The equity model fails its gate on current data and CPCV puts its probability of backtest overfitting at 0.588. The BTC result rests on a few large past trends. See Status at the top.
 - **Gap risk is structurally understated by daily-close backtests.** All three bots are long-risk-assets; in a correlated shock (e.g., a JPY carry unwind) they draw down together, and stops do not protect against gaps — a weekend or overnight gap fills at the open, past the stop. FTMO's 5% daily limit is breached intraday; the backtest can't see that.
 - **The 60% live-degradation multiplier rests on a 9-day demo reconciliation** in calm conditions. Live BTC swap already measured ~20% worse than modeled; the divergence monitor exists to catch further drift, not prevent it.
 - **Live features depend on yfinance** (VIX/HYG/TLT complex plus the BTC fallback) — an unofficial data path that rate-limits and occasionally breaks. Staleness alerts and degraded modes mitigate; a paid feed would fix.

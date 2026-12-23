@@ -153,12 +153,14 @@ def main() -> None:
     ftmo_compliance = FTMOCompliance.from_store(
         initial_balance=float(mt5_cfg["challenge_initial_balance"]),
         profit_target_pct=float(mt5_cfg.get("profit_target_pct", 0.10)),
+        daily_loss_pct=float(mt5_cfg.get("daily_loss_pct", 0.05)),
         store=ftmo_store,
     )
     logger.info(
-        "FTMO compliance loaded: initial_balance=%s profit_target=%.0f%%",
+        "FTMO compliance loaded: initial_balance=%s profit_target=%.0f%% daily_loss=%.0f%%",
         mt5_cfg["challenge_initial_balance"],
         float(mt5_cfg.get("profit_target_pct", 0.10)) * 100,
+        ftmo_compliance.daily_loss_pct * 100,
     )
 
     notifier = DiscordNotifier(webhook_url=os.environ.get("DISCORD_WEBHOOK_URL"))

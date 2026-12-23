@@ -1222,7 +1222,7 @@ class LiveTradingLoop:
             )
             try:
                 self._notifier.send_error(
-                    "FTMO daily loss limit (5%) hit -- pausing entries",
+                    f"FTMO daily loss limit ({fc.daily_loss_pct:.0%}) hit -- pausing entries",
                     context="ftmo_daily_limit",
                 )
             except Exception:

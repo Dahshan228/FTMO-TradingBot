@@ -136,6 +136,7 @@ def _render_status_hero(
     profit_target_pct_cfg = float(
         broker.get("mt5", {}).get("profit_target_pct", 0.10)
     )
+    daily_loss_pct_cfg = float(broker.get("mt5", {}).get("daily_loss_pct", 0.05))
     info = account_info(db, fallback_equity=initial_balance)
     equity = info["equity"]
     pct_from_start = (equity - initial_balance) / initial_balance * 100
@@ -148,6 +149,7 @@ def _render_status_hero(
             current_equity=equity,
             initial_balance=initial_balance,
             profit_target_pct=profit_target_pct_cfg,
+            daily_loss_pct=daily_loss_pct_cfg,
         )
         daily_loss_dist_pct = progress.get("distance_to_daily_loss_pct")
         overall_loss_dist_pct = progress.get("distance_to_overall_loss_pct")
@@ -208,14 +210,14 @@ def _render_status_hero(
             )
 
     with c3:
-        # Single-number headline: headroom to the FTMO 5% daily floor. The
+        # Single-number headline: headroom to the FTMO daily floor. The
         # earlier display showed both "X% used" and "Y% headroom" — the two
-        # added to the 5% limit, so it was the same information twice.
+        # added to the limit, so it was the same information twice.
         # Now: value = headroom (actionable), delta = signed drawdown from
         # baseline (negative→red automatically under default coloring).
         if daily_loss_dist_pct is not None:
             headroom_pct = daily_loss_dist_pct * 100
-            drawdown_pct = max(0.0, 5.0 - headroom_pct)
+            drawdown_pct = max(0.0, daily_loss_pct_cfg * 100 - headroom_pct)
             delta_str = (
                 f"-{drawdown_pct:.2f}% drawdown" if drawdown_pct > 0.005
                 else None
@@ -225,12 +227,12 @@ def _render_status_hero(
                 value=f"{headroom_pct:.2f}% headroom",
                 delta=delta_str,
                 help=(
-                    "Distance to FTMO 5% daily loss limit. "
+                    f"Distance to FTMO {daily_loss_pct_cfg:.0%} daily loss limit. "
                     "Delta shows drawdown from today's baseline."
                 ),
             )
         else:
-            st.metric(label="Daily Floor", value="—", help="FTMO 5% daily loss limit")
+            st.metric(label="Daily Floor", value="—", help=f"FTMO {daily_loss_pct_cfg:.0%} daily loss limit")
 
     with c4:
         if overall_loss_dist_pct is not None:
@@ -1041,6 +1043,9 @@ def _render_divergence(db: Database, config: dict, starting_equity: float) -> No
         expected_yearly={k: float(v) for k, v in expected_yearly.items()},
         thresholds={k: float(v) for k, v in thresholds.items()},
         initial_equity=float(initial_equity),
+        daily_loss_pct=float(
+            config.get("broker", {}).get("mt5", {}).get("daily_loss_pct", 0.05)
+        ),
     )
 
     try:

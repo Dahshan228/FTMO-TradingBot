@@ -207,7 +207,7 @@ Should show ~4-5 python.exe processes (1 per supervisor + dashboard).
 | R2 | Rolling 20-trade slippage > 2× backtest assumption | Live cost model is wrong; recalibrate |
 | R3 | BTC swap %/day > 25% off model | Broker raised financing; recalibrate |
 | R4 | Trades/30d outside [50%, 200%] of backtest mean | Signal frequency drift; check regime |
-| R5 | 30d worst DD within 1pp of FTMO 5% floor | Close to compliance violation |
+| R5 | 30d worst DD within 1pp of the FTMO daily limit (`broker.mt5.daily_loss_pct`) | Close to compliance violation |
 
 Each rule writes a `DivergenceFinding` with severity `ok` / `warn` / `alert`.
 `alert` triggers a Discord webhook post.
@@ -262,7 +262,7 @@ files.
 
 | Alert | Meaning | Action |
 |---|---|---|
-| `[FTMO DEMO] FTMO DAILY LIMIT HIT` | One bot's 5%-of-equity inner ring fired | Bot auto-paused. Investigate via dashboard. Clear halt flag (§4.2) only after root cause known. |
+| `[FTMO DEMO] FTMO DAILY LIMIT HIT` | Account equity fell below the day-start balance minus `daily_loss_pct` of the initial balance | Bot auto-paused. Investigate via dashboard. Clear halt flag (§4.2) only after root cause known. |
 | `[FTMO DEMO] Combined exposure cap reached` | Sum of bot exposures hit 75% | New entries skipped. Healthy behavior. No action. |
 | `[FTMO DEMO] BTC inner kill switch fired` | BTC position lost -4% (per-position limit) | Position closed. If recurring, pause and review trend filter. |
 | `[FTMO DEMO] Forex inner kill {SYM}` | Same as BTC but for forex pair | Same response. |

@@ -221,3 +221,22 @@ def test_warmup_expires_once_enough_history(tmp_path):
     btc_r1 = [f for f in findings if f.rule == "R1" and f.bot == "btc"]
     assert btc_r1 and btc_r1[0].severity in ("warn", "alert")
     assert "warmup" not in btc_r1[0].message.lower()
+
+
+def test_floor_proximity_uses_configured_daily_limit():
+    import sqlite3
+    from src.risk.divergence_monitor import DivergenceConfig, _r5_floor_proximity
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE daily_snapshots (snapshot_date TEXT, equity REAL)")
+    conn.execute("INSERT INTO daily_snapshots VALUES ('2026-12-20', 97200)")  # 2.8% down
+
+    def severity(limit):
+        cfg = DivergenceConfig(as_of="2026-12-23", expected_yearly={},
+                               thresholds={"floor_proximity_pp": 1.0},
+                               initial_equity=100_000.0, daily_loss_pct=limit)
+        return _r5_floor_proximity(conn, cfg)[0].severity
+
+    assert severity(0.05) == "ok"
+    assert severity(0.03) == "alert"

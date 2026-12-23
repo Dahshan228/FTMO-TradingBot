@@ -159,7 +159,25 @@ Equity bot's structural ceiling confirmed for a 3rd independent time (CPCV → r
 
 ---
 
+## Review and corrections (2026-12-23)
+
+Re-ran everything on data through December 2026.
+
+- **Fixed: backtest returns were booked on the wrong dates.** The equity curve starts after the slow-MA warm-up, but five scripts lined it up with the first bar. BTC returns landed 50 days early and forex 20-30 days early, so the bots were not compared on the same days. Yearly tables and combined drawdowns from before this date are affected. A bot's own total return is not. The helper now lives beside `backtest_btc_trend`. `mean_rev_backtest.py` had a separate one-bar version of the same mistake.
+- **Fixed: the FTMO daily loss limit was hardcoded at 5%.** It is now `broker.mt5.daily_loss_pct`, read by all three bots, the dashboard, the health check, the divergence alert and the combined backtest. FTMO moved some Swing accounts to 3% on 2026-12-17.
+- **Equity model retrained: gate FAILED** (`sharpe_adequate`, `positive_edge`). Median Sharpe 0.30, 2026 fold -2.08%.
+- **Corrected result, 2015 to 2026-12-23:** +10.02% gross CAGR, Sharpe 1.14, max DD 10.08%. Losing years: 2018, 2022, 2026. Year-by-year table in `README.md`.
+- **Rejected: diversified trend portfolio.** One untuned design (21/63/252-day trend, volatility-scaled) across US indices, gold, silver, oil, BTC and seven FX majors lost 2.9% a year over 2015-2025 after estimated financing costs.
+
+Conclusion: the system is sound engineering without a proven edge. More tuning on 2015-2025 will not change that.
+
+Tests 1645 → 1656.
+
+---
+
 ## Combined portfolio backtest (year-by-year)
+
+> **Superseded.** This table predates the 2026-12-23 date fix, stop modeling and swap recalibration. Kept as a record.
 
 Re-run end-to-end via `python -m scripts.forex_redeploy_backtest` post-FX_DBL_BTC15 redeploy with regime-gated equity refresh (2026-05-07).
 

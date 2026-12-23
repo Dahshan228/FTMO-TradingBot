@@ -25,7 +25,10 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from src.strategies.btc_trend import backtest_btc_trend
+from src.strategies.btc_trend import (
+    backtest_btc_trend,
+    daily_returns_from_equity_curve,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -77,14 +80,13 @@ def backtest_pair_with_swap(
         return {"cagr_no_swap": 0, "cagr_with_swap": 0, "sharpe": 0,
                 "max_dd": 0, "n_trades": 0, "swap_pnl": 0}
 
-    rets = pd.Series(np.diff(eq) / eq[:-1],
-                     index=pd.DatetimeIndex(bars["timestamp"])[: len(eq) - 1])
+    rets = daily_returns_from_equity_curve(eq, bars["timestamp"])
 
     # Reconstruct in-position days from the trades returned by btc_trend
     # (we don't have direct access, but golden_cross_signals tells us when
     # we'd be long; that maps to in-position days). Use signal as proxy.
     from src.strategies.btc_trend import golden_cross_signals
-    sig = golden_cross_signals(bars, fast, slow).fillna(0).astype(int).values[:len(rets)]
+    sig = golden_cross_signals(bars, fast, slow).fillna(0).astype(int).values[-len(rets):]
 
     # Apply swap: positive carry adds, negative subtracts. WEDNESDAY_MULTIPLIER
     # bakes in the Wed-3x effect averaged across all weekdays.

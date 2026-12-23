@@ -405,11 +405,13 @@ def main() -> None:
         ftmo_compliance = FTMOCompliance.from_store(
             initial_balance=float(mt5_cfg["challenge_initial_balance"]),
             profit_target_pct=float(mt5_cfg.get("profit_target_pct", 0.10)),
+            daily_loss_pct=float(mt5_cfg.get("daily_loss_pct", 0.05)),
             store=ftmo_store,
         )
         logger.info(
             f"FTMO compliance loaded: initial_balance={mt5_cfg['challenge_initial_balance']}, "
-            f"profit_target={mt5_cfg.get('profit_target_pct', 0.10):.0%}"
+            f"profit_target={mt5_cfg.get('profit_target_pct', 0.10):.0%}, "
+            f"daily_loss={ftmo_compliance.daily_loss_pct:.0%}"
         )
 
     metrics = TradeMetrics(db)

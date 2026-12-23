@@ -29,6 +29,7 @@ import yfinance as yf
 from src.strategies.btc_trend import (
     _atr_pct,
     backtest_btc_trend,
+    daily_returns_from_equity_curve,
     golden_cross_signals,
 )
 
@@ -74,10 +75,8 @@ def backtest_returns(symbol: str, fast: int, slow: int, atr_mult: float,
         cost_round_trip_bps=costs["cost_round_trip_bps"],
         slippage_bps_per_side=costs["slippage_bps_per_side"],
     )
-    eq = np.asarray(r["equity_curve"], dtype=float)
-    rets = np.diff(eq) / eq[:-1]
-    dates = pd.DatetimeIndex(bars["timestamp"])[: len(rets)]
-    return pd.Series(rets, index=dates), r["n_trades"], r["total_return"], r["max_dd"]
+    rets = daily_returns_from_equity_curve(r["equity_curve"], bars["timestamp"])
+    return rets, r["n_trades"], r["total_return"], r["max_dd"]
 
 
 # ---------------------------------------------------------------------------
